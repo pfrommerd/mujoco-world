@@ -9,9 +9,10 @@ from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
+from urllib.parse import unquote
 from uuid import uuid4
 
-from . import _RUNTIME, _check_task_seed, _native, _viewer_resources
+from . import _BINARY_MODELS, _RUNTIME, _check_task_seed, _native, _urdf_bundle, _viewer_resources
 
 _RUNTIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -35,7 +36,7 @@ class _Server(ThreadingHTTPServer):
         self.resources["/"] = self.resources["/index.html"]
         self.resources["/world.json"] = (
             "application/json",
-            json.dumps({"loadPath": f".{_WORLD_ENDPOINT}"}).encode(),
+            json.dumps({"loadPath": f".{_WORLD_ENDPOINT}", "taskSeed": str(task_seed)}).encode(),
         )
         self.address_family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         super().__init__((str(address), port), _Handler)
@@ -67,8 +68,38 @@ class _Handler(BaseHTTPRequestHandler):
         self._get(send_body=False)
 
     def _get(self, *, send_body: bool) -> None:
-        if self._request_authority() is None:
+        authority = self._request_authority()
+        if authority is None:
             self.send_error(403)
+            return
+        if self.path.startswith(f"{_WORLD_ENDPOINT}/"):
+            if (self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")
+                    or self.headers.get("Origin") is not None and not self._same_origin(authority)):
+                self._error(403, "World downloads must be same-origin")
+                return
+            encoded = self.path[len(_WORLD_ENDPOINT) + 1:]
+            try:
+                if (not encoded or len(encoded) > 16384 or any(ch in encoded for ch in "/?#")
+                        or re.search(r"%(?![0-9a-fA-F]{2})", encoded)):
+                    raise ValueError("Expected one URL-encoded world entry point")
+                path = unquote(encoded, errors="strict").strip()
+                if not path or "\0" in path:
+                    raise ValueError("Invalid world entry point")
+                if Path(path).suffix.lower() == ".urdf":
+                    root, source = self.server.repository.source_location(path)
+                    model, assets = _urdf_bundle(Path(source), root)
+                    body = _native.encode_mjb("model.urdf", model, assets)
+                else:
+                    body = self.server.repository.compile_mjb(path)
+            except (OSError, ValueError) as error:
+                self._error(400, str(error))
+                return
+            try:
+                self._headers(200, "application/octet-stream", len(body))
+                if send_body:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         resource = self.server.resources.get(self.path)
         if resource is None:
@@ -100,7 +131,22 @@ class _Handler(BaseHTTPRequestHandler):
             path = request.get("path") if isinstance(request, dict) else None
             if not isinstance(path, str) or not path.strip():
                 raise ValueError("Enter a world source path or repository alias")
-            xml, assets, metadata = self.server.repository.compile(path.strip())
+            path = path.strip()
+            source = Path(path)
+            binary = source.suffix.lower() in _BINARY_MODELS
+            if binary:
+                entry = source.name
+                model, assets, metadata = self.server.repository.read_model_file(path), {}, None
+                _native.validate(entry, model, assets, "", self.server.task_seed)
+            elif source.suffix.lower() == ".urdf":
+                root, resolved = self.server.repository.source_location(path)
+                entry = "model.urdf"
+                model, assets = _urdf_bundle(Path(resolved), root)
+                metadata = None
+            else:
+                entry = "model.xml"
+                xml, assets, metadata = self.server.repository.compile(path)
+                model = xml.encode()
         except (OSError, ValueError) as error:
             self._error(400, str(error))
             return
@@ -110,11 +156,12 @@ class _Handler(BaseHTTPRequestHandler):
             "assets": names,
             "task": metadata is not None,
             "taskSeed": str(self.server.task_seed),
+            "model": entry,
         }
         boundary = uuid4().hex
         sections = [
             _part(boundary, "manifest", "application/json", json.dumps(manifest).encode()),
-            _part(boundary, "model", "application/xml", xml.encode()),
+            _part(boundary, "model", "application/octet-stream" if binary else "application/xml", model, binary=binary),
         ]
         if metadata is not None:
             sections.append(_part(boundary, "task", "application/json", metadata.encode()))

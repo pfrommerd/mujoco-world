@@ -20,13 +20,14 @@ def main() -> None:
     static = commands.add_parser("export", help="Write a self-contained static site")
     static.add_argument("world_dir", type=Path)
     static.add_argument("output_dir", type=Path)
+    static.add_argument("--format", choices=("mjb", "mjz"), default="mjb")
     for command in (local, static):
         command.add_argument("--task-seed", type=int, default=0)
     args = parser.parse_args()
 
     try:
         if args.command == "export":
-            print(export(args.world_dir, args.output_dir, task_seed=args.task_seed))
+            print(export(args.world_dir, args.output_dir, task_seed=args.task_seed, format=args.format))
         else:
             serve(args.root, args.port, args.task_seed, ip=args.ip, hosts=args.host)
     except (OSError, ValueError) as error:

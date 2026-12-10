@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 from typing import Literal, Protocol
 from weakref import WeakKeyDictionary
 
@@ -103,6 +104,11 @@ class Task:
     @property
     def action_size(self) -> int:
         return len(self.action_names)
+
+    @property
+    def keyboard(self) -> tuple[dict, ...]:
+        """Authored keyboard bindings for clients that provide interactive input."""
+        return deepcopy(tuple(self._spec.get("keyboard", ())))
 
     def _id(self, kind, name):
         key = (kind, name)

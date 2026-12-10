@@ -11,6 +11,9 @@ header { margin-bottom: 1rem; }
 h1 { margin: 0; font-size: clamp(1.35rem, 2.5vw, 1.85rem); font-weight: 630; overflow-wrap: anywhere; }
 #world-picker:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
 #world-path { width: min(26rem, 100%); flex: 0 1 auto; }
+#world-loading { width: min(26rem, 100%); margin-top: .5rem; }
+#world-loading-message { margin: 0 0 .25rem; color: #b9c6d5; }
+#world-progress { display: block; width: 100%; height: .65rem; accent-color: #8ce5f1; }
 #status { color: #ffbfad; margin: .35rem 0 0; }
 #status:empty { display: none; }
 #workspace { display: grid; grid-template-columns: minmax(0, 1fr) 19rem; gap: 1rem; }

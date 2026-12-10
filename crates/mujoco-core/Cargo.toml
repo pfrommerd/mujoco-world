@@ -7,13 +7,17 @@ license = "Apache-2.0"
 
 [features]
 default = ["rust-engine"]
-rust-engine = ["dep:nalgebra", "dep:parry3d-f64", "dep:quick-xml"]
-native-bindings = ["dep:libloading"]
+rust-engine = ["dep:nalgebra", "dep:parry3d-f64", "dep:png", "dep:quick-xml", "dep:serde", "dep:serde_json", "dep:zip"]
+native-bindings = ["dep:libloading", "dep:nalgebra", "dep:zip"]
 
 [dependencies]
 nalgebra = { version = "0.34", optional = true, default-features = false, features = ["std"] }
 parry3d-f64 = { version = "0.25.3", optional = true, default-features = false, features = ["required-features", "std", "alloc"] }
+png = { version = "0.18.1", optional = true }
 quick-xml = { version = "0.38", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libloading = { version = "0.8", optional = true }

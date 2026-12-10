@@ -1,6 +1,9 @@
 const element = (id) => document.getElementById(id);
 let view = element("view");
 const status = element("status");
+const loadingPanel = element("world-loading");
+const loadingMessage = element("world-loading-message");
+const progress = element("world-progress");
 const play = element("play");
 const step = element("step");
 const camera = element("camera");
@@ -22,10 +25,46 @@ let previousPointer;
 let inputs = [];
 let keys = new Map();
 
-async function fetchFile(path, read) {
+async function fetchFile(path, read, onBytes) {
   const response = await fetch(path);
   if (!response.ok) throw new Error(`Could not load ${path} (HTTP ${response.status})`);
-  return response[read]();
+  return trackDownload(response, onBytes)[read]();
+}
+
+function trackDownload(response, onBytes) {
+  if (!onBytes || !response.body) return response;
+  const body = response.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      onBytes(chunk.byteLength);
+      controller.enqueue(chunk);
+    },
+  }));
+  return new Response(body, { headers: response.headers });
+}
+
+function showLoading(message) {
+  loadingMessage.textContent = message;
+  progress.removeAttribute("value");
+  progress.removeAttribute("max");
+  loadingPanel.hidden = false;
+}
+
+function downloadProgress(total) {
+  showLoading("Downloading world…");
+  if (!Number.isSafeInteger(total) || total <= 0) return;
+  const [unit, scale] = total >= 1e6 ? ["megabyte", 1e6] :
+    total >= 1e3 ? ["kilobyte", 1e3] : ["byte", 1];
+  const size = new Intl.NumberFormat(undefined, {
+    style: "unit", unit, maximumFractionDigits: 1,
+  }).format(total / scale);
+  loadingMessage.textContent = `Downloading world (${size})…`;
+  progress.max = total;
+  progress.value = 0;
+  let received = 0;
+  return bytes => {
+    received += bytes;
+    progress.value = received;
+  };
 }
 
 function fail(error) {
@@ -282,14 +321,14 @@ function bindView() {
   resizeObserver.observe(view);
 }
 
-async function showWorld({ manifest, xml, task, assets }) {
+async function showWorld({ entry, model, taskSeed }) {
   runtime ??= import("./mujoco_world_web.js").then(async (module) => {
     await module.default();
     return module;
   });
   const module = await runtime;
   const canvas = view.cloneNode();
-  const next = await module.Viewer.load(canvas, xml, new Map(assets), task, BigInt(manifest.taskSeed));
+  const next = await module.Viewer.load(canvas, entry, model, BigInt(taskSeed));
   try {
     next.render(view.width, view.height);
   } catch (error) {
@@ -318,51 +357,53 @@ async function showWorld({ manifest, xml, task, assets }) {
 }
 
 async function readStaticWorld(manifest) {
-  const [xml, task, assets] = await Promise.all([
-    fetchFile("./world/model.xml", "text"),
-    manifest.task ? fetchFile("./world/task.json", "text") : "",
-    Promise.all(manifest.assets.map(async (asset) => {
-      const path = asset.split("/").map(encodeURIComponent).join("/");
-      const bytes = await fetchFile(`./world/${path}`, "arrayBuffer");
-      return [asset, new Uint8Array(bytes)];
-    })),
-  ]);
-  return { manifest, xml, task, assets };
+  const onBytes = downloadProgress(manifest.worldBytes);
+  const entry = manifest.model;
+  if (typeof entry !== "string" || !/^[^/\\]+\.(mjb|mjz|zip)$/i.test(entry)) {
+    throw new Error("Invalid model entry");
+  }
+  const bytes = await fetchFile(`./world/${encodeURIComponent(entry)}`, "arrayBuffer", onBytes);
+  return { entry, model: new Uint8Array(bytes), taskSeed: manifest.taskSeed };
 }
 
-async function readSourceWorld(endpoint, path) {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
+async function readSourceWorld(endpoint, path, taskSeed) {
+  const response = await fetch(`${endpoint}/${encodeURIComponent(path)}`);
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.error ?? `Could not load world (HTTP ${response.status})`);
   }
-  const parts = await response.formData();
-  const manifest = JSON.parse(parts.get("manifest"));
-  const assets = await Promise.all(manifest.assets.map(async (name, index) => {
-    const part = parts.get(`asset-${index}`);
-    return [name, new Uint8Array(await part.arrayBuffer())];
-  }));
-  return { manifest, assets, xml: parts.get("model"), task: parts.get("task") ?? "" };
+  const encoding = response.headers.get("Content-Encoding");
+  const total = !encoding || encoding.toLowerCase() === "identity" ?
+    Number(response.headers.get("Content-Length")) : undefined;
+  const bytes = await trackDownload(response, downloadProgress(total)).arrayBuffer();
+  return { entry: "model.mjb", model: new Uint8Array(bytes), taskSeed };
 }
 
-function showPicker(endpoint) {
+async function loadWorld(readWorld) {
+  try {
+    const world = await readWorld();
+    showLoading("Starting simulation…");
+    await showWorld(world);
+  } finally {
+    loadingPanel.hidden = true;
+  }
+}
+
+function showPicker({loadPath, taskSeed}) {
   const picker = element("world-picker");
   const path = element("world-path");
   picker.hidden = false;
-  status.textContent = "";
+  loadingPanel.hidden = true;
   picker.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy || loading || !path.value.trim()) return;
     loading = true;
     viewer?.clear_keyboard();
     loadButton.disabled = image.disabled = true;
-    status.textContent = "Loading world…";
+    status.textContent = "";
+    showLoading("Compiling world…");
     try {
-      await showWorld(await readSourceWorld(endpoint, path.value.trim()));
+      await loadWorld(() => readSourceWorld(loadPath, path.value.trim(), taskSeed));
     } catch (error) {
       status.textContent = error.message ?? String(error);
     } finally {
@@ -378,8 +419,11 @@ async function open() {
   }
   const manifest = await fetchFile("./world.json", "json");
   bindControls();
-  if (manifest.loadPath) showPicker(manifest.loadPath);
-  else await showWorld(await readStaticWorld(manifest));
+  if (manifest.loadPath) showPicker(manifest);
+  else await loadWorld(() => readStaticWorld(manifest));
 }
 
-open().catch(fail);
+open().catch(error => {
+  loadingPanel.hidden = true;
+  fail(error);
+});

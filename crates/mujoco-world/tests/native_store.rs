@@ -37,7 +37,7 @@ fn rust_store_mount_inside_an_existing_runtime() {
             .unwrap();
         assert!(bundle.schema().unwrap().is_empty());
         let world = bundle.compile(0, &Default::default()).unwrap();
-        assert_eq!(world.xml, "<mujoco model=\"mounted\"/>\n");
+        assert!(world.xml.starts_with("<mujoco model=\"mounted\">\n"));
         assert!(world.assets.is_empty());
         assert!(world.exports.is_empty());
     });

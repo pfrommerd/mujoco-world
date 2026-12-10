@@ -206,6 +206,32 @@ struct Context<'a> {
 }
 
 impl Metadata {
+    pub(crate) fn from_custom_text(json: &str) -> Result<Option<Self>, String> {
+        #[derive(Deserialize)]
+        struct Embedded {
+            version: u32,
+            task: Value,
+            exports: BTreeMap<String, String>,
+        }
+        let metadata: Embedded = serde_json::from_str(json)
+            .map_err(|error| format!("Invalid mujoco_world.task metadata: {error}"))?;
+        if metadata.version != 1 {
+            return Err(format!(
+                "Unsupported mujoco_world.task version {}",
+                metadata.version
+            ));
+        }
+        if metadata.task.is_null() {
+            return Ok(None);
+        }
+        let task = serde_json::from_value(metadata.task)
+            .map_err(|error| format!("Invalid mujoco_world.task metadata: {error}"))?;
+        Ok(Some(Self {
+            task,
+            exports: metadata.exports,
+        }))
+    }
+
     pub fn parse(json: &str) -> Result<Option<Self>, String> {
         if json.is_empty() {
             return Ok(None);
@@ -223,6 +249,41 @@ impl Metadata {
         model
             .joint_id(self.name(name))
             .ok_or_else(|| format!("Unknown task joint {name:?}"))
+    }
+
+    fn joint_slots(
+        &self,
+        model: &Model,
+        name: &str,
+        velocity: bool,
+    ) -> Result<std::ops::Range<usize>, String> {
+        let id = self.joint(model, name)?;
+        Ok(if velocity {
+            model.joint_dofs(id).unwrap()
+        } else {
+            model.joint_qpos(id).unwrap()
+        })
+    }
+
+    fn write_slots(&self, model: &Model, write: &Write) -> Result<Vec<usize>, String> {
+        let slots = self.joint_slots(model, &write.name, write.velocity)?;
+        let Some(index) = &write.index else {
+            return Ok(slots.collect());
+        };
+        let indexes = index
+            .as_array()
+            .map_or(std::slice::from_ref(index), Vec::as_slice);
+        indexes
+            .iter()
+            .map(|index| {
+                index
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .filter(|&index| index < slots.len())
+                    .map(|index| slots.start + index)
+                    .ok_or_else(|| format!("Invalid task coordinate for joint {:?}", write.name))
+            })
+            .collect()
     }
 
     pub fn camera(&self, model: &Model) -> Result<Option<usize>, String> {
@@ -275,7 +336,7 @@ impl Metadata {
     }
 
     pub fn reset(&self, model: &Model, seed: u64) -> Result<(Data, Run), String> {
-        let mut data = Data::new(model);
+        let mut data = model.make_data()?;
         let mut reset_valid = true;
         let mut run = Run {
             values: BTreeMap::new(),
@@ -302,13 +363,19 @@ impl Metadata {
             let moving = separation
                 .moving
                 .iter()
-                .map(|name| self.joint(model, name))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|name| self.joint_slots(model, name, false))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
             let fixed = separation
                 .fixed
                 .iter()
-                .map(|name| self.joint(model, name))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|name| self.joint_slots(model, name, false))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
             if moving.len() != fixed.len()
                 || separation.attempts == 0
                 || separation.attempts > 100_000
@@ -322,8 +389,10 @@ impl Metadata {
                 .iter()
                 .filter(|write| !write.velocity)
                 .filter_map(|write| {
-                    moving
-                        .contains(&self.joint(model, &write.name).ok()?)
+                    self.write_slots(model, write)
+                        .ok()?
+                        .iter()
+                        .any(|slot| moving.contains(slot))
                         .then_some(write)
                 })
                 .collect::<Vec<_>>();
@@ -332,7 +401,7 @@ impl Metadata {
                 let distance = moving
                     .iter()
                     .zip(&fixed)
-                    .map(|(&a, &b)| (data.qpos[a] - data.qpos[b]).powi(2))
+                    .map(|(&a, &b)| (data.qpos()[a] - data.qpos()[b]).powi(2))
                     .sum::<f64>();
                 separated = distance.sqrt() >= separation.distance;
                 if separated {
@@ -347,7 +416,8 @@ impl Metadata {
             }
             reset_valid &= separated;
         }
-        data.kinematics(model);
+        data.normalize_quaternions();
+        data.kinematics();
         let actions = self.action_controls(model)?;
         let mut start = 0;
         for group in &self.task.controls {
@@ -361,14 +431,14 @@ impl Metadata {
                 for name in &osc.joints {
                     self.joint(model, name)?;
                 }
-                data.set_controller_reference(model, index);
+                data.set_controller_reference(index)?;
             }
             for (expr, (_, index)) in group
                 .initial
                 .iter()
                 .zip(&actions[start..start + group.names.len()])
             {
-                data.ctrl[*index] = Context {
+                data.ctrl_mut()[*index] = Context {
                     meta: self,
                     model,
                     data: &data,
@@ -382,7 +452,7 @@ impl Metadata {
             start += group.names.len();
         }
         for _ in 0..self.task.settle {
-            data.step(model)?;
+            data.step()?;
         }
         let context = Context {
             meta: self,
@@ -415,18 +485,7 @@ impl Metadata {
         write: &Write,
         seed: u64,
     ) -> Result<(), String> {
-        let index = self.joint(model, &write.name)?;
-        if let Some(index) = &write.index
-            && index.as_u64() != Some(0)
-            && !index
-                .as_array()
-                .is_some_and(|items| items.len() == 1 && items[0].as_u64() == Some(0))
-        {
-            return Err(format!(
-                "Invalid coordinate for scalar task joint {:?}",
-                write.name
-            ));
-        }
+        let slots = self.write_slots(model, write)?;
         let context = Context {
             meta: self,
             model,
@@ -434,14 +493,22 @@ impl Metadata {
             state: &BTreeMap::new(),
             random_seed: Some(seed),
         };
-        let [value] = context.evaluate(&write.value)?.numbers()?;
-        if !value.is_finite() {
-            return Err("Task reset produced nonfinite coordinates".into());
+        let value = context.evaluate(&write.value)?;
+        let values = value.scalars();
+        if values.len() != slots.len() || values.iter().any(|value| !value.number().is_finite()) {
+            return Err(format!(
+                "Task reset for {:?} needs {} finite coordinates",
+                write.name,
+                slots.len()
+            ));
         }
-        if write.velocity {
-            data.qvel[index] = value;
+        let target = if write.velocity {
+            data.qvel_mut()
         } else {
-            data.qpos[index] = value;
+            data.qpos_mut()
+        };
+        for (slot, value) in slots.into_iter().zip(values) {
+            target[slot] = value.number();
         }
         Ok(())
     }
@@ -484,7 +551,7 @@ impl Metadata {
             );
         }
         let observation = if named.is_empty() {
-            serde_json::json!({"qpos": data.qpos, "qvel": data.qvel})
+            serde_json::json!({"qpos": data.qpos(), "qvel": data.qvel()})
         } else if let Some(unnamed) = named.remove("") {
             unnamed
         } else {
@@ -542,12 +609,19 @@ impl Context<'_> {
         match op {
             "const" => Sample::from_json(&expr["value"]),
             "qpos" | "qvel" => {
-                let id = self.meta.joint(self.model, string(&expr["name"])?)?;
-                Ok(Sample::number(if op == "qpos" {
-                    self.data.qpos[id]
+                let velocity = op == "qvel";
+                let slots = self
+                    .meta
+                    .joint_slots(self.model, string(&expr["name"])?, velocity)?;
+                let values = if velocity {
+                    &self.data.qvel()[slots]
                 } else {
-                    self.data.qvel[id]
-                }))
+                    &self.data.qpos()[slots]
+                };
+                Ok(match values {
+                    [value] => Sample::number(*value),
+                    values => Sample::vector(values.iter().copied()),
+                })
             }
             "pos" | "quat" => {
                 let name = self.meta.name(string(&expr["name"])?);
@@ -555,13 +629,13 @@ impl Context<'_> {
                     index.and_then(|i| poses.get(i)).copied()
                 };
                 let pose = match string(&expr["kind"])? {
-                    "geom" => lookup(self.model.geom_id(name), &self.data.geom_poses),
-                    "body" => lookup(self.model.body_id(name), &self.data.body_poses),
-                    "site" => lookup(self.model.site_id(name), &self.data.site_poses),
+                    "geom" => lookup(self.model.geom_id(name), self.data.geom_poses()),
+                    "body" => lookup(self.model.body_id(name), self.data.body_poses()),
+                    "site" => lookup(self.model.site_id(name), self.data.site_poses()),
                     "camera" => self
                         .model
                         .camera_id(name)
-                        .map(|id| self.model.camera_pose(&self.data.body_poses, id)),
+                        .map(|id| self.data.camera_pose(id)),
                     _ => None,
                 }
                 .ok_or_else(|| format!("Unknown task pose {name:?}"))?;

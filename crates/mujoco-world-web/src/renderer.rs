@@ -1,7 +1,9 @@
 //! Browser WebGPU rendering. Assets are uploaded once per canvas.
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use mujoco_core::{Data, Mesh, Model, Shape};
-use nalgebra::{Isometry3, Matrix4, Orthographic3, Perspective3, Vector3};
+use mujoco_core::{Data, Mesh, MeshAttributes, Model, Shape, TendonPoint};
+use nalgebra::{
+    Isometry3, Matrix4, Orthographic3, Perspective3, Translation3, UnitQuaternion, Vector3,
+};
 use web_sys::HtmlCanvasElement;
 use wgpu::{self as gpu, util::DeviceExt};
 
@@ -84,7 +86,7 @@ impl View {
         let near = (orbit.scale * 0.001).clamp(0.0001, 0.05);
         let far = orbit.scale.max(1.) * 1000.;
         let (projection, pose) = if let Some(camera) = camera {
-            let authored = &model.cameras[camera];
+            let authored = &model.cameras()[camera];
             let projection = if authored.orthographic {
                 let height = authored.fovy * 0.5;
                 Orthographic3::new(
@@ -99,7 +101,7 @@ impl View {
             } else {
                 Perspective3::new(aspect, authored.fovy.to_radians(), near, far).to_homogeneous()
             };
-            (projection, model.camera_pose(&data.body_poses, camera))
+            (projection, data.camera_pose(camera))
         } else {
             let (yaw_sin, yaw_cos) = orbit.yaw.sin_cos();
             let (pitch_sin, pitch_cos) = orbit.pitch.sin_cos();
@@ -147,17 +149,21 @@ impl Orbit {
     pub fn frame(model: &Model, data: &Data) -> Self {
         let mut low = V3::repeat(f64::INFINITY);
         let mut high = V3::repeat(f64::NEG_INFINITY);
-        for (geom, pose) in model.geoms.iter().zip(&data.geom_poses) {
+        for (geom, pose) in model.geoms().iter().zip(data.geom_poses()) {
             if geom.shape == Shape::Plane {
                 continue;
             }
             let center = pose.translation.vector;
             let radius = match geom.shape {
-                Shape::Mesh(i) => model.meshes[i]
+                Shape::Mesh(i) => model.meshes()[i]
                     .vertices
                     .iter()
                     .map(V3::norm)
                     .fold(0., f64::max),
+                Shape::HeightField(i) => {
+                    let [x, y, elevation, depth] = model.heightfields()[i].size;
+                    V3::new(x, y, elevation.max(depth)).norm()
+                }
                 Shape::Sphere => geom.size.x,
                 _ => geom.size.norm(),
             };
@@ -255,7 +261,19 @@ impl Renderer {
         let alpha_pipeline = make_pipeline(&device, &layout, &shader, config.format, true);
         let geometry = [plane(), cube(), sphere(), cylinder()]
             .into_iter()
-            .chain(model.meshes.iter().map(triangles))
+            .chain(
+                model
+                    .meshes()
+                    .iter()
+                    .zip(model.mesh_attributes())
+                    .map(|(mesh, attributes)| triangles(mesh, attributes)),
+            )
+            .chain(
+                model
+                    .heightfields()
+                    .iter()
+                    .map(|field| field.triangles().flat_map(face_vertices).collect()),
+            )
             .map(|vertices| {
                 let buffer = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
                     label: Some("Static MuJoCo mesh"),
@@ -268,7 +286,7 @@ impl Renderer {
                 }
             })
             .collect();
-        let count = model.geoms.len() + model.sites().count();
+        let count = model.geoms().len() + model.sites().len();
         let instance_buffer = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("World transforms"),
             size: (count.max(1) * std::mem::size_of::<Instance>()) as u64,
@@ -346,15 +364,15 @@ impl Renderer {
             transform: view.matrix().cast::<f32>().into(),
             lights: [Light::zeroed(); 8],
         };
-        if model.lights.is_empty() {
+        if model.lights().is_empty() {
             uniforms.lights[0] = Light {
                 vector: [-0.45, -0.35, 1., 0.],
                 ambient: [0.55, 0.55, 0.55, 0.],
                 diffuse: [0.45, 0.45, 0.45, 0.],
             };
         }
-        for (uniform, light) in uniforms.lights.iter_mut().zip(&model.lights) {
-            let pose = &data.body_poses[light.body];
+        for (uniform, light) in uniforms.lights.iter_mut().zip(model.lights()) {
+            let pose = &data.body_poses()[light.body];
             let (vector, w) = if light.directional {
                 (-pose.transform_vector(&light.direction), 0.)
             } else {
@@ -371,19 +389,59 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera, 0, bytes_of(&uniforms));
         let visible = |group| groups.is_none_or(|groups| groups.contains(&group));
-        for (index, (geom, pose)) in model.geoms.iter().zip(&data.geom_poses).enumerate() {
+        self.instances
+            .truncate(model.geoms().len() + model.sites().len());
+        for (index, (geom, pose)) in model.geoms().iter().zip(data.geom_poses()).enumerate() {
             let size = dimensions(geom.shape, geom.size, scale);
-            self.instances[index] = transform(pose, size, geom.rgba);
+            self.instances[index] = transform(pose, geom.shape, size, geom.rgba);
         }
-        for (index, (_, _, _, rgba, _)) in model.sites().enumerate() {
-            let (shape, size) = model.site_shape(index);
-            self.instances[model.geoms.len() + index] = transform(
-                &data.site_poses[index],
+        for (index, site) in model.sites().iter().enumerate() {
+            let (shape, size) = (site.shape, site.size);
+            self.instances[model.geoms().len() + index] = transform(
+                &data.site_poses()[index],
+                shape,
                 dimensions(shape, size, scale),
-                rgba,
+                site.rgba,
             );
         }
+        let camera = view.pose.inverse();
+        let mut tendon_draws = Vec::new();
+        for (id, tendon) in model.tendons().iter().enumerate() {
+            if !visible(tendon.group) || tendon.rgba[3] <= 0. || tendon.width <= 0. {
+                continue;
+            }
+            if let Some(path) = data.tendon_path(id) {
+                tendon_segments(model, data, path, |a, b| {
+                    let delta = b - a;
+                    let length = delta.norm();
+                    if length <= 1e-15 {
+                        return;
+                    }
+                    let center = (a + b) * 0.5;
+                    let rotation = UnitQuaternion::rotation_between(&V3::z(), &(delta / length))
+                        .unwrap_or_else(|| {
+                            UnitQuaternion::from_axis_angle(&V3::x_axis(), std::f64::consts::PI)
+                        });
+                    let pose = Isometry3::from_parts(Translation3::from(center), rotation);
+                    let size = V3::new(tendon.width, tendon.width, length * 0.5);
+                    let index = self.instances.len() as u32;
+                    let depth = camera.transform_point(&center.into()).z;
+                    self.instances
+                        .push(transform(&pose, Shape::Cylinder, size, tendon.rgba));
+                    tendon_draws.push((index, depth, tendon.rgba[3]));
+                });
+            }
+        }
         if !self.instances.is_empty() {
+            let bytes = (self.instances.len() * std::mem::size_of::<Instance>()) as u64;
+            if bytes > self.instance_buffer.size() {
+                self.instance_buffer = self.device.create_buffer(&gpu::BufferDescriptor {
+                    label: Some("World transforms"),
+                    size: bytes.next_power_of_two(),
+                    usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
             self.queue
                 .write_buffer(&self.instance_buffer, 0, cast_slice(&self.instances));
         }
@@ -430,25 +488,28 @@ impl Renderer {
                     transparent.push((mesh, index, depth));
                 }
             };
-            let camera = view.pose.inverse();
-            for (index, (geom, pose)) in model.geoms.iter().zip(&data.geom_poses).enumerate() {
+            let mesh = |shape| mesh_index(shape, model.meshes().len());
+            for (index, (geom, pose)) in model.geoms().iter().zip(data.geom_poses()).enumerate() {
                 if visible(geom.group) {
                     let depth = camera.transform_point(&pose.translation.vector.into()).z;
-                    draw(mesh_index(geom.shape), index as u32, depth, geom.rgba[3]);
+                    draw(mesh(geom.shape), index as u32, depth, geom.rgba[3]);
                 }
             }
-            for (index, (_, _, _, rgba, group)) in model.sites().enumerate() {
-                if visible(group) {
+            for (index, site) in model.sites().iter().enumerate() {
+                if visible(site.group) {
                     let depth = camera
-                        .transform_point(&data.site_poses[index].translation.vector.into())
+                        .transform_point(&data.site_poses()[index].translation.vector.into())
                         .z;
                     draw(
-                        mesh_index(model.site_shape(index).0),
-                        (model.geoms.len() + index) as u32,
+                        mesh(site.shape),
+                        (model.geoms().len() + index) as u32,
                         depth,
-                        rgba[3],
+                        site.rgba[3],
                     );
                 }
+            }
+            for (index, depth, alpha) in tendon_draws {
+                draw(mesh(Shape::Cylinder), index, depth, alpha);
             }
             transparent.sort_by(|a, b| a.2.total_cmp(&b.2));
             if !transparent.is_empty() {
@@ -531,24 +592,30 @@ fn dimensions(shape: Shape, size: V3, scale: f64) -> V3 {
             1.,
         ),
         Shape::Sphere => V3::repeat(size.x),
+        Shape::Capsule => V3::new(size.x, size.x, size.x + size.y),
         Shape::Cylinder => V3::new(size.x, size.x, size.y),
-        Shape::Box => size,
-        Shape::Mesh(_) => V3::repeat(1.),
+        Shape::Box | Shape::Ellipsoid => size,
+        Shape::Mesh(_) | Shape::HeightField(_) => V3::repeat(1.),
     }
 }
 
-fn transform(pose: &Isometry3<f64>, dimensions: V3, rgba: [f32; 4]) -> Instance {
+fn transform(pose: &Isometry3<f64>, shape: Shape, dimensions: V3, rgba: [f32; 4]) -> Instance {
     let matrix = pose
         .to_homogeneous()
         .prepend_nonuniform_scaling(&dimensions);
     let rotation = pose.rotation.to_rotation_matrix();
+    let normal_scale = if shape == Shape::Ellipsoid {
+        dimensions.map(f64::recip)
+    } else {
+        V3::repeat(1.)
+    };
     Instance {
         transform: matrix.cast::<f32>().into(),
         rotation: std::array::from_fn(|column| {
             [
-                rotation[(0, column)] as f32,
-                rotation[(1, column)] as f32,
-                rotation[(2, column)] as f32,
+                (rotation[(0, column)] * normal_scale[column]) as f32,
+                (rotation[(1, column)] * normal_scale[column]) as f32,
+                (rotation[(2, column)] * normal_scale[column]) as f32,
                 0.,
             ]
         }),
@@ -556,13 +623,85 @@ fn transform(pose: &Isometry3<f64>, dimensions: V3, rgba: [f32; 4]) -> Instance 
     }
 }
 
-fn mesh_index(shape: Shape) -> usize {
+fn mesh_index(shape: Shape, mesh_count: usize) -> usize {
     match shape {
         Shape::Plane => 0,
         Shape::Box => 1,
-        Shape::Sphere => 2,
+        Shape::Sphere | Shape::Capsule | Shape::Ellipsoid => 2,
         Shape::Cylinder => 3,
         Shape::Mesh(index) => 4 + index,
+        Shape::HeightField(index) => 4 + mesh_count + index,
+    }
+}
+
+fn tendon_segments(model: &Model, data: &Data, path: &[TendonPoint], mut draw: impl FnMut(V3, V3)) {
+    let position = |point| match point {
+        TendonPoint::Site(point)
+        | TendonPoint::Wrap {
+            position: point, ..
+        } => Some(point),
+        TendonPoint::Pulley => None,
+    };
+    for (i, points) in path.windows(2).enumerate() {
+        let (Some(a), Some(b)) = (position(points[0]), position(points[1])) else {
+            continue;
+        };
+        if let [TendonPoint::Wrap { geom, .. }, TendonPoint::Wrap { .. }] = points
+            && let (Some(previous), Some(next)) = (
+                i.checked_sub(1)
+                    .and_then(|id| path.get(id))
+                    .copied()
+                    .and_then(position),
+                path.get(i + 2).copied().and_then(position),
+            )
+            && let Some(geom_data) = model.geoms().get(*geom)
+        {
+            let pose = &data.geom_poses()[*geom];
+            let (origin, radius) = (pose.translation.vector, geom_data.size.x);
+            let axis = if geom_data.shape == Shape::Cylinder {
+                pose.rotation * V3::z()
+            } else {
+                V3::zeros()
+            };
+            let [height_a, height_b] = [axis.dot(&(a - origin)), axis.dot(&(b - origin))];
+            let u = a - origin - axis * height_a;
+            let v = b - origin - axis * height_b;
+            let normal = u.cross(&(a - previous)) + v.cross(&(next - b));
+            let normal = if geom_data.shape == Shape::Cylinder {
+                let winding = axis.dot(&normal);
+                let winding = if winding.abs() < 1e-15 {
+                    axis.dot(&u.cross(&v))
+                } else {
+                    winding
+                };
+                if winding >= 0. { axis } else { -axis }
+            } else {
+                normal.try_normalize(1e-15).unwrap_or_else(|| u.cross(&v))
+            };
+            if let (Some(u), Some(normal)) = (u.try_normalize(1e-15), normal.try_normalize(1e-15)) {
+                let tangent = normal.cross(&u).normalize();
+                let mut angle = tangent.dot(&v).atan2(u.dot(&v));
+                if angle < -1e-6 {
+                    angle += std::f64::consts::TAU;
+                }
+                let count = (angle.max(0.) / std::f64::consts::PI * 24.)
+                    .round()
+                    .clamp(1., 24.) as u32;
+                let mut start = a;
+                for segment in 1..count {
+                    let fraction = segment as f64 / count as f64;
+                    let (sin, cos) = (angle * fraction).sin_cos();
+                    let end = origin
+                        + radius * (u * cos + tangent * sin)
+                        + axis * (height_a + fraction * (height_b - height_a));
+                    draw(start, end);
+                    start = end;
+                }
+                draw(start, b);
+                continue;
+            }
+        }
+        draw(a, b);
     }
 }
 
@@ -661,18 +800,31 @@ fn cylinder() -> Vec<Vertex> {
     vertices
 }
 
-fn triangles(mesh: &Mesh) -> Vec<Vertex> {
+fn triangles(mesh: &Mesh, attributes: &MeshAttributes) -> Vec<Vertex> {
     mesh.faces
         .iter()
-        .flat_map(|face| {
-            let [a, b, c] = face.map(|i| mesh.vertices[i as usize]);
-            let normal = (b - a)
-                .cross(&(c - a))
-                .try_normalize(1e-15)
-                .unwrap_or_else(V3::z);
-            [vertex(a, normal), vertex(b, normal), vertex(c, normal)]
+        .zip(&attributes.face_normals)
+        .flat_map(|(face, normal_indices)| {
+            let mut vertices = face_vertices(face.map(|i| mesh.vertices[i as usize]));
+            for (vertex, &index) in vertices.iter_mut().zip(normal_indices) {
+                if let Some(&normal) = attributes.normals.get(index as usize) {
+                    let alignment = Vector3::from(normal).dot(&Vector3::from(vertex.normal));
+                    if !attributes.texcoords.is_empty() || alignment >= 0.8 {
+                        vertex.normal = normal;
+                    }
+                }
+            }
+            vertices
         })
         .collect()
+}
+
+fn face_vertices([a, b, c]: [V3; 3]) -> [Vertex; 3] {
+    let normal = (b - a)
+        .cross(&(c - a))
+        .try_normalize(1e-15)
+        .unwrap_or_else(V3::z);
+    [vertex(a, normal), vertex(b, normal), vertex(c, normal)]
 }
 
 pub fn pick(
@@ -684,7 +836,7 @@ pub fn pick(
 ) -> Option<(usize, V3)> {
     let mut closest = None;
     let mut distance = f64::INFINITY;
-    for (geom, pose) in model.geoms.iter().zip(&data.geom_poses) {
+    for (geom, pose) in model.geoms().iter().zip(data.geom_poses()) {
         if geom.rgba[3] <= 0. {
             continue;
         }
@@ -699,6 +851,21 @@ pub fn pick(
                     None
                 } else {
                     Some(projection - discriminant.sqrt())
+                }
+            }
+            Shape::Ellipsoid => {
+                let start = start.component_div(&geom.size);
+                let ray = ray.component_div(&geom.size);
+                let a = ray.norm_squared();
+                let b = start.dot(&ray);
+                let discriminant = b * b - a * (start.norm_squared() - 1.);
+                if a > 0. && discriminant >= 0. {
+                    let root = discriminant.sqrt();
+                    [(-b - root) / a, (-b + root) / a]
+                        .into_iter()
+                        .find(|&t| t >= 0.)
+                } else {
+                    None
                 }
             }
             Shape::Plane if ray.z < -1e-10 => {
@@ -726,31 +893,40 @@ pub fn pick(
                 }
                 (enter <= leave).then_some(enter)
             }
-            Shape::Cylinder => ray_cylinder(start, ray, geom.size.x, geom.size.y),
+            Shape::Cylinder => ray_cylinder(start, ray, geom.size.x, geom.size.y, true),
+            Shape::Capsule => {
+                let mut hit = ray_cylinder(start, ray, geom.size.x, geom.size.y, false);
+                for sign in [-1., 1.] {
+                    let base = start - V3::z() * (sign * geom.size.y);
+                    let projection = base.dot(&ray);
+                    let discriminant =
+                        projection * projection - base.norm_squared() + geom.size.x.powi(2);
+                    if discriminant >= 0. {
+                        for distance in [
+                            -projection - discriminant.sqrt(),
+                            -projection + discriminant.sqrt(),
+                        ] {
+                            if distance >= 0. && sign * (base.z + distance * ray.z) >= 0. {
+                                hit = Some(hit.map_or(distance, |old| old.min(distance)));
+                            }
+                        }
+                    }
+                }
+                hit
+            }
             Shape::Mesh(i) => {
-                let mesh = &model.meshes[i];
+                let mesh = &model.meshes()[i];
                 mesh.faces
                     .iter()
                     .filter_map(|face| {
-                        let [a, b, c] = face.map(|i| mesh.vertices[i as usize]);
-                        let (edge, other) = (b - a, c - a);
-                        let perpendicular = ray.cross(&other);
-                        let determinant = edge.dot(&perpendicular);
-                        if determinant <= 1e-12 {
-                            return None;
-                        }
-                        let translation = start - a;
-                        let u = translation.dot(&perpendicular) / determinant;
-                        if !(0. ..=1.).contains(&u) {
-                            return None;
-                        }
-                        let cross = translation.cross(&edge);
-                        let v = ray.dot(&cross) / determinant;
-                        let t = other.dot(&cross) / determinant;
-                        (v >= 0. && u + v <= 1. && t > 0.).then_some(t)
+                        ray_triangle(start, ray, face.map(|i| mesh.vertices[i as usize]))
                     })
                     .min_by(f64::total_cmp)
             }
+            Shape::HeightField(id) => model.heightfields()[id]
+                .triangles()
+                .filter_map(|triangle| ray_triangle(start, ray, triangle))
+                .min_by(f64::total_cmp),
         };
         if let Some(t) = hit
             && t > 0.
@@ -766,7 +942,25 @@ pub fn pick(
         .then_some((body, origin + direction * distance))
 }
 
-fn ray_cylinder(start: V3, ray: V3, radius: f64, half_height: f64) -> Option<f64> {
+fn ray_triangle(start: V3, ray: V3, [a, b, c]: [V3; 3]) -> Option<f64> {
+    let (edge, other) = (b - a, c - a);
+    let perpendicular = ray.cross(&other);
+    let determinant = edge.dot(&perpendicular);
+    if determinant <= 1e-12 {
+        return None;
+    }
+    let translation = start - a;
+    let u = translation.dot(&perpendicular) / determinant;
+    if !(0. ..=1.).contains(&u) {
+        return None;
+    }
+    let cross = translation.cross(&edge);
+    let v = ray.dot(&cross) / determinant;
+    let t = other.dot(&cross) / determinant;
+    (v >= 0. && u + v <= 1. && t > 0.).then_some(t)
+}
+
+fn ray_cylinder(start: V3, ray: V3, radius: f64, half_height: f64, closed: bool) -> Option<f64> {
     let quadratic = ray.xy().norm_squared();
     let projection = start.xy().dot(&ray.xy());
     let discriminant =
@@ -779,7 +973,7 @@ fn ray_cylinder(start: V3, ray: V3, radius: f64, half_height: f64) -> Option<f64
         .filter(|&t| (start.z + t * ray.z).abs() <= half_height);
     let caps = [-half_height, half_height]
         .into_iter()
-        .filter(|_| ray.z.abs() > 1e-12)
+        .filter(|_| closed && ray.z.abs() > 1e-12)
         .map(|z| (z - start.z) / ray.z)
         .filter(|&t| (start.xy() + t * ray.xy()).norm_squared() <= radius.powi(2));
     sides.chain(caps).filter(|&t| t > 0.).min_by(f64::total_cmp)

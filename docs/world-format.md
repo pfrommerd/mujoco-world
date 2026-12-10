@@ -167,7 +167,8 @@ task.keyboard([
 
 Key codes must be unique within the world. Held keys update commands during
 playback and releasing a key leaves its command at the current value. The
-bindings travel with task metadata when you export with `include_task=True`.
+bindings travel in the model's `mujoco_world.task` custom text, along with the
+reset, observation, and reward definitions.
 
 ### Running tasks from Python
 
@@ -183,6 +184,22 @@ When you advance MuJoCo directly, call `mj_forward` to refresh derived poses,
 then call `task.record_tick(data)` to update task state and get the outcome.
 `task.evaluate(data)` reads observations, reward, success, and termination
 without advancing simulation or task state.
+
+To reconstruct a task from a MuJoCo model, call `CompiledWorld.from_model(model)`.
+The returned world shares the supplied model. Its `task.keyboard` exposes the
+authored bindings. Models compiled by this package carry the metadata in XML,
+MJZ, and MJB exports.
+
+```python
+from pathlib import Path
+from mujoco_world import AssetRepository, CompiledWorld
+
+world = AssetRepository.discover().load("@pusht/pusht").compile()
+world.write_mjz("pusht.mjz")
+Path("pusht.mjb").write_bytes(world.to_mjb())
+task = CompiledWorld.from_model(world.model).task
+data = task.reset(seed=7)
+```
 
 Choose `mode="image"` or `mode="both"` and supply a `Rendering` callback
 for image observations. See the [benchmark content guide](../content/README.md)

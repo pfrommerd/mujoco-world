@@ -1,5 +1,7 @@
 from .obstore.store import ObjectStore
 
+def pack_mjz(xml: bytes, assets: dict[str, bytes]) -> bytes: ...
+
 class AssetRepository:
     def __init__(self) -> None: ...
     @staticmethod

@@ -17,7 +17,11 @@
         <input id="world-path" name="path" type="text" placeholder="examples/world.tsx or @pusht/pusht" required spellcheck="false" autocomplete="off">
         <button id="load-world" type="submit">Load</button>
       </form>
-      <p id="status" role="status">Loading world…</p>
+      <div id="world-loading">
+        <p id="world-loading-message" role="status">Loading world…</p>
+        <progress id="world-progress" aria-label="World loading progress"></progress>
+      </div>
+      <p id="status" role="status"></p>
     </header>
     <div id="workspace" hidden>
       <section class="viewport" aria-label="Simulation view">

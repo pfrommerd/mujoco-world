@@ -20,8 +20,22 @@ pub struct World {
 
 impl World {
     pub fn load(xml: &str, assets: &Assets, task: &str, seed: u64) -> Result<Self, String> {
-        let model = Model::from_xml(xml, assets)?;
-        let metadata = task::Metadata::parse(task)?;
+        Self::load_bytes("model.xml", xml.as_bytes(), assets, task, seed)
+    }
+
+    pub fn load_bytes(
+        entry: &str,
+        bytes: &[u8],
+        assets: &Assets,
+        task: &str,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let model = Model::from_bytes(entry, bytes, assets)?;
+        let metadata = if let Some(text) = model.custom_text(mujoco_core::TASK_TEXT) {
+            task::Metadata::from_custom_text(text)?
+        } else {
+            task::Metadata::parse(task)?
+        };
         let keyboard = metadata
             .as_ref()
             .map(|metadata| metadata.keyboard(&model))
@@ -31,7 +45,7 @@ impl World {
             let (data, run) = metadata.reset(&model, seed)?;
             (data, Some((metadata, run)))
         } else {
-            (Data::new(&model), None)
+            (model.make_data()?, None)
         };
         Ok(Self {
             model,
@@ -47,7 +61,7 @@ impl World {
         if let Some((task, run)) = &mut self.task {
             (self.data, *run) = task.reset(&self.model, self.seed)?;
         } else {
-            self.data = Data::new(&self.model);
+            self.data.reset();
         }
         Ok(())
     }
@@ -56,7 +70,7 @@ impl World {
 #[cfg(all(feature = "extension-module", not(target_arch = "wasm32")))]
 mod python {
     use super::*;
-    use mujoco_world_compiler::{AssetRepository, CompiledWorld};
+    use mujoco_world_compiler::{AssetRepository, CompiledWorld, pack_mjz};
     use pyo3::{
         exceptions::PyValueError,
         prelude::*,
@@ -101,16 +115,7 @@ mod python {
                 exports,
                 ..
             } = py
-                .detach(|| {
-                    let source = if source.starts_with('@') {
-                        source.to_owned()
-                    } else {
-                        self.local_source(source)?
-                    };
-                    self.repository
-                        .load(&source)?
-                        .compile(0, &Default::default())
-                })
+                .detach(|| self.compile_source(source))
                 .map_err(PyValueError::new_err)?;
             let metadata = task
                 .map(|task| serde_json::json!({ "task": task, "exports": exports }).to_string());
@@ -120,9 +125,78 @@ mod python {
             }
             Ok((xml, files, metadata))
         }
+
+        fn compile_mjb<'py>(&self, py: Python<'py>, source: &str) -> PyResult<Bound<'py, PyBytes>> {
+            let bytes = py
+                .detach(|| {
+                    let path = Path::new(source);
+                    let is_archive =
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ["mjb", "mjz", "zip"]
+                                    .iter()
+                                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+                            });
+                    let model = if is_archive && !source.starts_with('@') {
+                        let resolved = self.local_source(source)?;
+                        let bytes = std::fs::read(&resolved)
+                            .map_err(|error| format!("{resolved}: {error}"))?;
+                        let entry = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .ok_or("Invalid model filename")?;
+                        Model::from_bytes(entry, &bytes, &Assets::new())?
+                    } else {
+                        let world = self.compile_source(source)?;
+                        let assets = world
+                            .assets
+                            .into_iter()
+                            .map(|(name, bytes)| (name, bytes.to_vec()))
+                            .collect();
+                        Model::from_xml(&world.xml, &assets)?
+                    };
+                    model.to_hermetic_mjb()
+                })
+                .map_err(PyValueError::new_err)?;
+            Ok(PyBytes::new(py, &bytes))
+        }
+
+        fn read_model_file<'py>(
+            &self,
+            py: Python<'py>,
+            source: &str,
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let data = py
+                .detach(|| {
+                    let path = self.local_source(source)?;
+                    std::fs::read(&path).map_err(|error| format!("{path}: {error}"))
+                })
+                .map_err(PyValueError::new_err)?;
+            Ok(PyBytes::new(py, &data))
+        }
+
+        fn source_location(&self, py: Python<'_>, source: &str) -> PyResult<(PathBuf, String)> {
+            py.detach(|| {
+                self.local_source(source)
+                    .map(|path| (self.root.clone(), path))
+            })
+            .map_err(PyValueError::new_err)
+        }
     }
 
     impl SourceRepository {
+        fn compile_source(&self, source: &str) -> Result<CompiledWorld, String> {
+            let source = if source.starts_with('@') {
+                source.to_owned()
+            } else {
+                self.local_source(source)?
+            };
+            self.repository
+                .load(&source)?
+                .compile(0, &Default::default())
+        }
+
         fn local_source(&self, source: &str) -> Result<String, String> {
             if source.contains("://") {
                 return Err("Enter a local source path or a configured repository alias".into());
@@ -143,21 +217,52 @@ mod python {
     }
 
     #[pyfunction]
+    fn encode_mjb<'py>(
+        py: Python<'py>,
+        entry: String,
+        model: Vec<u8>,
+        assets: Assets,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .detach(|| Model::from_bytes(&entry, &model, &assets)?.to_hermetic_mjb())
+            .map_err(PyValueError::new_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    #[pyfunction]
+    fn encode_mjz<'py>(
+        py: Python<'py>,
+        xml: Vec<u8>,
+        assets: Assets,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .detach(|| pack_mjz(&xml, &assets))
+            .map_err(PyValueError::new_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    #[pyfunction]
     fn validate(
         py: Python<'_>,
-        xml: String,
+        entry: String,
+        model: Vec<u8>,
         assets: Assets,
         metadata: String,
         task_seed: u64,
     ) -> PyResult<String> {
-        py.detach(|| World::load(&xml, &assets, &metadata, task_seed).map(|world| world.model.name))
-            .map_err(PyValueError::new_err)
+        py.detach(|| {
+            World::load_bytes(&entry, &model, &assets, &metadata, task_seed)
+                .map(|world| world.model.name().to_owned())
+        })
+        .map_err(PyValueError::new_err)
     }
 
     #[pymodule]
     fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<SourceRepository>()?;
         module.add_function(wrap_pyfunction!(validate, module)?)?;
+        module.add_function(wrap_pyfunction!(encode_mjb, module)?)?;
+        module.add_function(wrap_pyfunction!(encode_mjz, module)?)?;
         Ok(())
     }
 }

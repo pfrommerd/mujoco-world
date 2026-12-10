@@ -1,8 +1,15 @@
 //! Contacts following MuJoCo's signed-distance and normal conventions.
-use nalgebra::UnitQuaternion;
-use parry3d_f64::{bounding_volume::BoundingVolume, query};
+use nalgebra::{Point3, UnitQuaternion};
+use parry3d_f64::{
+    bounding_volume::{Aabb, BoundingVolume},
+    query,
+    shape::SupportMap,
+};
 
-use crate::mjcf::{Geom, Pose, Shape, Vec3};
+use crate::{
+    HeightField, Shape, collision_heightfield,
+    mjcf::{Geom, Pose, Vec3},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Contact {
@@ -11,8 +18,15 @@ pub(crate) struct Contact {
     pub distance: f64,
 }
 
-pub(crate) fn collide(a: &Geom, b: &Geom, p: &Pose, q: &Pose, mut add: impl FnMut(Contact)) {
-    let margin = a.softness.margin.max(b.softness.margin);
+pub(crate) fn collide(
+    a: &Geom,
+    b: &Geom,
+    p: &Pose,
+    q: &Pose,
+    fields: &[HeightField],
+    margin: f64,
+    mut add: impl FnMut(Contact),
+) {
     let pos = |pose: &Pose| pose.translation.vector;
     let mut emit = |point, normal, distance| {
         if distance < margin {
@@ -24,8 +38,25 @@ pub(crate) fn collide(a: &Geom, b: &Geom, p: &Pose, q: &Pose, mut add: impl FnMu
         }
     };
     match (a.shape, b.shape) {
-        (Shape::Plane, Shape::Sphere | Shape::Box) => plane(a, b, p, q, emit),
-        (Shape::Sphere | Shape::Box, Shape::Plane) => plane(b, a, q, p, |x, n, d| emit(x, -n, d)),
+        (Shape::HeightField(_), Shape::Plane | Shape::HeightField(_))
+        | (Shape::Plane, Shape::HeightField(_)) => {}
+        (Shape::HeightField(id), _) => {
+            collision_heightfield::collide(&fields[id], b, p, q, margin, emit)
+        }
+        (_, Shape::HeightField(id)) => collision_heightfield::collide(
+            &fields[id],
+            a,
+            q,
+            p,
+            margin,
+            |point, normal, distance| emit(point, -normal, distance),
+        ),
+        (Shape::Plane, Shape::Sphere | Shape::Box | Shape::Capsule | Shape::Ellipsoid) => {
+            plane(a, b, p, q, emit)
+        }
+        (Shape::Sphere | Shape::Box | Shape::Capsule | Shape::Ellipsoid, Shape::Plane) => {
+            plane(b, a, q, p, |x, n, d| emit(x, -n, d))
+        }
         (Shape::Sphere, Shape::Sphere) => {
             let delta = pos(q) - pos(p);
             let length = delta.norm();
@@ -40,10 +71,88 @@ pub(crate) fn collide(a: &Geom, b: &Geom, p: &Pose, q: &Pose, mut add: impl FnMu
         (Shape::Sphere, Shape::Box) => sphere_box(a, b, p, q, emit),
         (Shape::Box, Shape::Sphere) => sphere_box(b, a, q, p, |x, n, d| emit(x, -n, d)),
         (Shape::Box, Shape::Box) => box_box(a, b, p, q, margin, emit),
-        (Shape::Mesh(_) | Shape::Cylinder, _) | (_, Shape::Mesh(_) | Shape::Cylinder) => {
+        (Shape::Ellipsoid, _) | (_, Shape::Ellipsoid) => {
+            ellipsoid_contact(a, b, p, q, margin, emit);
+        }
+        (Shape::Mesh(_) | Shape::Cylinder | Shape::Capsule, _)
+        | (_, Shape::Mesh(_) | Shape::Cylinder | Shape::Capsule) => {
             convex(a, b, p, q, margin, emit);
         }
         (Shape::Plane, Shape::Plane) => {}
+    }
+}
+
+pub(crate) struct Ellipsoid(pub(crate) Vec3);
+
+impl SupportMap for Ellipsoid {
+    fn local_support_point(&self, direction: &Vec3) -> Point3<f64> {
+        self.0
+            .component_mul(
+                &self
+                    .0
+                    .component_mul(direction)
+                    .try_normalize(0.)
+                    .unwrap_or_else(Vec3::x),
+            )
+            .into()
+    }
+}
+
+pub(crate) fn collider_pose(geom: &Geom, mut pose: Pose) -> Pose {
+    if geom.shape == Shape::Cylinder {
+        // Parry's cylinder is Y-aligned, whereas MJCF uses local Z.
+        pose.rotation *=
+            UnitQuaternion::from_axis_angle(&Vec3::x_axis(), std::f64::consts::FRAC_PI_2);
+    }
+    pose
+}
+
+fn ellipsoid_contact(
+    a: &Geom,
+    b: &Geom,
+    p: &Pose,
+    q: &Pose,
+    margin: f64,
+    mut add: impl FnMut(Vec3, Vec3, f64),
+) {
+    fn support<'a>(
+        geom: &'a Geom,
+        ellipsoid: &'a Ellipsoid,
+        pose: &Pose,
+    ) -> Option<(&'a dyn SupportMap, Aabb)> {
+        if geom.shape == Shape::Ellipsoid {
+            let axes = pose.rotation.to_rotation_matrix().matrix()
+                * nalgebra::Matrix3::from_diagonal(&ellipsoid.0);
+            let half_extents = Vec3::from_fn(|i, _| axes.row(i).norm());
+            Some((
+                ellipsoid,
+                Aabb::from_half_extents(pose.translation.vector.into(), half_extents),
+            ))
+        } else {
+            let collider = geom.collider.as_ref()?;
+            Some((collider.as_support_map()?, collider.compute_aabb(pose)))
+        }
+    }
+    let (p, q) = (collider_pose(a, *p), collider_pose(b, *q));
+    let (first, second) = (Ellipsoid(a.size), Ellipsoid(b.size));
+    let (Some((left, left_bounds)), Some((right, right_bounds))) =
+        (support(a, &first, &p), support(b, &second, &q))
+    else {
+        return;
+    };
+    let prediction = margin.max(0.);
+    if !left_bounds.loosened(prediction).intersects(&right_bounds) {
+        return;
+    }
+    if let Some(mut contact) =
+        query::details::contact_support_map_support_map(&p.inv_mul(&q), left, right, prediction)
+    {
+        contact.transform_by_mut(&p, &q);
+        add(
+            (contact.point1.coords + contact.point2.coords) * 0.5,
+            *contact.normal1,
+            contact.dist,
+        );
     }
 }
 
@@ -58,17 +167,8 @@ fn convex(
     let (Some(left), Some(right)) = (&a.collider, &b.collider) else {
         return;
     };
-    let pose = |geom: &Geom, pose: &Pose| {
-        let mut pose = *pose;
-        if geom.shape == Shape::Cylinder {
-            // Parry's cylinder is Y-aligned, whereas MJCF uses local Z.
-            pose.rotation *=
-                UnitQuaternion::from_axis_angle(&Vec3::x_axis(), std::f64::consts::FRAC_PI_2);
-        }
-        pose
-    };
-    let p = pose(a, p);
-    let q = pose(b, q);
+    let p = collider_pose(a, *p);
+    let q = collider_pose(b, *q);
     let prediction = margin.max(0.);
     if a.shape != Shape::Plane
         && b.shape != Shape::Plane
@@ -91,13 +191,29 @@ fn convex(
 fn plane(_a: &Geom, b: &Geom, p: &Pose, q: &Pose, mut add: impl FnMut(Vec3, Vec3, f64)) {
     let normal = p.rotation * Vec3::z();
     let origin = p.translation.vector;
-    if b.shape == Shape::Sphere {
-        let distance = (q.translation.vector - origin).dot(&normal) - b.size.x;
-        add(
-            q.translation.vector - (b.size.x + distance * 0.5) * normal,
-            normal,
-            distance,
-        );
+    if b.shape == Shape::Ellipsoid {
+        let point = Ellipsoid(b.size).support_point(q, &-normal).coords;
+        let distance = (point - origin).dot(&normal);
+        add(point - distance * 0.5 * normal, normal, distance);
+        return;
+    }
+    if matches!(b.shape, Shape::Sphere | Shape::Capsule) {
+        let mut sphere = |center: Vec3| {
+            let distance = (center - origin).dot(&normal) - b.size.x;
+            add(
+                center - (b.size.x + distance * 0.5) * normal,
+                normal,
+                distance,
+            );
+        };
+        let center = q.translation.vector;
+        if b.shape == Shape::Capsule && b.size.y > 0. {
+            let offset = q.rotation * (Vec3::z() * b.size.y);
+            sphere(center - offset);
+            sphere(center + offset);
+        } else {
+            sphere(center);
+        }
         return;
     }
     let mut candidates = [(0., Vec3::zeros()); 8];
@@ -292,7 +408,46 @@ fn clip(points: &mut [Vec3; 12], len: usize, axis: usize, side: f64, limit: f64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Assets, Model};
+    use crate::{Assets, mjcf::Model};
+
+    #[test]
+    fn ellipsoid_contacts_a_box_at_the_rotated_semiaxis() {
+        let model = Model::from_xml(
+            r#"<mujoco><worldbody>
+                <geom type="ellipsoid" size=".2 .3 .4"/>
+                <geom type="box" size=".1 .45 .45"/>
+            </worldbody></mujoco>"#,
+            &Assets::new(),
+        )
+        .unwrap();
+        let ellipsoid = Pose::rotation(Vec3::y() * std::f64::consts::FRAC_PI_2);
+        for (center, expected) in [(0.51, None), (0.49, Some(-0.01))] {
+            let box_pose = Pose::translation(center, 0., 0.);
+            for (left, right, p, q, direction) in [
+                (0, 1, ellipsoid, box_pose, 1.),
+                (1, 0, box_pose, ellipsoid, -1.),
+            ] {
+                let mut hits = Vec::new();
+                collide(
+                    &model.geoms[left],
+                    &model.geoms[right],
+                    &p,
+                    &q,
+                    &[],
+                    0.,
+                    |hit| hits.push(hit),
+                );
+                if let Some(distance) = expected {
+                    assert_eq!(hits.len(), 1);
+                    assert!((hits[0].distance - distance).abs() < 1e-6);
+                    assert!(hits[0].normal.x * direction > 0.999);
+                    assert!((hits[0].point.x - 0.395).abs() < 1e-6);
+                } else {
+                    assert!(hits.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn binary_stl_hull_contacts_cylinder_along_its_mjcf_axis() {
@@ -324,16 +479,22 @@ mod tests {
             panic!("expected two geoms")
         };
         let separated = Pose::translation(0., 0., 0.7);
-        collide(cylinder, hull, &Pose::identity(), &separated, |_| {
-            panic!("unexpected contact")
-        });
+        collide(
+            cylinder,
+            hull,
+            &Pose::identity(),
+            &separated,
+            &[],
+            0.,
+            |_| panic!("unexpected contact"),
+        );
         let overlapping = Pose::translation(0., 0., 0.59);
         for (a, b, p, q, sign) in [
             (cylinder, hull, Pose::identity(), overlapping, 1.),
             (hull, cylinder, overlapping, Pose::identity(), -1.),
         ] {
             let mut hits = Vec::new();
-            collide(a, b, &p, &q, |contact| hits.push(contact));
+            collide(a, b, &p, &q, &[], 0., |contact| hits.push(contact));
             assert_eq!(hits.len(), 1);
             assert!(hits[0].normal.z * sign > 0.99);
             assert!((hits[0].distance + 0.01).abs() < 1e-5);

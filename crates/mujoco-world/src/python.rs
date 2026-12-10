@@ -118,10 +118,23 @@ impl PythonBundle {
     }
 }
 
+#[pyfunction]
+fn pack_mjz<'py>(
+    py: Python<'py>,
+    xml: Vec<u8>,
+    assets: BTreeMap<String, Vec<u8>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = py
+        .detach(|| crate::pack_mjz(&xml, &assets))
+        .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &bytes))
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonRepository>()?;
     module.add_class::<PythonBundle>()?;
+    module.add_function(wrap_pyfunction!(pack_mjz, module)?)?;
 
     let store = PyModule::new(py, "_obstore")?;
     obstore::register(py, &store)?;

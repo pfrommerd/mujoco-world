@@ -5,7 +5,7 @@ use nalgebra::{DMatrix, DVector, Matrix3, Quaternion, UnitQuaternion};
 
 use crate::{dynamics::Data, mjcf::Model};
 
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PluginDefinition {
     pub kind: String,
     pub config: BTreeMap<String, String>,
@@ -93,10 +93,9 @@ impl Controller {
         if joints.is_empty()
             || joints.len() != outputs.len()
             || joints.iter().collect::<BTreeSet<_>>().len() != joints.len()
-            || joints
-                .iter()
-                .zip(&outputs)
-                .any(|(&joint, &output)| model.actuators[output].joint != joint)
+            || joints.iter().zip(&outputs).any(|(&joint, &output)| {
+                model.actuators[output].transmission != crate::mjcf::Transmission::Joint(joint)
+            })
         {
             return Err("Outputs must correspond to distinct scalar joints".into());
         }
@@ -130,7 +129,10 @@ impl Controller {
                     .site_id(&site_name)
                     .ok_or_else(|| format!("Unknown OSC site {site_name:?}"))?;
                 let ancestors = &model.bodies[model.sites[site].body].ancestors;
-                if joints.iter().any(|joint| !ancestors.contains(joint)) {
+                if joints
+                    .iter()
+                    .any(|&joint| !ancestors.contains(&model.joints[joint].dof))
+                {
                     return Err("OSC joints must be ancestors of its site".into());
                 }
                 let limits = numbers(&take("limits"), n)?;
@@ -188,15 +190,20 @@ impl Controller {
         })
     }
 
-    pub fn reference(&self, qpos: &[f64]) -> Vec<f64> {
+    pub fn reference(&self, model: &Model, qpos: &[f64]) -> Vec<f64> {
         if matches!(self.kind, Kind::Osc { .. }) {
-            self.joints.iter().map(|&joint| qpos[joint]).collect()
+            self.joints
+                .iter()
+                .map(|&joint| qpos[model.joints[joint].qpos])
+                .collect()
         } else {
             Vec::new()
         }
     }
 
     pub fn compute(&self, model: &Model, data: &mut Data, index: usize) {
+        let qpos = |joint: usize| model.joints[joint].qpos;
+        let dof = |joint: usize| model.joints[joint].dof;
         let input = |control: usize| {
             let actuator: &crate::mjcf::Actuator = &model.actuators[control];
             let value = data.ctrl[control];
@@ -214,9 +221,9 @@ impl Controller {
                 let fraction = (input(self.controls[0]).clamp(-1., 1.) + 1.) / 2.;
                 for (i, (&joint, &out)) in self.joints.iter().zip(&self.outputs).enumerate() {
                     let target = ranges[2 * i] + fraction * (ranges[2 * i + 1] - ranges[2 * i]);
-                    data.actuator_force[out] = (kp * (target - data.qpos[joint])
-                        - kv * data.qvel[joint])
-                        .clamp(-force, *force);
+                    data.actuator_force[out] = (kp * (target - data.qpos[qpos(joint)])
+                        - kv * data.qvel[dof(joint)])
+                    .clamp(-force, *force);
                 }
             }
             Kind::Kinematic { kp, kv } => {
@@ -226,12 +233,13 @@ impl Controller {
                         .iter()
                         .zip(&self.controls)
                         .map(|(&other, &ctrl)| {
-                            let accel =
-                                kp * (input(ctrl) - data.qpos[other]) - kv * data.qvel[other];
-                            data.mass[(joint, other)] * accel
+                            let accel = kp * (input(ctrl) - data.qpos[qpos(other)])
+                                - kv * data.qvel[dof(other)];
+                            data.mass[(dof(joint), dof(other))] * accel
                         })
                         .sum::<f64>();
-                    data.actuator_force[out] = commanded + data.bias[joint] - data.passive[joint];
+                    data.actuator_force[out] =
+                        commanded + data.bias[dof(joint)] - data.passive[dof(joint)];
                 }
             }
             Kind::Osc {
@@ -264,9 +272,9 @@ impl Controller {
                 let mut error = nalgebra::SVector::<f64, 6>::from_iterator(
                     displacement.iter().chain(rotation.iter()).map(|x| kp * x),
                 );
-                for &joint in &model.bodies[site.body].ancestors {
-                    let (linear, angular) = data.jacobian_column(model, joint, point);
-                    let scale = damping * kp.sqrt() * data.qvel[joint];
+                for &ancestor in &model.bodies[site.body].ancestors {
+                    let (linear, angular) = data.jacobian_column(ancestor, point);
+                    let scale = damping * kp.sqrt() * data.qvel[ancestor];
                     for axis in 0..3 {
                         error[axis] -= scale * linear[axis];
                         error[axis + 3] -= scale * angular[axis];
@@ -274,15 +282,16 @@ impl Controller {
                 }
                 let n = self.joints.len();
                 let j = DMatrix::from_fn(6, n, |row, col| {
-                    let (linear, angular) = data.jacobian_column(model, self.joints[col], point);
+                    let (linear, angular) = data.jacobian_column(dof(self.joints[col]), point);
                     if row < 3 {
                         linear[row]
                     } else {
                         angular[row - 3]
                     }
                 });
-                let mass =
-                    DMatrix::from_fn(n, n, |a, b| data.mass[(self.joints[a], self.joints[b])]);
+                let mass = DMatrix::from_fn(n, n, |a, b| {
+                    data.mass[(dof(self.joints[a]), dof(self.joints[b]))]
+                });
                 let Some(factor) = mass.clone().cholesky() else {
                     return;
                 };
@@ -309,15 +318,15 @@ impl Controller {
                     * DVector::from_iterator(
                         n,
                         self.joints.iter().enumerate().map(|(i, &joint)| {
-                            null_kp * (reference[i] - data.qpos[joint])
-                                - 2. * null_kp.sqrt() * data.qvel[joint]
+                            null_kp * (reference[i] - data.qpos[qpos(joint)])
+                                - 2. * null_kp.sqrt() * data.qvel[dof(joint)]
                         }),
                     );
                 let correction = &inverse * (inverse_j.transpose() * &posture);
                 let forces = j.transpose() * (wrench - correction) + posture;
                 for (i, (&joint, &out)) in self.joints.iter().zip(&self.outputs).enumerate() {
                     data.actuator_force[out] =
-                        (forces[i] + data.bias[joint]).clamp(-limits[i], limits[i]);
+                        (forces[i] + data.bias[dof(joint)]).clamp(-limits[i], limits[i]);
                 }
             }
         }

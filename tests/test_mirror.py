@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from threading import Thread
+from xml.etree import ElementTree
 
 import pytest
 
@@ -25,7 +26,8 @@ def test_discover_nearest_sources(tmp_path):
     (package / "main.tsx").write_text('export default () => <mujoco model="nearest"/>;')
     repo = AssetRepository.discover(package / "main.tsx")
     assert repo.project_root == nearest
-    assert repo.load("@robot/main").compile().xml == '<mujoco model="nearest"/>\n'
+    model = ElementTree.fromstring(repo.load("@robot/main").compile().xml)
+    assert model.tag == "mujoco" and model.attrib["model"] == "nearest"
     assert AssetRepository.from_sources(config).project_root == nearest
     with pytest.raises(ValueError, match="unknown asset repository"):
         repo.load("@outer/main")

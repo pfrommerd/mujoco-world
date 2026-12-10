@@ -36,34 +36,41 @@ uv run mujoco-world-web serve --ip 0.0.0.0 --host viewer.example.com
 ```
 
 The server compiles the source with build seed `0` and the authored parameter
-defaults. It returns portable MJCF, asset bytes, and optional task metadata in
-one multipart HTTP response. The browser compiles the MJCF into a simulation
-model using the bundled Rust MuJoCo WASM engine. Simulation state lives in the
-browser and `--task-seed` picks the episode reset.
+defaults. `GET /api/worlds/<url-encoded-entrypoint>` returns a single MJB with
+its assets and task metadata embedded. The browser loads the MJB into the
+bundled Rust MuJoCo WASM engine. Simulation state lives in the browser and
+`--task-seed` picks the episode reset.
+
+The viewer shows indeterminate progress during source compilation and
+simulation startup. When the response includes a usable `Content-Length`,
+the download bar tracks bytes received.
 
 ## Export a static site
 
-Build a directory using the existing compiler.
+Export the portable world as MJZ or to a directory with `world.write()`.
 
 ```python
 from mujoco_world import AssetRepository
 
 repo = AssetRepository.discover()
 world = repo.load("@pusht/pusht").compile(seed=7)
-world.write("exported-pusht", include_task=True)
+world.write_mjz("pusht.mjz")
 ```
 
-Write a standalone static site.
+Write a standalone static site. The default format is MJB. Choose
+`--format mjz` to serve a ZIP archive containing MJCF and assets.
 
 ```sh
-uv run mujoco-world-web export exported-pusht pusht-site --task-seed 7
+uv run mujoco-world-web export pusht.mjz pusht-site --format mjz --task-seed 7
 ```
 
 The static output works beneath a URL prefix and includes its assets and WASM.
 Serve the directory over HTTPS
 with `.wasm` files sent as `application/wasm`. The two seed options are
-independent. The compiler seed sets the world parameters, and the task seed sets
-the episode reset. Omit `include_task` for model-default reset and plain playback.
+independent. The compiler seed sets the world parameters, and the task seed
+sets the episode reset. Both formats carry the task in the model's
+`mujoco_world.task` custom text. The static manifest records the model file
+size for the download bar.
 
 Press **Play** or **Single step** to advance MuJoCo using the model timestep.
 Drag to orbit, scroll to zoom, and Shift-drag a movable body during playback
@@ -94,15 +101,53 @@ The keyboard controls panel lists the current world's bindings. Click the
 simulation or tab to it to restore keyboard focus. **Reset** restores the
 task's starting pose and commands.
 
+## Load an MJB or MJZ
+
+For a world backed by an upstream `MjModel`, use `world.to_mjb()` to
+serialize it with embedded assets.
+
+```python
+from pathlib import Path
+
+Path("model.mjb").write_bytes(world.to_mjb())
+```
+
+For local playback, place the MJB under the viewer's project root and enter its
+path in the source picker. For static hosting, run
+`mujoco-world-web export model.mjb model-site`. Both paths deliver the model
+as binary bytes. An MJB must use the model features supported by the browser's
+Rust engine.
+
+The same source picker accepts self-contained `.mjz` or `.zip` model archives.
+To serve the archive directly on a static site, select `--format mjz`.
+
+## Load a URDF robot
+
+Enter a local `.urdf` path in the source picker. The server bundles the
+referenced meshes from within the project and sends a compiled MJB to the
+browser. For a static export, run
+`mujoco-world-web export robots/arm.urdf arm-site`. Both MJB and MJZ export
+include the robot's mesh data.
+
+The importer follows MuJoCo 4.0.1's URDF defaults for fixed-link fusion,
+discarding separate visual geometry, and stripping mesh paths. Use
+`<mujoco><compiler strippath="false" discardvisual="false"/></mujoco>`
+inside the robot to keep relative asset paths and authored visual geoms.
+The supported URDF mesh formats are OBJ, binary STL, and MuJoCo MSH. Mesh
+normals and texture coordinates travel in the MJB. The viewer uses the
+normals for lighting. Texture mapping remains unsupported.
+
 ## Supported worlds
 
 The browser smoke suite exercises `@examples/world`, `@examples/controllers`,
 and `@pusht/pusht`. With the Panda assets fetched, generate fixtures with
 `MUJOCO_WORLD_TEST_PANDA=1` to include `@examples/panda`. The browser engine
-supports slide and hinge joints, primitive contacts, convex mesh contacts,
-OBJ and binary STL geometry, and this repo's three controller plugins.
-The loader reports unsupported MJCF and task features. Use the existing
-Python package and official MuJoCo for general MJCF simulation.
+supports slide, hinge, ball, and free joints, scalar joint equalities, Euler, RK4, and selected
+`implicitfast` dynamics, primitive and convex mesh contacts, OBJ, binary STL,
+MSH, inline meshes, and this repo's three controller plugins in MJCF. Heightfields
+can use inline elevations, PNG images, or binary grids. Web export embeds
+their samples in the MJB. The engine still covers a subset of upstream
+physics, and convex contact on sloped heightfields can differ from MuJoCo.
 
 ## Build the browser runtime
 
@@ -121,10 +166,15 @@ runtime and Python CLI together as a wheel, run:
 maturin build --locked --release --manifest-path crates/mujoco-world-web/Cargo.toml
 ```
 
-The browser build uses `mujoco-core` with `rust-engine`. The optional
-`native-bindings` feature loads the official MuJoCo 4.0.1 library at runtime.
-The native conformance tests use it and require reference fixtures generated
-by `crates/mujoco-world-web/tests/make_fixtures.py`.
+The browser build uses the default `rust-engine` feature. To use the same
+`mujoco_core::{Model, Data}` API with upstream MuJoCo on a native host, build
+with `--no-default-features --features native-bindings`. The C backend loads
+the official 4.0.1 shared library at runtime. Set `MUJOCO_CORE_LIBRARY` to its
+path if it is outside the system library search path. With both features
+enabled, the Rust backend takes precedence. Live and static MJB generation
+use the backend selected for the web extension. For native builds that compile
+controller worlds, set `MUJOCO_CORE_PLUGINS` to the controller shared library.
+Plugin-bearing MJBs use the native plugin registry on upstream MuJoCo.
 
 CI checks that Chromium with SwiftShader can sustain near-real-time playback
 on the three release worlds after warming up the renderer.

@@ -31,25 +31,12 @@ fn js_error(error: impl ToString) -> JsValue {
 impl Viewer {
     pub async fn load(
         canvas: HtmlCanvasElement,
-        xml: String,
-        files: js_sys::Map,
-        task: String,
+        entry: String,
+        model: Vec<u8>,
         seed: u64,
     ) -> Result<Viewer, JsValue> {
-        let mut assets = Assets::new();
-        for item in files.entries() {
-            let entry = js_sys::Array::from(&item?);
-            let name = entry
-                .get(0)
-                .as_string()
-                .ok_or_else(|| js_error("Invalid asset name"))?;
-            let bytes = entry
-                .get(1)
-                .dyn_into::<js_sys::Uint8Array>()
-                .map_err(|_| js_error("Invalid asset bytes"))?;
-            assets.insert(name, bytes.to_vec());
-        }
-        let world = World::load(&xml, &assets, &task, seed).map_err(js_error)?;
+        let world =
+            World::load_bytes(&entry, &model, &Assets::new(), "", seed).map_err(js_error)?;
         let renderer = Renderer::new(canvas, &world.model)
             .await
             .map_err(js_error)?;
@@ -99,13 +86,13 @@ impl Viewer {
     }
 
     pub fn name(&self) -> String {
-        self.world.model.name.clone()
+        self.world.model.name().to_owned()
     }
     pub fn timestep(&self) -> f64 {
-        self.world.model.timestep
+        self.world.model.timestep()
     }
     pub fn time(&self) -> f64 {
-        self.world.data.time
+        self.world.data.time()
     }
     pub fn has_task(&self) -> bool {
         self.world.task.is_some()
@@ -113,10 +100,25 @@ impl Viewer {
     pub fn control_names(&self) -> Vec<String> {
         self.controls.iter().map(|(name, _)| name.clone()).collect()
     }
+    pub fn sensor_names(&self) -> Vec<String> {
+        self.world
+            .model
+            .sensors()
+            .iter()
+            .map(|sensor| sensor.name.clone())
+            .collect()
+    }
+    pub fn sensor(&self, index: usize) -> Result<Vec<f64>, JsValue> {
+        self.world
+            .data
+            .sensor(index)
+            .map(<[f64]>::to_vec)
+            .ok_or_else(|| js_error("Unknown sensor"))
+    }
     pub fn camera_names(&self) -> Vec<String> {
         self.world
             .model
-            .cameras
+            .cameras()
             .iter()
             .map(|camera| camera.name.clone())
             .collect()
@@ -129,7 +131,7 @@ impl Viewer {
             .controls
             .get(index)
             .ok_or_else(|| js_error("Unknown control"))?;
-        Ok(self.world.data.ctrl[id])
+        Ok(self.world.data.ctrl()[id])
     }
 
     pub fn set_control(&mut self, index: usize, value: f64) -> Result<(), JsValue> {
@@ -140,7 +142,7 @@ impl Viewer {
         if !value.is_finite() {
             return Err(js_error("Control value must be finite"));
         }
-        self.world.data.ctrl[id] = value;
+        self.world.data.ctrl_mut()[id] = value;
         Ok(())
     }
 
@@ -177,8 +179,8 @@ impl Viewer {
             let world = &mut self.world;
             world
                 .keyboard
-                .tick(&mut world.data.ctrl, world.model.timestep);
-            world.data.step(&world.model).map_err(js_error)?;
+                .tick(world.data.ctrl_mut(), world.model.timestep());
+            world.data.step().map_err(js_error)?;
             if let Some((task, run)) = &mut world.task {
                 self.output = Some(
                     task.record_tick(&world.model, &world.data, run)
@@ -207,7 +209,7 @@ impl Viewer {
         self.end_drag();
         self.camera = if camera == -1 {
             None
-        } else if camera >= 0 && (camera as usize) < self.world.model.cameras.len() {
+        } else if camera >= 0 && (camera as usize) < self.world.model.cameras().len() {
             Some(camera as usize)
         } else {
             return Err(js_error("Invalid camera"));
@@ -242,7 +244,7 @@ impl Viewer {
         ) else {
             return false;
         };
-        let local_point = self.world.data.body_poses[body]
+        let local_point = self.world.data.body_poses()[body]
             .inverse_transform_point(&point.into())
             .coords;
         self.world.data.drag = Some(Drag {

@@ -1,6 +1,7 @@
 //! Compile JSX worlds into portable MJCF for the upstream MuJoCo engine.
 mod jsx;
 mod mirror;
+mod portable;
 mod repository;
 mod setup;
 mod sources_config;
@@ -10,6 +11,7 @@ mod xml;
 mod python;
 
 pub use jsx::{Kind, Parameter};
+pub use portable::pack_mjz;
 pub use repository::AssetRepository;
 
 use bytes::Bytes;
@@ -77,7 +79,8 @@ impl Bundle {
             self.local_root.clone(),
             BTreeMap::from([(entry.clone(), Some(self.entry_bytes.clone()))]),
         )?);
-        let (world, parameters) = if setup::is_module(entry) {
+        let module = setup::is_module(entry);
+        let (world, mut parameters) = if module {
             setup::evaluate(entry, sources.clone(), seed, parameters)?
         } else {
             if !parameters.is_empty() {
@@ -97,10 +100,11 @@ impl Bundle {
         };
         let setup::RenderedWorld {
             document: mut root,
-            exports,
-            task,
+            mut exports,
+            mut task,
         } = world;
         let assets = xml::bundle(&mut root, entry, &sources)?;
+        portable::embed_metadata(&mut root, module, &mut parameters, &mut exports, &mut task)?;
         let xml = xml::serialize(&root)?;
         Ok(CompiledWorld {
             xml,

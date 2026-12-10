@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Literal, TypeAlias, TypedDict
 
 import mujoco
+import numpy as np
 
 from . import _native, obstore
 from .obstore.store import ObjectStore
@@ -42,9 +43,9 @@ class Parameter(_ParameterType, total=False):
 
 @dataclass(frozen=True)
 class CompiledWorld:
-    """Standard MJCF plus the asset bytes required to load it."""
+    """A compiled world backed by portable MJCF or an existing MuJoCo model."""
 
-    xml: str
+    xml: str | None
     assets: Mapping[str, bytes]
     parameters: Mapping[str, ParameterValue]
     exports: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
@@ -54,6 +55,42 @@ class CompiledWorld:
     _task_model: mujoco.MjModel | None = field(default=None, init=False, repr=False, compare=False)
     _bound_task: Task | None = field(default=None, init=False, repr=False, compare=False)
     _task_lock: LockType = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    @classmethod
+    def from_model(cls, model: mujoco.MjModel) -> CompiledWorld:
+        """Bind embedded task metadata to an existing MuJoCo model."""
+        name = "mujoco_world.task"
+        index = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXT, name)
+        if index < 0:
+            raise ValueError(f"MuJoCo model has no {name} custom text")
+        start, size = int(model.text_adr[index]), int(model.text_size[index])
+        raw = model.text_data[start:start + size]
+        try:
+            if not raw.endswith(b"\0"):
+                raise ValueError("custom text is missing its terminator")
+            metadata = json.loads(raw[:-1])
+            if not isinstance(metadata, dict) or type(metadata.get("version")) is not int:
+                raise ValueError("expected a versioned object")
+        except (UnicodeError, ValueError) as error:
+            raise ValueError(f"Invalid {name} metadata: {error}") from error
+        if metadata["version"] != 1:
+            raise ValueError(f"Unsupported {name} version {metadata['version']}")
+        task = metadata.get("task")
+        parameters = metadata.get("parameters")
+        exports = metadata.get("exports")
+        if ("task" not in metadata or (task is not None and not isinstance(task, dict))
+                or not isinstance(parameters, dict) or not isinstance(exports, dict)
+                or not all(isinstance(value, str) for value in exports.values())):
+            raise ValueError(f"Invalid {name} metadata fields")
+        world = cls(None, MappingProxyType({}), MappingProxyType(parameters), MappingProxyType(exports),
+                    json.dumps(task) if task is not None else None)
+        object.__setattr__(world, "_task_model", model)
+        if task is not None:
+            try:
+                object.__setattr__(world, "_bound_task", Task(model, task, world.exports))
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Invalid {name} task: {error}") from error
+        return world
 
     @property
     def task(self) -> Task | None:
@@ -70,6 +107,8 @@ class CompiledWorld:
     @property
     def model(self) -> mujoco.MjModel:
         """Load the MuJoCo model, sharing it with the task when present."""
+        if self._task_model is not None:
+            return self._task_model
         if self._task_json is None:
             return self._new_model()
         with self._task_lock:
@@ -78,17 +117,47 @@ class CompiledWorld:
             return self._task_model
 
     def _new_model(self) -> mujoco.MjModel:
+        return self._load_mjcf(embed_assets=False)
+
+    def _load_mjcf(self, *, embed_assets: bool) -> mujoco.MjModel:
         with mujoco.MjVfs() as vfs:
-            vfs["model.xml"] = self.xml.encode()
+            vfs["model.xml"] = self._portable_xml()
             for name, data in self.assets.items():
                 vfs[name] = data
+            if embed_assets:
+                spec = mujoco.MjSpec.from_file("model.xml", vfs=vfs)
+                spec.compiler.passthrough = mujoco.mjtPassthrough.mjPASSTHROUGH_NONE
+                for texture in spec.textures:
+                    texture.embed = mujoco.mjtEmbed.mjEMBED_TRUE
+                return spec.compile(vfs=vfs)
             return mujoco.MjModel.from_xml_path("model.xml", vfs=vfs)
 
-    def write(self, directory: Source, *, include_task: bool = False) -> Path:
-        """Export to a new directory and return the path to model.xml.
+    def _portable_xml(self) -> bytes:
+        if self.xml is None:
+            raise ValueError("Portable MJCF export requires the original XML and assets")
+        return self.xml.encode()
 
-        Include task declarations and exported names for browser resets and observations.
-        """
+    def to_mjb(self) -> bytes:
+        """Serialize this upstream MuJoCo model with its assets embedded."""
+        model = self.model
+        if np.any(model.tex_adr < 0) and self.xml is not None:
+            model = self._load_mjcf(embed_assets=True)
+        model = mujoco.mj_embedAssets(model)
+        buffer = np.empty(mujoco.mj_sizeModel(model), dtype=np.uint8)
+        mujoco.mj_saveModel(model, None, buffer)
+        return buffer.tobytes()
+
+    def write_mjz(self, path: Source) -> Path:
+        """Write a standard MJZ containing the MJCF and its assets."""
+        path = Path(path)
+        data = _native.pack_mjz(self._portable_xml(), dict(self.assets))
+        with path.open("xb") as stream:
+            stream.write(data)
+        return path
+
+    def write(self, directory: Source) -> Path:
+        """Export portable MJCF with embedded task metadata to a new directory."""
+        xml = self._portable_xml()
         directory = Path(directory)
         directory.mkdir()
         created = []
@@ -105,12 +174,7 @@ class CompiledWorld:
             model = directory / "model.xml"
             with model.open("xb") as stream:
                 created.append(model)
-                stream.write(self.xml.encode())
-            if include_task and self._task_json is not None:
-                metadata = directory / "task.json"
-                with metadata.open("x", encoding="utf-8") as stream:
-                    created.append(metadata)
-                    json.dump({"task": json.loads(self._task_json), "exports": dict(self.exports)}, stream)
+                stream.write(xml)
         except BaseException:
             for path in reversed(created):
                 path.unlink()

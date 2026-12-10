@@ -64,8 +64,14 @@ jobs:
           cmake -S crates/mujoco-core/plugins -B build/web-plugins -DMUJOCO_ROOT="$MUJOCO_ROOT" -DCMAKE_BUILD_TYPE=Release
           cmake --build build/web-plugins --parallel 2
           python crates/mujoco-world-web/tests/make_fixtures.py build/web-fixtures build/web-plugins/libmujoco_world_plugins.so
-          MUJOCO_WORLD_WEB_LIBRARY="$MUJOCO_ROOT/libmujoco.so.4.0.1" MUJOCO_WORLD_WEB_FIXTURES="$PWD/build/web-fixtures" \
+          MUJOCO_WORLD_WEB_FIXTURES="$PWD/build/web-fixtures" \
             cargo test --locked -p mujoco-world-web --test conformance
+          export MUJOCO_CORE_LIBRARY="$MUJOCO_ROOT/libmujoco.so.4.0.1"
+          export MUJOCO_CORE_PLUGINS="$PWD/build/web-plugins/libmujoco_world_plugins.so"
+          cargo test --locked -p mujoco-core --no-default-features --features native-bindings
+          MUJOCO_WORLD_WEB_FIXTURES="$PWD/build/web-fixtures" \
+            cargo test --locked -p mujoco-world-web --no-default-features --features native-bindings \
+              --test conformance -- --skip portable_worlds_match_reference --skip pusht_block_settles_after_a_push
       - run: |
           BINDGEN_VERSION="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
           cargo install --locked wasm-bindgen-cli --version "$BINDGEN_VERSION"
