@@ -9,7 +9,7 @@ import pytest
 from mujoco_world import AssetRepository
 from mujoco_world.obstore import LocalStore
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "controllers.jsx"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "controllers.tsx"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -132,7 +132,7 @@ def test_osc_matches_upstream_jacobian_and_inertia(coupled):
 def test_controller_instances_keep_plugin_references_local(tmp_path):
     source = tmp_path / "pair.jsx"
     source.write_text("""
-        import Rig from "asset://examples/controller-rig.jsx";
+        import Rig from "@examples/controller-rig.tsx";
         export default function World(self) {
           return <mujoco><worldbody>
             <body pos={[0, -1, 0]}><Rig name="left"/></body>

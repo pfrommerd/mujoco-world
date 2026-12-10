@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path
@@ -113,6 +113,26 @@ class AssetRepository:
     def __init__(self) -> None:
         self._repository = _native.AssetRepository()
 
+    @classmethod
+    def discover(cls, start: Source = ".") -> AssetRepository:
+        """Load the nearest sources.toml above a file or directory."""
+        repo = cls()
+        repo._repository = _native.AssetRepository.discover(fspath(start))
+        return repo
+
+    @classmethod
+    def from_sources(cls, path: Source) -> AssetRepository:
+        """Load mounts from an explicit sources.toml file."""
+        repo = cls()
+        repo._repository = _native.AssetRepository.from_sources(fspath(path))
+        return repo
+
+    @property
+    def project_root(self) -> Path | None:
+        """Directory of the repository configuration, if loaded from a file."""
+        root = self._repository.project_root
+        return None if root is None else Path(root)
+
     def __setitem__(self, name: str, store: ObjectStore) -> None:
         self.mount(name, store)
 
@@ -123,3 +143,11 @@ class AssetRepository:
     def load(self, source: Source) -> Bundle:
         """Read an entry file and capture the current mounts."""
         return Bundle(self._repository.load(fspath(source)))
+
+    def mirror_typescript(self, roots: Sequence[Source], directory: Source) -> Path:
+        """Create or refresh a TypeScript project for the selected world entries."""
+        if isinstance(roots, (str, PathLike)):
+            raise TypeError("roots must be a sequence of world paths")
+        return Path(
+            self._repository.mirror_typescript([fspath(root) for root in roots], fspath(directory))
+        )

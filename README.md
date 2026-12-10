@@ -1,6 +1,6 @@
 # mujoco-world
 
-Describe robot worlds in JSX and run them in upstream MuJoCo. JSX gives you
+Describe robot worlds in TSX and run them in upstream MuJoCo. JSX gives you
 reusable components, procedural scenes, and reproducible variation from a seed.
 A compiled world is standard MJCF with portable asset paths. You can load it
 directly from Python or export it for another MuJoCo application.
@@ -18,11 +18,9 @@ python examples/run.py
 ```python
 import mujoco
 from mujoco_world import AssetRepository
-from mujoco_world.obstore import LocalStore
 
-repo = AssetRepository()
-repo["robots"] = LocalStore(".")
-bundle = repo.load("asset://robots/examples/world.jsx")
+repo = AssetRepository.discover()
+bundle = repo.load("@robots/examples/world")
 print(bundle.schema)
 
 world = bundle.compile(seed=7)
@@ -37,6 +35,14 @@ world.write("exported-world")
 
 Pass a local path to `repo.load()` to load a world from the filesystem.
 For the complete authoring contract, see the [world format](docs/world-format.md).
+
+To type-check the world and its repository imports, build a mirror from the
+checked-in `sources.toml` and run TypeScript.
+
+```sh
+mujoco-world mirror @robots/examples/world
+tsc -p .mujoco-types
+```
 
 ## Optional controller plugins
 

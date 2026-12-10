@@ -19,7 +19,7 @@ WEDGE = (EXAMPLES / "assets" / "meshes" / "wedge.obj").read_bytes()
 def test_example_exports_and_steps(tmp_path):
     repo = AssetRepository()
     repo["robots"] = LocalStore(EXAMPLES.parent)
-    bundle = repo.load("asset://robots/examples/world.jsx")
+    bundle = repo.load("@robots/examples/world.tsx")
     assert bundle.schema == {"spacing": {"type": "number", "default": 0.25}}
     world = bundle.compile(seed=2)
     assert bundle.compile(seed=2) == world
@@ -57,8 +57,8 @@ def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
             import {exists, load} from "mjcf";
             export default () => <mujoco><worldbody>
                 <Component name="box" size={config.size}/>
-                {exists("asset://repo/settings.json") &&
-                  <geom name="from_load" size={load("asset://repo/settings.json").size}/>}
+                {exists("@repo/settings.json") &&
+                  <geom name="from_load" size={load("@repo/settings.json").size}/>}
             </worldbody></mujoco>;
         """,
         "root/components/box.jsx": """
@@ -72,7 +72,7 @@ def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
         pytest.fail("asset reads must use the native store")
 
     monkeypatch.setattr(obstore, "get", unexpected_python_read)
-    bundle = repo.load("asset://repo/root/world.jsx")
+    bundle = repo.load("@repo/root/world.jsx")
     world = bundle.compile()
     model = world.model
     assert model.ngeom == 2
@@ -83,18 +83,18 @@ def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
     assert model.geom("from_load").size[0] == pytest.approx(0.8)
 
     with pytest.raises(ValueError, match="unknown asset repository"):
-        repo.load("asset://unmounted/world.jsx")
+        repo.load("@unmounted/world.jsx")
     with pytest.raises(ValueError, match="file not found"):
-        repo.load("asset://repo/missing.jsx")
+        repo.load("@repo/missing.jsx")
 
     obstore.put(store, "version/root/escape.jsx", b'import "../../outside.js";')
     with pytest.raises(ValueError, match="escapes repository"):
-        repo.load("asset://repo/root/escape.jsx").compile()
+        repo.load("@repo/root/escape.jsx").compile()
 
     replacement = MemoryStore()
     repo["repo"] = replacement
     obstore.put(replacement, "root/world.jsx", b'export default () => <mujoco/>;')
-    assert repo.load("asset://repo/root/world.jsx").compile().model.ngeom == 0
+    assert repo.load("@repo/root/world.jsx").compile().model.ngeom == 0
     assert bundle.compile().model.geom("from_load").size[0] == pytest.approx(0.8)
     source_root = tmp_path / "project"
     source_root.mkdir()
@@ -122,13 +122,69 @@ def test_static_schema_does_not_evaluate(tmp_path):
         bundle.compile()
 
 
+@pytest.mark.parametrize("mounted", [False, True])
+def test_typescript_world_and_schema(tmp_path, mounted):
+    entry = tmp_path / "world.tsx"
+    entry.write_text("""
+        import type {RenderProps} from "./editor-only.d.ts";
+        import {type Size, twice} from "./dimensions.ts";
+        export {type Shape} from "./editor-only.d.ts";
+
+        export interface NumericParameter {
+          type: "number";
+          default: number;
+        }
+        type Header = Record<"radius", NumericParameter>;
+        export const parameters: Header = {
+          radius: {type: "number", default: 0.2 as const} as const,
+        } as const satisfies Header;
+
+        export default function World(self: RenderProps<Size>) {
+          const radius: number = twice(self.props.radius);
+          return <mujoco><worldbody>
+            <geom name="ball" type="sphere" size={radius}/>
+          </worldbody></mujoco>;
+        }
+    """)
+    repo = AssetRepository()
+    repo["worlds"] = LocalStore(tmp_path)
+    bundle = repo.load("@worlds/world.tsx" if mounted else entry)
+    assert bundle.schema == {"radius": {"type": "number", "default": 0.2}}
+
+    (tmp_path / "dimensions.ts").write_text("""
+        export type Size = {radius: number};
+        export function twice(value: number): number {
+          return value * 2;
+        }
+    """)
+    world = bundle.compile(parameters={"radius": 0.3})
+    assert world.model.geom(world.exports["ball"]).size[0] == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize(("source", "error"), [
+    (
+        'export const parameters = {radius: {type: "number", default: (1 + 1) as number}} as const;',
+        "must be a literal",
+    ),
+    (
+        'enum Size { Small }\nexport const parameters = {} as const;',
+        "must be the first statement",
+    ),
+])
+def test_typescript_header_retains_literal_rules(tmp_path, source, error):
+    entry = tmp_path / "world.tsx"
+    entry.write_text(source)
+    with pytest.raises(ValueError, match=error):
+        _ = AssetRepository().load(entry).schema
+
+
 def test_object_store_http_get_once(tmp_path):
     (tmp_path / "data.json").write_text('{"size":0.1}')
     (tmp_path / "model.jsx").write_text("""
         import config from "./data.json";
         import {load} from "mjcf";
         export default () => <mujoco><worldbody>
-          <geom size={config.size + load("asset://http/data.json").size}/>
+          <geom size={config.size + load("@http/data.json").size}/>
         </worldbody></mujoco>;
     """)
     reads = []
@@ -145,7 +201,7 @@ def test_object_store_http_get_once(tmp_path):
             url = f"http://127.0.0.1:{server.server_port}"
             repo = AssetRepository()
             repo["http"] = HTTPStore(url, client_options={"allow_http": True})
-            bundle = repo.load("asset://http/model.jsx")
+            bundle = repo.load("@http/model.jsx")
             assert reads == ["/model.jsx"]
             model = bundle.compile().model
             bundle.compile()
@@ -211,9 +267,9 @@ def test_attached_models_and_distinct_same_basename_assets(tmp_path):
     entry.write_text("""
         export default () => <mujoco>
           <asset>
-            <model file="asset://a/robot/model.xml"/>
-            <mesh name="second" file="asset://b/shape.obj"/>
-            <texture name="cube" type="cube" fileup="asset://b/cube.png"/>
+            <model file="@a/robot/model.xml"/>
+            <mesh name="second" file="@b/shape.obj"/>
+            <texture name="cube" type="cube" fileup="@b/cube.png"/>
           </asset>
           <worldbody>
             <attach model="assembly" body="base" prefix="a_"/>

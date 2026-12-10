@@ -1,13 +1,13 @@
-# JSX world format
+# TSX world format
 
-A `.jsx` file is an ES module. Its default export takes a single `self` argument
+A `.tsx` world is an ES module. Its default export takes a single `self` argument
 and returns a `<mujoco>` element. Read the resolved world parameters from
 `self.props`. Lowercase tags map to MJCF elements. Capitalized JSX components
 can render elements, fragments, or arrays of elements. Use strings, finite
 numbers, booleans, name references, or arrays of those values for attributes.
 `null` and `undefined` omit an attribute.
 
-```jsx
+```tsx
 export const parameters = {
   radius: {type: "number", default: 0.1},
 };
@@ -16,16 +16,26 @@ export function distribution({rng}) {
   return {radius: rng.float(0.08, 0.12)};
 }
 
-function Ball(self) {
+type BallProps = {radius: number};
+
+function Ball(self: {props: BallProps}) {
   return <geom type="sphere" size={self.props.radius}/>;
 }
 
-export default function World(self) {
+export default function World(self: {props: BallProps}) {
   return <mujoco><worldbody><Ball radius={self.props.radius}/></worldbody></mujoco>;
 }
 ```
 
+Use `.ts` for TypeScript modules without JSX. The compiler erases TypeScript
+types before running the world. Use your editor or `tsc` for type checking.
+Include extensions in relative imports, such as `./geometry.ts`. An
+extensionless repository alias such as `@robots/arm` resolves to `arm.tsx`.
+Existing `.jsx` and `.js` modules are also supported.
+
 The literal `parameters` export accepts `number`, `string`, and `bool`.
+Put it before executable statements. Imports and type-only declarations may
+precede it, and type annotations, `as const`, and `satisfies` can wrap literals.
 Supply a `default` or resolve the parameter at build time. A caller's parameter
 value takes precedence over the optional `distribution` result, which takes
 precedence over the literal default. `bundle.schema` in Python and
@@ -65,7 +75,7 @@ object names, for example
 ## Imports and composition
 
 - Import JavaScript components, MJCF element trees, or JSON and YAML data.
-  Use relative paths or a mounted URI such as `asset://robots/arms/robot.xml`.
+  Use relative paths or repository aliases such as `@robots/arms/robot.xml`.
 - Use `<Robot name="left"/>` to instantiate an imported MJCF tree in a new
   scope, or insert `{Robot}` to use the surrounding scope. Place it inside
   `<worldbody>` where its bodies should appear. Its top-level sections merge
@@ -76,7 +86,7 @@ object names, for example
   `update(node, tag, name, attributes)`, `withChildren(node, children)`, and
   `tree({tag, attributes, children})`. Give reusable assets explicit names when
   using `rename` so their references can be prefixed together.
-- `load(uri)` reads XML, JSON, or YAML at build time. `exists(uri)` checks whether
+- `load(alias)` reads XML, JSON, or YAML at build time. `exists(alias)` checks whether
   a mounted object exists and surfaces backend failures.
 - A local entry point resolves local reads within its directory. A mounted
   entry point reads relative keys within its own mount. Paths in XML includes,
@@ -86,6 +96,22 @@ object names, for example
 
 ## Asset repositories
 
+Define project mounts in `sources.toml`.
+
+```toml
+[sources.robots]
+path = "./parts/robots"
+
+[sources.panda]
+url = "s3://robot-assets/releases"
+prefix = "v2"
+```
+
+`AssetRepository.discover(start)` walks upward from a file or directory and
+uses the nearest `sources.toml`. Its containing directory is the project root.
+Relative mount paths are resolved from that directory. Use
+`AssetRepository.from_sources(path)` to load an explicit config.
+
 Create an `AssetRepository()` and assign stores from `mujoco_world.obstore`
 with `repo["robots"] = store`. Use `repo.mount("robots", store, prefix="v1")`
 to select a subtree. The bundled obstore API provides local, memory, HTTP, S3,
@@ -93,14 +119,36 @@ GCS, and Azure stores along with operations such as `put` and `get`. In Rust,
 `repo.mount(name, store, prefix)` takes an `Arc<dyn object_store::ObjectStore>`
 from `object_store` 0.14.
 
-`repo.load(source)` reads the entry and captures the current mounts.
+`repo.load(source)` reads the entry and captures the current mounts. Use a
+local path or a repository alias such as `@robots/arm`. Omitted extensions in
+repository entry points and module imports mean `.tsx`. Use exact keys for
+MJCF and `load()` or `exists()` data references.
 `bundle.compile()` reuses the loaded entry and reads each dependency once per
 build. Dependency updates in the captured stores are visible on subsequent
 builds. Use immutable object keys or a versioned prefix for reproducible builds.
 
 To migrate a BCRL reference such as `content://robots/arm/robot.xml`, publish
 the unpacked files at object keys under one prefix, mount that prefix as
-`robots`, and change the reference to `asset://robots/arm/robot.xml`. Replace
+`robots`, and change the reference to `@robots/arm/robot.xml`. Replace
 manifest module aliases with explicit paths. The JSX runtime handles authored
 world construction. Use Python or another application layer for simulation
 loops and task logic. Evaluate JSX from sources you trust.
+
+## TypeScript mirrors
+
+Run `mujoco-world mirror @robots/arm @panda/demo` from the project or one of its
+subdirectories. The command walks the imports from the specified roots and writes
+`.mujoco-types/tsconfig.json` beside the discovered `sources.toml`. Run
+`tsc -p .mujoco-types` from the project root, or extend the generated config
+from your editor's `tsconfig.json`. Use `--sources` to select a config or
+`--output` to choose another destination.
+
+The mirror links local mounts and downloads reachable remote modules.
+Local edits are visible immediately. Rerun the command to refresh remote
+files or resolve new repository aliases. The mirror follows static imports,
+re-exports, type imports, and literal `import()` calls. Computed imports are
+resolved by the world compiler at runtime.
+
+From Python, `repo.mirror_typescript(["@robots/arm"], ".mujoco-types")`
+returns the generated config path. Rust provides the equivalent
+`repo.mirror_typescript(&["@robots/arm"], directory)`.

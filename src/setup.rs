@@ -1,6 +1,6 @@
 use crate::{
     jsx::{self, Header},
-    repository::Sources,
+    repository::{Sources, asset_alias},
     xml::{self, Node},
 };
 use boa_engine::{
@@ -42,11 +42,9 @@ fn asset_argument(arguments: &[JsValue]) -> JsResult<String> {
     let location = arguments
         .first()
         .and_then(JsValue::as_string)
-        .ok_or_else(|| js_error("Expected an asset:// URI"))?
+        .ok_or_else(|| js_error("Expected a repository alias such as @mount/key"))?
         .to_std_string_escaped();
-    if !location.starts_with("asset://") {
-        return Err(js_error("Expected an asset:// URI"));
-    }
+    asset_alias(&location).map_err(js_error)?;
     Ok(location)
 }
 
@@ -184,7 +182,7 @@ const HOST_LOCATION: &str = "mjcf:";
 const MAX_MODULES: usize = 512;
 
 pub(crate) fn is_module(location: &str) -> bool {
-    location.ends_with(".jsx") || location.ends_with(".js")
+    jsx::source_type(location).is_some()
 }
 
 fn js_error(message: impl Into<String>) -> JsError {
@@ -202,14 +200,14 @@ impl Loader {
         if specifier == "mjcf" {
             return Ok(HOST_LOCATION.into());
         }
-        if specifier.starts_with("asset://") {
-            return self.sources.resolve("", specifier);
+        if specifier.starts_with('@') {
+            return self.sources.resolve_module(specifier, "");
         }
         if specifier.starts_with("./") || specifier.starts_with("../") {
             let referrer = referrer
                 .filter(|path| *path != HOST_LOCATION)
                 .ok_or_else(|| format!("Relative import {specifier:?} requires a source"))?;
-            return self.sources.resolve(referrer, specifier);
+            return self.sources.resolve_module(specifier, referrer);
         }
         Err(format!("Unsupported import {specifier:?}"))
     }

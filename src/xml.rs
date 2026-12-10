@@ -293,7 +293,7 @@ impl Bundler<'_> {
 }
 
 fn file_reference(file: &str, strip_path: bool, directory: Option<&str>) -> String {
-    if file.contains("://") {
+    if file.starts_with('@') || file.contains("://") {
         return file.into();
     }
     let file = if strip_path {

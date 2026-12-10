@@ -16,8 +16,8 @@ In C, call `mj_loadPluginLibrary(path)` before compiling the MJCF. In official
 Python, use `mujoco.mj_loadPluginLibrary(path)`. The same library works with an
 application that discovers native MuJoCo plugin libraries. The
 [plain MJCF example](../examples/controllers.xml) runs without the JSX compiler.
-The [JSX example](../examples/controllers.jsx) instantiates the
-[reusable controller rig](../examples/controller-rig.jsx) in its own scope.
+The [JSX example](../examples/controllers.tsx) instantiates the
+[reusable controller rig](../examples/controller-rig.tsx) in its own scope.
 
 ## Control layout
 

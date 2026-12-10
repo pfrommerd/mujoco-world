@@ -6,7 +6,6 @@ from pathlib import Path
 import mujoco
 import numpy as np
 from mujoco_world import AssetRepository
-from mujoco_world.obstore import LocalStore
 
 HERE = Path(__file__).resolve().parent
 
@@ -15,10 +14,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugins", type=Path, help="Path to the CMake-built controller library")
     args = parser.parse_args()
-    repo = AssetRepository()
+    repo = AssetRepository.discover(HERE)
     if args.plugins is not None:
         mujoco.mj_loadPluginLibrary(str(args.plugins.resolve()))
-        world = repo.load(HERE / "controllers.jsx").compile()
+        world = repo.load(HERE / "controllers.tsx").compile()
         model = world.model
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -32,8 +31,7 @@ def main():
         data.actuator(world.exports["demo/closure"]).ctrl[0] = 1
         data.actuator(world.exports["demo/cart_target"]).ctrl[0] = 0.2
     else:
-        repo["robots"] = LocalStore(HERE.parent)
-        world = repo.load("asset://robots/examples/world.jsx").compile(seed=7)
+        world = repo.load("@robots/examples/world").compile(seed=7)
         model = world.model
         data = mujoco.MjData(model)
         data.actuator(world.exports["left/drive"]).ctrl[0] = 0.2

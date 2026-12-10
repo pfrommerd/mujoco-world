@@ -13,8 +13,13 @@ fn rust_store_mount_inside_an_existing_runtime() {
         let store = Arc::new(InMemory::new());
         store
             .put(
-                &Path::from("release/world.jsx"),
-                Bytes::from_static(b"export default () => <mujoco model=\"mounted\"/>;").into(),
+                &Path::from("release/world.ts"),
+                Bytes::from_static(
+                    b"import {tree} from 'mjcf';\n\
+                    type ModelName = string;\n\
+                    export default () => tree({tag: 'mujoco', attributes: {model: 'mounted' as ModelName}});",
+                )
+                .into(),
             )
             .await
             .unwrap();
@@ -22,10 +27,10 @@ fn rust_store_mount_inside_an_existing_runtime() {
         repository
             .mount("fixture", store.clone(), "release")
             .unwrap();
-        let bundle = repository.load("asset://fixture/world.jsx").unwrap();
+        let bundle = repository.load("@fixture/world.ts").unwrap();
         store
             .put(
-                &Path::from("release/world.jsx"),
+                &Path::from("release/world.ts"),
                 Bytes::from_static(b"invalid").into(),
             )
             .await

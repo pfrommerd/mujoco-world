@@ -194,7 +194,7 @@
         const attributes = {...node.attributes};
         for (const key of fields) {
             let file = attributes[key];
-            if (!file || file.includes("://")) continue;
+            if (!file || file.startsWith("@") || file.includes("://")) continue;
             if (options.strippath === "true") file = file.split(/[\\/]/).pop();
             if (directory && !file.startsWith("/")) file = directory.replace(/\/+$/, "") + "/" + file;
             attributes[key] = file;

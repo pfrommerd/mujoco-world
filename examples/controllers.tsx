@@ -1,8 +1,8 @@
-import ControllerRig from "./controller-rig.jsx";
+import ControllerRig from "./controller-rig.tsx";
 
 export const parameters = {obstacle: {type: "bool", default: false}};
 
-export default function World(self) {
+export default function World(self: {props: {obstacle: boolean}}) {
   const {obstacle} = self.props;
   return (
     <mujoco model="controllers">

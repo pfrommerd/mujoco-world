@@ -1,7 +1,9 @@
 //! Compile JSX worlds into portable MJCF for the upstream MuJoCo engine.
 mod jsx;
+mod mirror;
 mod repository;
 mod setup;
+mod sources_config;
 mod xml;
 
 #[cfg(feature = "python")]
@@ -36,7 +38,9 @@ impl AssetRepository {
     pub fn load(&self, source: &str) -> Result<Bundle, String> {
         let (local_root, entry) = resolve_entry(source)?;
         if !setup::is_module(&entry) && !entry.ends_with(".xml") {
-            return Err(format!("{entry}: expected a .jsx, .js, or .xml source"));
+            return Err(format!(
+                "{entry}: expected a .tsx, .ts, .jsx, .js, or .xml source"
+            ));
         }
         let sources = Sources::new(self.mounts.clone(), local_root.clone(), BTreeMap::new())?;
         let entry_bytes = sources.read(&entry)?;

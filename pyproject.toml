@@ -11,6 +11,9 @@ license = "Apache-2.0"
 readme = "README.md"
 dependencies = ["mujoco>=4.0.1,<4.1", "typing-extensions; python_version < '3.13'"]
 
+[project.scripts]
+mujoco-world = "mujoco_world.__main__:main"
+
 [tool.maturin]
 features = ["extension-module"]
 python-source = "python"

@@ -1,4 +1,4 @@
-export default function ControllerRig(self) {
+export default function ControllerRig(self: {children: Record<string, unknown>}) {
   const names = self.children;
   return (
     <mujoco model="controller_rig">

@@ -2,11 +2,13 @@ import Robot from "./assets/robot.xml";
 
 export const parameters = {spacing: {type: "number", default: 0.25}};
 
-export function distribution({rng}) {
+export function distribution({rng}: {rng: {float(low: number, high: number): number}}) {
   return {spacing: rng.float(0.2, 0.4)};
 }
 
-export default function World(self) {
+type WorldProps = {spacing: number};
+
+export default function World(self: {props: WorldProps}) {
   const {spacing} = self.props;
   return (
     <mujoco model="two_sliders">

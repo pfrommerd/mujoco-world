@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
+use object_store::{ObjectStore, ObjectStoreExt, local::LocalFileSystem, path::Path as ObjectPath};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -10,12 +10,14 @@ use std::{
 #[derive(Clone, Default)]
 pub struct AssetRepository {
     pub(crate) mounts: Arc<BTreeMap<String, Mount>>,
+    pub(crate) project_root: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Mount {
     store: Arc<dyn ObjectStore>,
     prefix: String,
+    pub(crate) local_root: Option<PathBuf>,
 }
 
 impl AssetRepository {
@@ -29,6 +31,48 @@ impl AssetRepository {
         store: Arc<dyn ObjectStore>,
         prefix: &str,
     ) -> Result<(), String> {
+        self.mount_store(name, store, prefix, None)
+    }
+
+    /// Mount a directory and allow TypeScript mirrors to link to it directly.
+    pub fn mount_local(
+        &mut self,
+        name: &str,
+        directory: &Path,
+        prefix: &str,
+    ) -> Result<(), String> {
+        let store = LocalFileSystem::new_with_prefix(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        self.mount_local_store(name, Arc::new(store), prefix)
+    }
+
+    pub(crate) fn mount_local_store(
+        &mut self,
+        name: &str,
+        store: Arc<LocalFileSystem>,
+        prefix: &str,
+    ) -> Result<(), String> {
+        let key = prefix.trim_matches('/');
+        validate_key(key)?;
+        let key = ObjectPath::parse(key).map_err(|error| error.to_string())?;
+        // An empty object-store key cannot be converted to a file path.
+        let probe = store
+            .path_to_filesystem(&key.join("mujoco-world-mount"))
+            .map_err(|error| error.to_string())?;
+        let local_root = probe
+            .parent()
+            .ok_or("Local store has no directory root")?
+            .to_owned();
+        self.mount_store(name, store, prefix, Some(local_root))
+    }
+
+    fn mount_store(
+        &mut self,
+        name: &str,
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        local_root: Option<PathBuf>,
+    ) -> Result<(), String> {
         validate_name(name)?;
         let prefix = prefix.trim_matches('/');
         validate_key(prefix)?;
@@ -37,6 +81,7 @@ impl AssetRepository {
             Mount {
                 store,
                 prefix: prefix.into(),
+                local_root,
             },
         );
         Ok(())
@@ -78,17 +123,26 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn asset_uri(uri: &str) -> Result<(&str, &str), String> {
-    let (name, key) = uri
-        .strip_prefix("asset://")
-        .and_then(|uri| uri.split_once('/'))
-        .ok_or_else(|| format!("Expected asset://<mount>/<key>, got {uri:?}"))?;
+pub(crate) fn asset_alias(alias: &str) -> Result<(&str, &str), String> {
+    let (name, key) = alias
+        .strip_prefix('@')
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(|| format!("Expected @<mount>/<key>, got {alias:?}"))?;
     validate_name(name)?;
     validate_key(key)?;
     if key.is_empty() {
-        return Err(format!("Missing object key in {uri:?}"));
+        return Err(format!("Missing object key in {alias:?}"));
     }
     Ok((name, key))
+}
+
+fn module_alias(alias: &str) -> Result<String, String> {
+    let (_, key) = asset_alias(alias)?;
+    if Path::new(key).extension().is_none() {
+        Ok(format!("{alias}.tsx"))
+    } else {
+        Ok(alias.to_owned())
+    }
 }
 
 fn local_path(path: &Path) -> Result<PathBuf, String> {
@@ -103,9 +157,8 @@ fn local_location(path: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn resolve_entry(entry: &str) -> Result<(Option<PathBuf>, String), String> {
-    if entry.starts_with("asset://") {
-        asset_uri(entry)?;
-        Ok((None, entry.to_owned()))
+    if entry.starts_with('@') {
+        Ok((None, module_alias(entry)?))
     } else if entry.contains("://") {
         Err(format!("Unsupported source URI {entry:?}"))
     } else {
@@ -139,15 +192,15 @@ impl Sources {
     }
 
     pub fn resolve(&self, base: &str, reference: &str) -> Result<String, String> {
-        if reference.starts_with("asset://") {
-            asset_uri(reference)?;
+        if reference.starts_with('@') {
+            asset_alias(reference)?;
             return Ok(reference.into());
         }
         if reference.contains("://") || reference.contains(['\\', '\0']) {
             return Err(format!("Unsupported file reference {reference:?}"));
         }
-        if base.starts_with("asset://") {
-            let (name, key) = asset_uri(base)?;
+        if base.starts_with('@') {
+            let (name, key) = asset_alias(base)?;
             if reference.starts_with('/') {
                 return Err(format!("Absolute reference {reference:?} inside {base}"));
             }
@@ -164,9 +217,9 @@ impl Sources {
                     other => components.push(other),
                 }
             }
-            let uri = format!("asset://{name}/{}", components.join("/"));
-            asset_uri(&uri)?;
-            return Ok(uri);
+            let alias = format!("@{name}/{}", components.join("/"));
+            asset_alias(&alias)?;
+            return Ok(alias);
         }
         let root = self
             .local_root
@@ -198,6 +251,16 @@ impl Sources {
         }
     }
 
+    pub fn resolve_module(&self, specifier: &str, referrer: &str) -> Result<String, String> {
+        if specifier.starts_with('@') {
+            module_alias(specifier)
+        } else if specifier.starts_with("./") || specifier.starts_with("../") {
+            self.resolve(referrer, specifier)
+        } else {
+            Err(format!("Unsupported import {specifier:?}"))
+        }
+    }
+
     pub fn read(&self, location: &str) -> Result<Bytes, String> {
         self.get(location)?
             .ok_or_else(|| format!("{location}: file not found"))
@@ -211,8 +274,8 @@ impl Sources {
         if let Some(bytes) = self.cache.borrow().get(location) {
             return Ok(bytes.clone());
         }
-        let bytes = if location.starts_with("asset://") {
-            let (name, key) = asset_uri(location)?;
+        let bytes = if location.starts_with('@') {
+            let (name, key) = asset_alias(location)?;
             let mount = self
                 .mounts
                 .get(name)

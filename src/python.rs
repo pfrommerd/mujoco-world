@@ -4,8 +4,8 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
 };
-use pyo3_object_store::PyObjectStore;
-use std::collections::BTreeMap;
+use pyo3_object_store::{PyLocalStore, PyObjectStore};
+use std::{collections::BTreeMap, path::PathBuf};
 
 type PythonWorld<'py> = (String, Bound<'py, PyDict>, String, BTreeMap<String, String>);
 
@@ -19,7 +19,32 @@ impl PythonRepository {
         Self(AssetRepository::new())
     }
 
+    #[staticmethod]
+    fn discover(py: Python<'_>, start: PathBuf) -> PyResult<Self> {
+        py.detach(|| AssetRepository::discover(&start))
+            .map(Self)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[staticmethod]
+    fn from_sources(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        py.detach(|| AssetRepository::from_sources(&path))
+            .map(Self)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[getter]
+    fn project_root(&self) -> Option<PathBuf> {
+        self.0.project_root().map(ToOwned::to_owned)
+    }
+
     fn mount(&mut self, name: &str, store: &Bound<'_, PyAny>, prefix: &str) -> PyResult<()> {
+        if let Ok(local) = store.cast::<PyLocalStore>() {
+            return self
+                .0
+                .mount_local_store(name, local.get().as_ref().clone(), prefix)
+                .map_err(PyValueError::new_err);
+        }
         let store = store
             .extract::<PyObjectStore>()
             .map_err(|_| PyTypeError::new_err("store must be created by mujoco_world.obstore"))?;
@@ -33,6 +58,19 @@ impl PythonRepository {
         drop(slf);
         py.detach(|| repository.load(source))
             .map(PythonBundle)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn mirror_typescript(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        roots: Vec<String>,
+        directory: PathBuf,
+    ) -> PyResult<PathBuf> {
+        let repository = slf.0.clone();
+        drop(slf);
+        let roots = roots.iter().map(String::as_str).collect::<Vec<_>>();
+        py.detach(|| repository.mirror_typescript(&roots, &directory))
             .map_err(PyValueError::new_err)
     }
 }

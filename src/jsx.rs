@@ -1,6 +1,6 @@
-//! JSX environment modules: static parameter headers and the JSX → JS transform.
+//! World modules: static parameter headers and the JSX/TypeScript transform.
 //!
-//! A module may begin (after its imports) with a pure-literal header
+//! A module may begin after imports and type-only declarations with a pure-literal header
 //!
 //! ```jsx
 //! export const parameters = {target: {type: "string", default: "cube"}};
@@ -9,10 +9,14 @@
 //! which is read from the syntax tree without running any code.
 use oxc::{
     allocator::Allocator,
-    ast::ast::{
-        Declaration, Expression, ObjectPropertyKind, Program, PropertyKey, Statement,
-        UnaryOperator, VariableDeclarationKind,
+    ast::{
+        AstKind,
+        ast::{
+            Declaration, ExportSpecifier, Expression, ObjectPropertyKind, Program, PropertyKey,
+            Statement, UnaryOperator, VariableDeclarationKind,
+        },
     },
+    ast_visit::Visit,
     codegen::Codegen,
     parser::Parser,
     semantic::SemanticBuilder,
@@ -70,6 +74,15 @@ pub(crate) struct Compiled {
     pub header: Header,
 }
 
+pub(crate) fn source_type(location: &str) -> Option<SourceType> {
+    match location.rsplit_once('.')?.1 {
+        "js" | "jsx" => Some(SourceType::jsx()),
+        "ts" => Some(SourceType::ts().with_module(true)),
+        "tsx" => Some(SourceType::tsx().with_module(true)),
+        _ => None,
+    }
+}
+
 fn diagnostics(location: &str, errors: &[oxc::diagnostics::OxcDiagnostic], source: &str) -> String {
     let rendered: Vec<String> = errors
         .iter()
@@ -89,16 +102,26 @@ fn diagnostics(location: &str, errors: &[oxc::diagnostics::OxcDiagnostic], sourc
     rendered.join("\n")
 }
 
-pub(crate) fn compile(location: &str, source: &str) -> Result<Compiled, String> {
+fn parse<'a>(
+    allocator: &'a Allocator,
+    location: &str,
+    source: &'a str,
+) -> Result<Program<'a>, String> {
     if source.len() > 256 * 1024 {
         return Err(format!("{location}: module exceeds 256 KiB"));
     }
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::jsx()).parse();
+    let source_type =
+        source_type(location).ok_or_else(|| format!("{location}: unsupported module extension"))?;
+    let parsed = Parser::new(allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
         return Err(diagnostics(location, &parsed.diagnostics, source));
     }
-    let mut program = parsed.program;
+    Ok(parsed.program)
+}
+
+pub(crate) fn compile(location: &str, source: &str) -> Result<Compiled, String> {
+    let allocator = Allocator::default();
+    let mut program = parse(&allocator, location, source)?;
     let header = header(location, source, &program)?;
     let semantic = SemanticBuilder::new().build(&program);
     if !semantic.diagnostics.is_empty() {
@@ -129,6 +152,52 @@ pub(crate) fn compile(location: &str, source: &str) -> Result<Compiled, String> 
     })
 }
 
+/// Inspect the original syntax so type-only imports are visible to the mirror.
+pub(crate) fn dependencies(location: &str, source: &str) -> Result<Vec<String>, String> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, location, source)?;
+    let mut dependencies = Dependencies::default();
+    dependencies.visit_program(&program);
+    if dependencies.invalid {
+        return Err(format!("{location}: import path is not valid UTF-8"));
+    }
+    Ok(dependencies.imports)
+}
+
+#[derive(Default)]
+struct Dependencies {
+    imports: Vec<String>,
+    invalid: bool,
+}
+
+impl<'a> Visit<'a> for Dependencies {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let value = match kind {
+            AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+            AstKind::ExportAllDeclaration(export) => export.source.value.as_str(),
+            AstKind::ExportFromDeclaration(export) => export.source.value.as_str(),
+            AstKind::TSImportType(import) => import.source.value.as_str(),
+            AstKind::ImportExpression(import) => match import.source.get_inner_expression() {
+                Expression::StringLiteral(literal) => literal.value.as_str(),
+                Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+                    template
+                        .quasis
+                        .first()
+                        .and_then(|quasi| quasi.value.cooked)
+                        .and_then(|cooked| cooked.as_str())
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Some(value) = value {
+            self.imports.push(value.to_owned());
+        } else {
+            self.invalid = true;
+        }
+    }
+}
+
 /// JSON numbers keep integral literals integral, matching JavaScript's printing.
 pub(crate) fn number(value: f64) -> Option<Value> {
     if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
@@ -139,17 +208,16 @@ pub(crate) fn number(value: f64) -> Option<Value> {
 }
 
 fn literal(expression: &Expression) -> Option<Value> {
-    match expression {
+    match expression.get_inner_expression() {
         Expression::StringLiteral(s) => s.value.as_str().map(|s| Value::String(s.to_owned())),
         Expression::BooleanLiteral(b) => Some(Value::Bool(b.value)),
         Expression::NumericLiteral(n) => number(n.value),
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            match &u.argument {
+            match u.argument.get_inner_expression() {
                 Expression::NumericLiteral(n) => number(-n.value),
                 _ => None,
             }
         }
-        Expression::ParenthesizedExpression(p) => literal(&p.expression),
         _ => None,
     }
 }
@@ -165,7 +233,7 @@ fn key(key: &PropertyKey) -> Option<String> {
 fn object<'b, 'a>(
     expression: &'b Expression<'a>,
 ) -> Option<Vec<(String, &'b Expression<'a>, u32)>> {
-    let Expression::ObjectExpression(object) = expression else {
+    let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
         return None;
     };
     object
@@ -180,14 +248,38 @@ fn object<'b, 'a>(
         .collect()
 }
 
-/// The parameters header: `export const parameters = {...}` as the first statement
-/// after the imports, made only of literals.
+fn type_only(declaration: &Declaration) -> bool {
+    declaration.is_type()
+        || declaration.declare()
+        || matches!(declaration, Declaration::FunctionDeclaration(function) if function.body.is_none())
+}
+
+/// The parameters header: `export const parameters = {...}` before executable
+/// statements, made only of literals.
 fn header(location: &str, source: &str, program: &Program) -> Result<Header, String> {
     let line = |offset: u32| source[..offset as usize].matches('\n').count() + 1;
+    let type_only_specifiers = |specifiers: &[ExportSpecifier]| {
+        !specifiers.is_empty()
+            && specifiers
+                .iter()
+                .all(|specifier| specifier.export_kind.is_type())
+    };
     let mut result = Header::new();
     let mut first = true;
     for statement in &program.body {
-        if matches!(statement, Statement::ImportDeclaration(_)) {
+        let before_header = match statement {
+            Statement::ImportDeclaration(_) => true,
+            Statement::ExportDeclaration(export) => type_only(&export.declaration),
+            Statement::ExportNamedDeclaration(export) => {
+                export.is_typescript_syntax() || type_only_specifiers(&export.specifiers)
+            }
+            Statement::ExportFromDeclaration(export) => {
+                export.is_typescript_syntax() || type_only_specifiers(&export.specifiers)
+            }
+            Statement::ExportAllDeclaration(export) => export.is_typescript_syntax(),
+            _ => statement.as_declaration().is_some_and(type_only),
+        };
+        if before_header {
             continue;
         }
         let declarator = match statement {
@@ -211,7 +303,7 @@ fn header(location: &str, source: &str, program: &Program) -> Result<Header, Str
         let at = format!("{location}:{}", line(declarator.span.start));
         if !first {
             return Err(format!(
-                "{at}: the parameters header must be the first statement after the imports"
+                "{at}: the parameters header must be the first statement after imports and type-only declarations"
             ));
         }
         if kind != VariableDeclarationKind::Const {
