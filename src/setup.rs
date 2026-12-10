@@ -16,6 +16,7 @@ use boa_engine::{
 use boa_gc::{Finalize, Trace};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::Rc};
@@ -93,6 +94,27 @@ fn include(_: &JsValue, arguments: &[JsValue], context: &mut Context) -> JsResul
     JsValue::from_json(&children, context)
 }
 
+fn model_name(_: &JsValue, arguments: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let argument = |index: usize| {
+        arguments
+            .get(index)
+            .and_then(JsValue::as_string)
+            .map(|value| value.to_std_string_escaped())
+            .ok_or_else(|| js_error("model name lookup requires a source and a filename"))
+    };
+    let base = argument(0)?;
+    let file = argument(1)?;
+    let files = context.get_data::<Files>().expect("files were installed");
+    let location = files.sources.resolve(&base, &file).map_err(js_error)?;
+    let document = xml::read(&location, &files.sources).map_err(js_error)?;
+    let name = document
+        .attributes
+        .get("model")
+        .map(String::as_str)
+        .unwrap_or("MuJoCo Model");
+    Ok(JsString::from(name).into())
+}
+
 fn read_data(location: &str, sources: &Sources) -> Result<Value, String> {
     let bytes = sources.read(location)?;
     if location.ends_with(".json") {
@@ -145,9 +167,19 @@ fn random(_: &JsValue, arguments: &[JsValue], context: &mut Context) -> JsResult
     Ok(JsValue::from(rng.random::<f64>()))
 }
 
-const PRELUDE: &str = include_str!("setup.js");
+const PRELUDE: &str = concat!(
+    "(function () { const createScopes = ",
+    include_str!("scopes.js"),
+    "; return (",
+    include_str!("setup.js"),
+    "); })()",
+);
+const XML_EXPORTS: &str = concat!(
+    include_str!("scopes.js"),
+    "(undefined, undefined, __model_name).xmlExports",
+);
 const HOST: &str = "const m = globalThis.__mjcf;\n\
-    export const rng = m.rng, rename = m.rename,\n        remove = m.remove, update = m.update, load = m.load, withChildren = m.withChildren,\n        exists = m.exists, tree = m.tree;\n";
+    export const rng = m.rng, inline = m.inline, rename = m.rename,\n        remove = m.remove, update = m.update, load = m.load, withChildren = m.withChildren,\n        exists = m.exists, tree = m.tree;\n";
 const HOST_LOCATION: &str = "mjcf:";
 const MAX_MODULES: usize = 512;
 
@@ -265,12 +297,18 @@ fn message(error: JsError, context: &mut Context) -> String {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct RenderedWorld {
+    pub document: Node,
+    pub exports: BTreeMap<String, String>,
+}
+
 pub(crate) fn evaluate(
     location: &str,
     sources: Rc<Sources>,
     seed: u64,
     supplied: &Map<String, Value>,
-) -> Result<(Node, Map<String, Value>), String> {
+) -> Result<(RenderedWorld, Map<String, Value>), String> {
     let loader = Rc::new(Loader {
         sources: sources.clone(),
         modules: RefCell::new(BTreeMap::new()),
@@ -281,7 +319,7 @@ pub(crate) fn evaluate(
         .host_hooks(Rc::new(SetupHooks))
         .build()
         .map_err(|e| e.to_string())?;
-    let result = (|| -> JsResult<(Node, Map<String, Value>)> {
+    let result = (|| -> JsResult<(RenderedWorld, Map<String, Value>)> {
         let context = &mut context;
         let limits = context.runtime_limits_mut();
         limits.set_loop_iteration_limit(1_000_000);
@@ -312,11 +350,15 @@ pub(crate) fn evaluate(
             1,
             NativeFunction::from_copy_closure(random),
         )?;
+        context.register_global_builtin_callable(
+            js_string!("__model_name"),
+            2,
+            NativeFunction::from_copy_closure(model_name),
+        )?;
         let runtime = context.eval(Source::from_bytes(PRELUDE))?;
         let runtime = runtime
             .as_object()
-            .expect("setup prelude returns its runtime")
-            .clone();
+            .ok_or_else(|| js_error("setup prelude did not return a runtime"))?;
         let (module, header) = loader.load(location, context)?;
         let promise = module.load_link_evaluate(context);
         settle(promise, context)?;
@@ -334,21 +376,50 @@ pub(crate) fn evaluate(
         let parameters = jsx::resolve(location, &header, supplied, &sampled).map_err(js_error)?;
         let params = JsValue::from_json(&Value::Object(parameters.clone()), context)?;
         let build = runtime.get(js_string!("build"), context)?;
-        let document = build
+        let rendered = build
             .as_callable()
             .expect("runtime.build")
-            .call(&runtime.into(), &[namespace, params], context)?
+            .call(
+                &runtime.into(),
+                &[namespace, params, JsString::from(location).into()],
+                context,
+            )?
             .to_json(context)?
             .ok_or_else(|| js_error("model() produced no document"))?;
-        let root = serde_json::from_value(document)
+        let world = serde_json::from_value(rendered)
             .map_err(|e| js_error(format!("Invalid MJCF tree: {e}")))?;
-        Ok((root, parameters))
+        Ok((world, parameters))
     })();
     result.map_err(|error| format!("{location}: {}", message(error, &mut context)))
 }
 
-pub(crate) fn header(location: &str, sources: &Sources) -> Result<Header, String> {
-    let bytes = sources.read(location)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| format!("{location}: {e}"))?;
+pub(crate) fn xml_exports(
+    document: &Node,
+    sources: Rc<Sources>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut context = Context::default();
+    let result = (|| -> JsResult<_> {
+        context.insert_data(Files { sources });
+        context.register_global_builtin_callable(
+            js_string!("__model_name"),
+            2,
+            NativeFunction::from_copy_closure(model_name),
+        )?;
+        let resolve = context.eval(Source::from_bytes(XML_EXPORTS))?;
+        let data = serde_json::to_value(document).map_err(|e| js_error(e.to_string()))?;
+        let document = JsValue::from_json(&data, &mut context)?;
+        let exports = resolve
+            .as_callable()
+            .expect("xmlExports")
+            .call(&JsValue::undefined(), &[document], &mut context)?
+            .to_json(&mut context)?
+            .ok_or_else(|| js_error("XML name inspection produced no exports"))?;
+        serde_json::from_value(exports).map_err(|e| js_error(e.to_string()))
+    })();
+    result.map_err(|error| message(error, &mut context))
+}
+
+pub(crate) fn header(location: &str, bytes: &[u8]) -> Result<Header, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("{location}: {e}"))?;
     Ok(jsx::compile(location, text)?.header)
 }

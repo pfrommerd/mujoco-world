@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use object_store::{ObjectStore, path::Path as ObjectPath};
+use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -7,47 +7,44 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AssetRepository {
-    backend: Backend,
+    pub(crate) mounts: Arc<BTreeMap<String, Mount>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Mount {
+    store: Arc<dyn ObjectStore>,
     prefix: String,
 }
 
-#[cfg(feature = "python")]
-type ReadCallback = dyn Fn(&str) -> Result<Option<Bytes>, String> + Send + Sync;
-
-#[derive(Clone)]
-enum Backend {
-    Native(Arc<dyn ObjectStore>),
-    #[cfg(feature = "python")]
-    Python(Arc<ReadCallback>),
-}
-
 impl AssetRepository {
-    pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Result<Self, String> {
-        let prefix = prefix.trim_matches('/');
-        validate_key(prefix)?;
-        Ok(Self {
-            backend: Backend::Native(store),
-            prefix: prefix.into(),
-        })
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    #[cfg(feature = "python")]
-    pub(crate) fn python(reader: Arc<ReadCallback>, prefix: &str) -> Result<Self, String> {
+    pub fn mount(
+        &mut self,
+        name: &str,
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+    ) -> Result<(), String> {
+        validate_name(name)?;
         let prefix = prefix.trim_matches('/');
         validate_key(prefix)?;
-        Ok(Self {
-            backend: Backend::Python(reader),
-            prefix: prefix.into(),
-        })
+        Arc::make_mut(&mut self.mounts).insert(
+            name.into(),
+            Mount {
+                store,
+                prefix: prefix.into(),
+            },
+        );
+        Ok(())
     }
 }
-
-pub type Repositories = BTreeMap<String, AssetRepository>;
 
 pub(crate) struct Sources {
-    repositories: Repositories,
+    mounts: Arc<BTreeMap<String, Mount>>,
     local_root: Option<PathBuf>,
     cache: RefCell<BTreeMap<String, Option<Bytes>>>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -70,11 +67,7 @@ fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn asset_uri(uri: &str) -> Result<(&str, &str), String> {
-    let (name, key) = uri
-        .strip_prefix("asset://")
-        .and_then(|uri| uri.split_once('/'))
-        .ok_or_else(|| format!("Expected asset://<mount>/<key>, got {uri:?}"))?;
+fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || !name
             .bytes()
@@ -82,6 +75,15 @@ fn asset_uri(uri: &str) -> Result<(&str, &str), String> {
     {
         return Err(format!("Invalid repository name {name:?}"));
     }
+    Ok(())
+}
+
+fn asset_uri(uri: &str) -> Result<(&str, &str), String> {
+    let (name, key) = uri
+        .strip_prefix("asset://")
+        .and_then(|uri| uri.split_once('/'))
+        .ok_or_else(|| format!("Expected asset://<mount>/<key>, got {uri:?}"))?;
+    validate_name(name)?;
     validate_key(key)?;
     if key.is_empty() {
         return Err(format!("Missing object key in {uri:?}"));
@@ -100,39 +102,40 @@ fn local_location(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{}: path is not UTF-8", path.display()))
 }
 
+pub(crate) fn resolve_entry(entry: &str) -> Result<(Option<PathBuf>, String), String> {
+    if entry.starts_with("asset://") {
+        asset_uri(entry)?;
+        Ok((None, entry.to_owned()))
+    } else if entry.contains("://") {
+        Err(format!("Unsupported source URI {entry:?}"))
+    } else {
+        let path = local_path(Path::new(entry))?;
+        Ok((path.parent().map(Path::to_path_buf), local_location(&path)?))
+    }
+}
+
 impl Sources {
-    pub fn new(entry: &str, repositories: &Repositories) -> Result<(Self, String), String> {
-        let (local_root, entry) = if entry.starts_with("asset://") {
-            asset_uri(entry)?;
-            (None, entry.to_owned())
-        } else if entry.contains("://") {
-            return Err(format!("Unsupported source URI {entry:?}"));
+    pub fn new(
+        mounts: Arc<BTreeMap<String, Mount>>,
+        local_root: Option<PathBuf>,
+        cache: BTreeMap<String, Option<Bytes>>,
+    ) -> Result<Self, String> {
+        let runtime = if mounts.is_empty() {
+            None
         } else {
-            let path = local_path(Path::new(entry))?;
-            (path.parent().map(Path::to_path_buf), local_location(&path)?)
-        };
-        let runtime = if repositories
-            .values()
-            .any(|repository| matches!(repository.backend, Backend::Native(_)))
-        {
             Some(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|e| format!("Could not start asset repository runtime: {e}"))?,
             )
-        } else {
-            None
         };
-        Ok((
-            Self {
-                repositories: repositories.clone(),
-                local_root,
-                cache: RefCell::default(),
-                runtime,
-            },
-            entry,
-        ))
+        Ok(Self {
+            mounts,
+            local_root,
+            cache: RefCell::new(cache),
+            runtime,
+        })
     }
 
     pub fn resolve(&self, base: &str, reference: &str) -> Result<String, String> {
@@ -210,44 +213,36 @@ impl Sources {
         }
         let bytes = if location.starts_with("asset://") {
             let (name, key) = asset_uri(location)?;
-            let repository = self
-                .repositories
+            let mount = self
+                .mounts
                 .get(name)
                 .ok_or_else(|| format!("{location}: unknown asset repository {name:?}"))?;
-            let key = if repository.prefix.is_empty() {
+            let key = if mount.prefix.is_empty() {
                 key.into()
             } else {
-                format!("{}/{key}", repository.prefix)
+                format!("{}/{key}", mount.prefix)
             };
-            match &repository.backend {
-                Backend::Native(store) => {
-                    let key = ObjectPath::parse(&key).map_err(|e| format!("{location}: {e}"))?;
-                    let runtime = self
-                        .runtime
-                        .as_ref()
-                        .expect("native repositories have a runtime");
-                    let fetch = || {
-                        runtime.block_on(async {
-                            match store.get(&key).await {
-                                Ok(result) => result.bytes().await.map(Some),
-                                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                                Err(e) => Err(e),
-                            }
-                        })
-                    };
-                    let result = if tokio::runtime::Handle::try_current().is_ok() {
-                        std::thread::scope(|scope| scope.spawn(fetch).join())
-                            .map_err(|_| format!("{location}: asset fetch thread panicked"))?
-                    } else {
-                        fetch()
-                    };
-                    result.map_err(|e| format!("{location}: {e}"))?
-                }
-                #[cfg(feature = "python")]
-                Backend::Python(read) => {
-                    read(&key).map_err(|error| format!("{location}: {error}"))?
-                }
-            }
+            let key = ObjectPath::parse(&key).map_err(|e| format!("{location}: {e}"))?;
+            let runtime = self
+                .runtime
+                .as_ref()
+                .expect("mounted stores have a runtime");
+            let fetch = || {
+                runtime.block_on(async {
+                    match mount.store.get(&key).await {
+                        Ok(result) => result.bytes().await.map(Some),
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                })
+            };
+            let result = if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::scope(|scope| scope.spawn(fetch).join())
+                    .map_err(|_| format!("{location}: asset fetch thread panicked"))?
+            } else {
+                fetch()
+            };
+            result.map_err(|e| format!("{location}: {e}"))?
         } else {
             let root = self
                 .local_root

@@ -27,6 +27,8 @@
     delete globalThis.__include;
     const exists = __exists;
     delete globalThis.__exists;
+    const modelName = __model_name;
+    delete globalThis.__model_name;
 
     // ---------------------------------------------------------------- randomness
 
@@ -92,7 +94,10 @@
         throw new Error(where(node) + message);
     };
 
+    const scopes = createScopes(make, fail, modelName);
+
     function scalar(tag, key, value) {
+        if (scopes.isReference(value)) return value;
         if (typeof value === "string") return value;
         if (typeof value === "number") {
             if (!Number.isFinite(value)) {
@@ -102,14 +107,14 @@
         }
         if (typeof value === "boolean") return value ? "true" : "false";
         throw new TypeError(
-            "<" + tag + "> " + key + " must be a string, number, boolean or array of them"
+            "<" + tag + "> " + key + " must be a string, number, boolean, name reference or array of them"
         );
     }
 
     function attribute(tag, key, value) {
-        return Array.isArray(value)
-            ? value.map(item => scalar(tag, key, item)).join(" ")
-            : scalar(tag, key, value);
+        if (!Array.isArray(value)) return scalar(tag, key, value);
+        const items = value.map(item => scalar(tag, key, item));
+        return items.some(scopes.isReference) ? Object.freeze(items) : items.join(" ");
     }
 
     function flatten(items, out = []) {
@@ -134,10 +139,18 @@
     function element(type, props, ...items) {
         const {__self, __source, ...rest} = props || {};
         const children = flatten(items);
+        const file = __source ? __source.fileName : "";
+        const line = __source ? __source.lineNumber : 0;
         if (type === fragment) return children;
-        if (typeof type === "function") {
+        if (typeof type === "function" || (elements.has(type) && type.tag === "mujoco")) {
             if (children.length) rest.children = children;
-            return type(Object.freeze(rest));
+            const render = typeof type === "function" ? type : self => {
+                if (Object.keys(self.props).length) {
+                    fail({file, line}, "an XML component accepts only its instance name");
+                }
+                return type;
+            };
+            return scopes.render(render, rest, {file, line}, flatten);
         }
         if (typeof type !== "string") throw new TypeError("Invalid JSX element type");
         const attributes = {};
@@ -151,21 +164,16 @@
             if (!__source || children.length || Object.keys(attributes).length !== 1 || !attributes.file) {
                 throw new TypeError("An <include> requires only a file attribute");
             }
-            return include(__source.fileName, attributes.file).map(imported);
+            return include(__source.fileName, attributes.file).map(imported).map(scopes.author);
         }
-        const node = make(
-            type, attributes, children,
-            __source ? __source.fileName : "", __source ? __source.lineNumber : 0,
-        );
-        return type === "mujoco" ? flat(node) : node;
+        return scopes.author(make(type, attributes, children, file, line));
     }
 
     // Trees parsed from imported .xml files arrive as plain data.
     function imported(data) {
-        const node = make(
+        return make(
             data.tag, {...data.attributes}, data.children.map(imported), data.file, data.line,
         );
-        return node.tag === "mujoco" ? flat(node) : node;
     }
 
     // ---------------------------------------------------------------- splicing
@@ -275,6 +283,7 @@
         let changed = false;
         function place(node) {
             if (node.tag === "mujoco") {
+                node = flat(node);
                 changed = true;
                 const bodies = [];
                 // A model without <compiler> relies on MuJoCo's defaults.
@@ -329,17 +338,6 @@
 
     // ---------------------------------------------------------------- renaming
 
-    // Attributes that name another element (bodies, joints, assets, classes, ...).
-    const REFERENCES = new Set([
-        "class", "childclass", "mesh", "material", "texture", "hfield", "skin", "joint", "joint1",
-        "joint2", "jointinparent", "body", "body1", "body2", "site", "site1", "site2", "sidesite",
-        "refsite", "cranksite", "slidersite", "geom", "geom1", "geom2", "tendon", "tendon1",
-        "tendon2", "actuator", "target", "objname", "refname", "instance",
-    ]);
-    const CONFIG_REFERENCES = new Set([
-        "joint", "joints", "site", "outputs", "controls", "sites", "body", "bodies", "geom", "geoms", "actuators",
-    ]);
-
     function rename(node, prefix) {
         if (!elements.has(node)) throw new TypeError("rename expects an MJCF element");
         if (typeof prefix !== "string") throw new TypeError("rename prefix must be a string");
@@ -358,16 +356,9 @@
             const attributes = {};
             for (const [key, value] of Object.entries(n.attributes)) {
                 const own = key === "name" || (key === "class" && n.tag === "default");
-                const attachModel = n.tag === "attach" && key === "model";
-                attributes[key] = own || attachModel || REFERENCES.has(key) ? renamed(value) : value;
+                attributes[key] = own || scopes.referenceKind(n, key) ? renamed(value) : value;
             }
-            // Controller plugin configs may name joints and sites.
-            if (n.tag === "config" && CONFIG_REFERENCES.has(n.attributes.key) &&
-                n.attributes.value !== undefined) {
-                attributes.value = n.attributes.value.split(/\s+/).filter(Boolean)
-                    .map(renamed).join(" ");
-            }
-            return make(n.tag, attributes, n.children.map(visit), n.file, n.line);
+            return scopes.copy(n, attributes, n.children.map(visit));
         })(node);
     }
 
@@ -390,7 +381,7 @@
             const children = n.children
                 .filter(child => !(child.tag === tag && child.attributes.name === name))
                 .map(visit);
-            return make(n.tag, n.attributes, children, n.file, n.line);
+            return scopes.copy(n, n.attributes, children);
         })(node);
     }
 
@@ -407,7 +398,7 @@
                     else attributes[key] = attribute(tag, key, value);
                 }
             }
-            return make(n.tag, attributes, n.children.map(visit), n.file, n.line);
+            return scopes.copy(n, attributes, n.children.map(visit));
         })(node);
     }
 
@@ -423,13 +414,14 @@
         for (const [key, value] of Object.entries(data.attributes || {})) {
             if (value !== null && value !== undefined) attributes[key] = attribute(data.tag, key, value);
         }
-        const node = make(data.tag, attributes, (data.children || []).map(tree), data.file || "", data.line || 0);
-        return node.tag === "mujoco" ? flat(node) : node;
+        return scopes.author(make(
+            data.tag, attributes, (data.children || []).map(tree), data.file || "", data.line || 0,
+        ));
     };
 
     const withChildren = (node, children) => {
         if (!elements.has(node)) throw new TypeError("withChildren expects an MJCF element");
-        return make(node.tag, node.attributes, flatten(children), node.file, node.line);
+        return scopes.copy(node, node.attributes, flatten(children));
     };
 
     // Build-time content: `.json` values and `.xml` element trees from bundles.
@@ -438,7 +430,9 @@
         return kind === "xml" ? imported(data) : data;
     };
 
-    const host = Object.freeze({rng: stream(""), rename, remove, update, load, withChildren, exists, tree});
+    const host = Object.freeze({
+        rng: stream(""), inline: scopes.inline, rename, remove, update, load, withChildren, exists, tree,
+    });
     for (const [name, value] of [
         ["__mjcf", host], ["__mjcf_element", element], ["__mjcf_fragment", fragment],
         ["__mjcf_import", imported],
@@ -462,15 +456,16 @@
             }
             return sampled;
         },
-        build(namespace, params) {
+        build(namespace, params, file) {
             if (typeof namespace.default !== "function") {
-                throw new TypeError("an environment module must export default function model(params)");
+                throw new TypeError("an environment module must export default function model(self)");
             }
-            const doc = namespace.default(Object.freeze({...params}));
+            const doc = scopes.renderWorld(namespace.default, params, {file, line: 1});
             if (!elements.has(doc) || doc.tag !== "mujoco") {
                 throw new TypeError("model() must return a <mujoco> element");
             }
-            return doc;
+            const {document, exports} = scopes.compile(doc);
+            return {document: flat(document), exports};
         },
     });
 })()

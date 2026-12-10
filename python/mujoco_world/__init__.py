@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path
 from types import MappingProxyType
@@ -12,16 +12,15 @@ from typing import Literal, TypeAlias, TypedDict
 
 import mujoco
 
-from . import _native
-from ._native import AssetRepository as AssetRepository
+from . import _native, obstore
+from .obstore.store import ObjectStore
 
 __all__ = [
     "AssetRepository",
+    "Bundle",
     "CompiledWorld",
     "Parameter",
-    "compile_world",
-    "load_model",
-    "parameter_schema",
+    "obstore",
 ]
 
 ParameterValue: TypeAlias = str | float | bool
@@ -43,9 +42,11 @@ class CompiledWorld:
     xml: str
     assets: Mapping[str, bytes]
     parameters: Mapping[str, ParameterValue]
+    exports: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
-    def to_model(self) -> mujoco.MjModel:
-        """Compile the world using the official MuJoCo engine."""
+    @property
+    def model(self) -> mujoco.MjModel:
+        """Create a MuJoCo model from the compiled world."""
         with mujoco.MjVfs() as vfs:
             vfs["model.xml"] = self.xml.encode()
             for name, data in self.assets.items():
@@ -82,38 +83,43 @@ class CompiledWorld:
         return model
 
 
-def compile_world(
-    source: Source,
-    *,
-    repositories: Mapping[str, AssetRepository] | None = None,
-    parameters: Mapping[str, ParameterValue] | None = None,
-    seed: int = 0,
-) -> CompiledWorld:
-    """Evaluate a local or mounted world and bundle its MJCF dependencies."""
-    xml, assets, resolved = _native.compile(
-        fspath(source),
-        dict(repositories or {}),
-        json.dumps(dict(parameters or {}), allow_nan=False),
-        seed,
-    )
-    return CompiledWorld(xml, MappingProxyType(assets), MappingProxyType(json.loads(resolved)))
+class Bundle:
+    """A loaded world entry and its captured asset mounts."""
+
+    def __init__(self, bundle: _native.Bundle) -> None:
+        self._bundle = bundle
+
+    @property
+    def schema(self) -> dict[str, Parameter]:
+        """Read the declared parameters without executing the world."""
+        return json.loads(self._bundle.schema())
+
+    def compile(
+        self, *, seed: int = 0, parameters: Mapping[str, ParameterValue] | None = None
+    ) -> CompiledWorld:
+        """Evaluate the retained world entry and bundle its MJCF dependencies."""
+        xml, assets, resolved, exports = self._bundle.compile(
+            json.dumps(dict(parameters or {}), allow_nan=False), seed
+        )
+        return CompiledWorld(
+            xml, MappingProxyType(assets), MappingProxyType(json.loads(resolved)),
+            MappingProxyType(exports),
+        )
 
 
-def load_model(
-    source: Source,
-    *,
-    repositories: Mapping[str, AssetRepository] | None = None,
-    parameters: Mapping[str, ParameterValue] | None = None,
-    seed: int = 0,
-) -> mujoco.MjModel:
-    """Compile a world and return a native MuJoCo model ready for MjData."""
-    return compile_world(
-        source, repositories=repositories, parameters=parameters, seed=seed
-    ).to_model()
+class AssetRepository:
+    """Named object stores used to resolve world entries and dependencies."""
 
+    def __init__(self) -> None:
+        self._repository = _native.AssetRepository()
 
-def parameter_schema(
-    source: Source, *, repositories: Mapping[str, AssetRepository] | None = None
-) -> dict[str, Parameter]:
-    """Read the declared parameter schema without executing the world."""
-    return json.loads(_native.schema(fspath(source), dict(repositories or {})))
+    def __setitem__(self, name: str, store: ObjectStore) -> None:
+        self.mount(name, store)
+
+    def mount(self, name: str, store: ObjectStore, *, prefix: str = "") -> None:
+        """Mount a store, optionally under a prefix within the store."""
+        self._repository.mount(name, store, prefix)
+
+    def load(self, source: Source) -> Bundle:
+        """Read an entry file and capture the current mounts."""
+        return Bundle(self._repository.load(fspath(source)))

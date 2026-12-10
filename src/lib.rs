@@ -8,56 +8,91 @@ mod xml;
 mod python;
 
 pub use jsx::{Kind, Parameter};
-pub use repository::{AssetRepository, Repositories};
+pub use repository::AssetRepository;
 
 use bytes::Bytes;
-use repository::Sources;
+use repository::{Sources, resolve_entry};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
+/// An entry file and its mount mapping, ready to inspect or compile.
+pub struct Bundle {
+    repository: AssetRepository,
+    entry: String,
+    entry_bytes: Bytes,
+    local_root: Option<PathBuf>,
+}
+
+/// Portable MJCF, its assets, resolved parameters, and public name paths.
 pub struct CompiledWorld {
     pub xml: String,
     pub assets: BTreeMap<String, Bytes>,
     pub parameters: Map<String, Value>,
+    pub exports: BTreeMap<String, String>,
 }
 
-pub fn parameter_schema(
-    source: &str,
-    repositories: &Repositories,
-) -> Result<BTreeMap<String, Parameter>, String> {
-    let (sources, entry) = Sources::new(source, repositories)?;
-    if setup::is_module(&entry) {
-        setup::header(&entry, &sources)
-    } else if entry.ends_with(".xml") {
-        Ok(BTreeMap::new())
-    } else {
-        Err(format!("{entry}: expected a .jsx, .js, or .xml source"))
+impl AssetRepository {
+    /// Read a local or mounted entry file and capture the current mounts.
+    pub fn load(&self, source: &str) -> Result<Bundle, String> {
+        let (local_root, entry) = resolve_entry(source)?;
+        if !setup::is_module(&entry) && !entry.ends_with(".xml") {
+            return Err(format!("{entry}: expected a .jsx, .js, or .xml source"));
+        }
+        let sources = Sources::new(self.mounts.clone(), local_root.clone(), BTreeMap::new())?;
+        let entry_bytes = sources.read(&entry)?;
+        Ok(Bundle {
+            repository: self.clone(),
+            entry,
+            entry_bytes,
+            local_root,
+        })
     }
 }
 
-pub fn compile_world(
-    source: &str,
-    repositories: &Repositories,
-    seed: u64,
-    parameters: &Map<String, Value>,
-) -> Result<CompiledWorld, String> {
-    let (sources, entry) = Sources::new(source, repositories)?;
-    let sources = std::rc::Rc::new(sources);
-    let (mut root, parameters) = if setup::is_module(&entry) {
-        setup::evaluate(&entry, sources.clone(), seed, parameters)?
-    } else if entry.ends_with(".xml") {
-        if !parameters.is_empty() {
-            return Err(format!("{entry}: an MJCF file takes no parameters"));
+impl Bundle {
+    /// Inspect the declared parameters without evaluating the world.
+    pub fn schema(&self) -> Result<BTreeMap<String, Parameter>, String> {
+        if setup::is_module(&self.entry) {
+            setup::header(&self.entry, &self.entry_bytes)
+        } else {
+            Ok(BTreeMap::new())
         }
-        (xml::read(&entry, &sources)?, Map::new())
-    } else {
-        return Err(format!("{entry}: expected a .jsx, .js, or .xml source"));
-    };
-    let assets = xml::bundle(&mut root, &entry, &sources)?;
-    let xml = xml::serialize(&root)?;
-    Ok(CompiledWorld {
-        xml,
-        assets,
-        parameters,
-    })
+    }
+
+    /// Compile the retained entry and read its dependencies from the captured mounts.
+    pub fn compile(
+        &self,
+        seed: u64,
+        parameters: &Map<String, Value>,
+    ) -> Result<CompiledWorld, String> {
+        let entry = &self.entry;
+        let sources = Rc::new(Sources::new(
+            self.repository.mounts.clone(),
+            self.local_root.clone(),
+            BTreeMap::from([(entry.clone(), Some(self.entry_bytes.clone()))]),
+        )?);
+        let (world, parameters) = if setup::is_module(entry) {
+            setup::evaluate(entry, sources.clone(), seed, parameters)?
+        } else {
+            if !parameters.is_empty() {
+                return Err(format!("{entry}: an MJCF file takes no parameters"));
+            }
+            let mut document = xml::read(entry, &sources)?;
+            xml::expand_import(&mut document, &sources)?;
+            let exports = setup::xml_exports(&document, sources.clone())?;
+            (setup::RenderedWorld { document, exports }, Map::new())
+        };
+        let setup::RenderedWorld {
+            document: mut root,
+            exports,
+        } = world;
+        let assets = xml::bundle(&mut root, entry, &sources)?;
+        let xml = xml::serialize(&root)?;
+        Ok(CompiledWorld {
+            xml,
+            assets,
+            parameters,
+            exports,
+        })
+    }
 }

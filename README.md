@@ -16,29 +16,27 @@ python examples/run.py
 ```
 
 ```python
-from pathlib import Path
-
 import mujoco
-from obstore.store import LocalStore
+from mujoco_world import AssetRepository
+from mujoco_world.obstore import LocalStore
 
-from mujoco_world import AssetRepository, compile_world, parameter_schema
+repo = AssetRepository()
+repo["robots"] = LocalStore(".")
+bundle = repo.load("asset://robots/examples/world.jsx")
+print(bundle.schema)
 
-source = Path("examples/world.jsx")
-robots = AssetRepository(LocalStore(Path("examples/assets").resolve()))
-print(parameter_schema(source))
-
-world = compile_world(source, repositories={"robots": robots}, seed=7)
-model = world.to_model()
+world = bundle.compile(seed=7)
+model = world.model
 data = mujoco.MjData(model)
-data.actuator("left_drive").ctrl[0] = 0.2
+data.actuator(world.exports["left/drive"]).ctrl[0] = 0.2
 mujoco.mj_step(model, data)
 
 # Optional. The destination must be a new directory.
 world.write("exported-world")
 ```
 
-Use `load_model(source, ...)` when you just need an `MjModel`. For the complete
-authoring contract, see the [world format](docs/world-format.md).
+Pass a local path to `repo.load()` to load a world from the filesystem.
+For the complete authoring contract, see the [world format](docs/world-format.md).
 
 ## Optional controller plugins
 

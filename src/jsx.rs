@@ -314,7 +314,7 @@ mod tests {
             "a.jsx",
             "import {rng} from \"mjcf\";\n\
              export const parameters = {target: {type: \"string\", default: \"cube\"}, n: {type: \"number\", default: -2}, on: {type: \"bool\"}};\n\
-             export default function model({on}) { return <mujoco>{on && <worldbody/>}</mujoco>; }\n",
+             export default function World(self) { return <mujoco>{self.props.on && <worldbody/>}</mujoco>; }\n",
         )
         .unwrap();
         assert_eq!(compiled.header["target"].default, Some(Value::from("cube")));

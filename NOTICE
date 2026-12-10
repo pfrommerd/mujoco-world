@@ -5,3 +5,7 @@ The JSX compiler, composition runtime, and controller algorithms derive from
 Daniel Pfrommer's BCRL, source revision e32e6bc. This project links against
 upstream MuJoCo (Apache-2.0). The example models and meshes are original
 fixtures for this repository.
+
+The bundled obstore bindings derive from developmentseed/obstore v0.12.1
+(tag py-v0.12.1). See vendor/obstore/LICENSE and
+vendor/obstore/pyo3-bytes/LICENSE for their license notices.

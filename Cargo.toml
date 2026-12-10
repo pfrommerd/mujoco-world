@@ -11,16 +11,18 @@ name = "mujoco_world"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:obstore", "dep:pyo3-object_store"]
 extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
 boa_engine = { version = "0.21.1", default-features = false }
 boa_gc = "0.21.1"
 bytes = "1"
-object_store = { version = "0.12.5", features = ["aws", "azure", "gcp", "http"] }
+object_store = { version = "0.14", features = ["aws", "azure", "gcp", "http"] }
+obstore = { path = "vendor/obstore/obstore", optional = true }
 oxc = { version = "0.158", features = ["transformer", "codegen", "semantic"] }
-pyo3 = { version = "0.28", optional = true }
+pyo3 = { version = "0.30", optional = true }
+pyo3-object_store = { path = "vendor/obstore/pyo3-object_store", default-features = false, optional = true }
 quick-xml = "0.38"
 rand = "0.9"
 rand_chacha = "0.9"

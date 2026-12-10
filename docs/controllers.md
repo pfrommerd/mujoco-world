@@ -16,7 +16,8 @@ In C, call `mj_loadPluginLibrary(path)` before compiling the MJCF. In official
 Python, use `mujoco.mj_loadPluginLibrary(path)`. The same library works with an
 application that discovers native MuJoCo plugin libraries. The
 [plain MJCF example](../examples/controllers.xml) runs without the JSX compiler.
-The [JSX example](../examples/controllers.jsx) composes and prefixes that rig.
+The [JSX example](../examples/controllers.jsx) instantiates the
+[reusable controller rig](../examples/controller-rig.jsx) in its own scope.
 
 ## Control layout
 
@@ -27,6 +28,9 @@ stateless plugin actuators with unit gear on those joints. For OSC and gripper,
 Set commands on these actuators using `data.actuator(name).ctrl[0]` or
 `data.ctrl[model.actuator_ctrladr[id]]`. The joint-output actuators for OSC and
 gripper use commands from those separate slots.
+
+In scoped JSX, pass joint, site, and actuator references explicitly in plugin
+config values. The compiler resolves them to the instance's emitted names.
 
 | Plugin | Commands | Configuration |
 | --- | --- | --- |

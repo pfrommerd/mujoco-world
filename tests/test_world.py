@@ -1,3 +1,4 @@
+import asyncio
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -6,79 +7,95 @@ from threading import Thread
 import zlib
 
 import mujoco
-import obstore
 import pytest
-from obstore.store import HTTPStore, LocalStore, MemoryStore
 
-from mujoco_world import AssetRepository, compile_world, load_model, parameter_schema
+from mujoco_world import AssetRepository, obstore
+from mujoco_world.obstore import HTTPStore, LocalStore, MemoryStore
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 WEDGE = (EXAMPLES / "assets" / "meshes" / "wedge.obj").read_bytes()
 
 
 def test_example_exports_and_steps(tmp_path):
-    source = EXAMPLES / "world.jsx"
-    mounts = {"robots": AssetRepository(LocalStore(EXAMPLES / "assets"))}
-    assert parameter_schema(source) == {"spacing": {"type": "number", "default": 0.25}}
-    world = compile_world(source, repositories=mounts, seed=2)
-    assert compile_world(source, repositories=mounts, seed=2) == world
-    assert compile_world(source, repositories=mounts, seed=3).parameters != world.parameters
+    repo = AssetRepository()
+    repo["robots"] = LocalStore(EXAMPLES.parent)
+    bundle = repo.load("asset://robots/examples/world.jsx")
+    assert bundle.schema == {"spacing": {"type": "number", "default": 0.25}}
+    world = bundle.compile(seed=2)
+    assert bundle.compile(seed=2) == world
+    assert bundle.compile(seed=3).parameters != world.parameters
     assert len(world.assets) == 1
     with pytest.raises(TypeError):
         world.assets["foreign"] = b""
     exported = world.write(tmp_path / "bundle")
     disk = mujoco.MjModel.from_xml_path(str(exported))
-    memory = world.to_model()
+    memory = world.model
+    assert world.model is not memory
     assert disk.nbody == memory.nbody == 5
     assert memory.nu == 2
     data = mujoco.MjData(memory)
-    data.actuator("left_drive").ctrl[0] = 0.3
+    data.actuator(world.exports["left/drive"]).ctrl[0] = 0.3
     for _ in range(100):
         mujoco.mj_step(memory, data)
-    assert data.joint("left_travel").qpos[0] > 0.1
+    assert data.joint(world.exports["left/travel"]).qpos[0] > 0.1
     override = {"spacing": 0.2}
-    assert compile_world(source, repositories=mounts, parameters=override).parameters == override
+    assert bundle.compile(parameters=override).parameters == override
     with pytest.raises(ValueError, match="unknown supplied"):
-        compile_world(source, repositories=mounts, parameters={"unknown": True})
+        bundle.compile(parameters={"unknown": True})
     with pytest.raises(ValueError, match="not a number"):
-        compile_world(source, repositories=mounts, parameters={"spacing": True})
+        bundle.compile(parameters={"spacing": True})
 
 
-def test_repositories_precedence_and_live_memory(tmp_path):
+def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
     store = MemoryStore()
-    repository = AssetRepository(store, prefix="version")
+    repo = AssetRepository()
+    repo.mount("repo", store, prefix="version")
     for name, data in {
         "root/world.jsx": """
             import Component from "./components/box.jsx";
             import config from "../settings.json";
             import {exists, load} from "mjcf";
             export default () => <mujoco><worldbody>
-                <Component size={config.size}/>
+                <Component name="box" size={config.size}/>
                 {exists("asset://repo/settings.json") &&
                   <geom name="from_load" size={load("asset://repo/settings.json").size}/>}
             </worldbody></mujoco>;
         """,
         "root/components/box.jsx": """
-            export default ({size}) => <geom name="from_import" size={size}/>;
+            export default self => <geom name="from_import" size={self.props.size}/>;
         """,
         "settings.json": '{"size":0.5}',
     }.items():
         obstore.put(store, f"version/{name}", data.encode())
-    model = load_model("asset://repo/root/world.jsx", repositories={"repo": repository})
+
+    def unexpected_python_read(*args, **kwargs):
+        pytest.fail("asset reads must use the native store")
+
+    monkeypatch.setattr(obstore, "get", unexpected_python_read)
+    bundle = repo.load("asset://repo/root/world.jsx")
+    world = bundle.compile()
+    model = world.model
     assert model.ngeom == 2
-    assert model.geom("from_import").size[0] == pytest.approx(0.5)
+    assert model.geom(world.exports["box/from_import"]).size[0] == pytest.approx(0.5)
     obstore.put(store, "version/settings.json", b'{"size":0.8}')
-    model = load_model("asset://repo/root/world.jsx", repositories={"repo": repository})
+    obstore.delete(store, "version/root/world.jsx")
+    model = bundle.compile().model
     assert model.geom("from_load").size[0] == pytest.approx(0.8)
 
     with pytest.raises(ValueError, match="unknown asset repository"):
-        compile_world("asset://unmounted/world.jsx")
+        repo.load("asset://unmounted/world.jsx")
     with pytest.raises(ValueError, match="file not found"):
-        compile_world("asset://repo/missing.jsx", repositories={"repo": repository})
+        repo.load("asset://repo/missing.jsx")
 
     obstore.put(store, "version/root/escape.jsx", b'import "../../outside.js";')
     with pytest.raises(ValueError, match="escapes repository"):
-        compile_world("asset://repo/root/escape.jsx", repositories={"repo": repository})
+        repo.load("asset://repo/root/escape.jsx").compile()
+
+    replacement = MemoryStore()
+    repo["repo"] = replacement
+    obstore.put(replacement, "root/world.jsx", b'export default () => <mujoco/>;')
+    assert repo.load("asset://repo/root/world.jsx").compile().model.ngeom == 0
+    assert bundle.compile().model.geom("from_load").size[0] == pytest.approx(0.8)
     source_root = tmp_path / "project"
     source_root.mkdir()
     external = tmp_path / "external.jsx"
@@ -87,7 +104,7 @@ def test_repositories_precedence_and_live_memory(tmp_path):
     entry = source_root / "entry.jsx"
     entry.write_text('export {default} from "./link.jsx";')
     with pytest.raises(ValueError, match="escapes the entry directory"):
-        compile_world(entry)
+        repo.load(entry).compile()
 
 
 def test_static_schema_does_not_evaluate(tmp_path):
@@ -96,9 +113,13 @@ def test_static_schema_does_not_evaluate(tmp_path):
         export const parameters = {enabled: {type: "bool", default: true}};
         throw new Error("executed");
     """)
-    assert parameter_schema(path)["enabled"]["default"] is True
+    bundle = AssetRepository().load(path)
+    path.unlink()
+    assert bundle.schema["enabled"]["default"] is True
+    with pytest.raises(AttributeError):
+        bundle.schema = {}
     with pytest.raises(ValueError, match="executed"):
-        compile_world(path)
+        bundle.compile()
 
 
 def test_object_store_http_get_once(tmp_path):
@@ -122,13 +143,41 @@ def test_object_store_http_get_once(tmp_path):
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}"
-            repo = AssetRepository(HTTPStore(url, client_options={"allow_http": True}))
-            model = load_model("asset://http/model.jsx", repositories={"http": repo})
+            repo = AssetRepository()
+            repo["http"] = HTTPStore(url, client_options={"allow_http": True})
+            bundle = repo.load("asset://http/model.jsx")
+            assert reads == ["/model.jsx"]
+            model = bundle.compile().model
+            bundle.compile()
         finally:
             server.shutdown()
             thread.join()
     assert model.geom_size[0, 0] == pytest.approx(0.2)
-    assert reads == ["/model.jsx", "/data.json"]
+    assert reads == ["/model.jsx", "/data.json", "/data.json"]
+
+
+def test_bundled_obstore_operations():
+    assert LocalStore is obstore.store.LocalStore
+    store = MemoryStore()
+    obstore.put(store, "hello", b"world")
+    assert b"".join(bytes(chunk) for chunk in obstore.get(store, "hello").stream()) == b"world"
+    with pytest.raises(FileNotFoundError):
+        obstore.get(store, "missing")
+    assert issubclass(obstore.exceptions.AlreadyExistsError, obstore.exceptions.BaseError)
+
+    async def round_trip():
+        await obstore.put_async(store, "other", b"data")
+        result = await obstore.get_async(store, "other")
+        assert bytes(await result.bytes_async()) == b"data"
+
+    asyncio.run(asyncio.wait_for(round_trip(), timeout=5))
+    assert {entry["path"] for chunk in obstore.list(store) for entry in chunk} == {"hello", "other"}
+
+    repo = AssetRepository()
+    with pytest.raises(TypeError, match=r"mujoco_world\.obstore"):
+        repo["invalid"] = object()
+    with pytest.raises(ValueError, match="Invalid repository name"):
+        repo["invalid/name"] = store
 
 
 def png():
@@ -172,10 +221,13 @@ def test_attached_models_and_distinct_same_basename_assets(tmp_path):
           </worldbody>
         </mujoco>;
     """)
-    world = compile_world(entry, repositories={"a": AssetRepository(a), "b": AssetRepository(b)})
+    repo = AssetRepository()
+    repo["a"] = a
+    repo["b"] = b
+    world = repo.load(entry).compile()
     shapes = [data for name, data in world.assets.items() if name.endswith("/shape.obj")]
     assert len(shapes) == 2 and shapes[0] != shapes[1]
-    memory = world.to_model()
+    memory = world.model
     disk = mujoco.MjModel.from_xml_path(str(world.write(tmp_path / "bundle")))
     assert memory.nmesh == disk.nmesh == 2
     assert memory.ntex == disk.ntex == 1
@@ -187,7 +239,7 @@ def test_xml_include_cycles(tmp_path):
     model.write_text('<mujoco><include file="inc.xml"/></mujoco>')
     (tmp_path / "inc.xml").write_text('<mujocoinclude><include file="model.xml"/></mujocoinclude>')
     with pytest.raises(ValueError, match="include cycle"):
-        compile_world(model)
+        AssetRepository().load(model).compile()
 
 
 def test_jsx_include_uses_compiler_directories(tmp_path):
@@ -205,4 +257,4 @@ def test_jsx_include_uses_compiler_directories(tmp_path):
           <worldbody><geom type="mesh" mesh="wedge"/></worldbody>
         </mujoco>;
     """)
-    assert load_model(entry).nmesh == 1
+    assert AssetRepository().load(entry).compile().model.nmesh == 1
