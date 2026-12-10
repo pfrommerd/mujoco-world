@@ -1,0 +1,58 @@
+{
+  "robocasa-assets": {
+    "sha256": "99cbc2b60e0c3a7a39b243b49e8e5ebd569235583297ffff7b2829cb22af2f30",
+    "file": "robocasa-assets-99cbc2b60e0c.zip",
+    "size": 1768748,
+    "urls": [
+      "gdrive://167QCXWexORvDxA_TJ_tQPtNB5gyS_ra9"
+    ]
+  },
+  "robosuite-assets": {
+    "sha256": "58223ec261a14d55d3838a2ce5e9c3ad91aed452de443bd39ed1969fb9f98065",
+    "file": "robosuite-assets-58223ec261a1.zip",
+    "size": 156410548,
+    "urls": [
+      "gdrive://1hUTS_at9K3SXUCnfjSVYnu8fAzOQrwmy"
+    ]
+  },
+  "robocasa-textures": {
+    "sha256": "ba3a4dcef96e199cbd601c7cdb7eb46077fb6672611b7ac74c25a191bf0be392",
+    "file": "robocasa-textures-ba3a4dcef96e.zip",
+    "size": 543180421,
+    "urls": [
+      "gdrive://1_nuSPSHuIAKgtQ2IVwHsDfo6EX1dtdQA"
+    ]
+  },
+  "robocasa-generative-textures": {
+    "sha256": "bc05095af306222d9a799a9b0b5b16662aa546998622ee8fd3072566ea4c31ec",
+    "file": "robocasa-generative-textures-bc05095af306.zip",
+    "size": 1184675536,
+    "urls": [
+      "gdrive://19I40bvf-It5wkpqN_WV_1kPFykmJUIeB"
+    ]
+  },
+  "robocasa-fixtures-lightwheel": {
+    "sha256": "62c1c87776edda9b7c42dda7b00781a1e5a7f90acc3e49d06c39c9545cbd6c3e",
+    "file": "robocasa-fixtures-lightwheel-62c1c87776ed.zip",
+    "size": 529745465,
+    "urls": [
+      "gdrive://1uVwDpmWuS0PsdAn5x_oXvgAV_VNS4d53"
+    ]
+  },
+  "robocasa-objaverse": {
+    "sha256": "66a7eebef3bac855301964d35d905fc2cb44d691f007f97af08d96e83db5cc08",
+    "file": "robocasa-objaverse-66a7eebef3ba.zip",
+    "size": 2163884721,
+    "urls": [
+      "gdrive://10x85_UfbxBdxMpeG3pYJR-2lrttEFzqO"
+    ]
+  },
+  "robocasa-objects-lightwheel": {
+    "sha256": "a1db739b0e80fc4d56d4be27d89dba3aa60000e9648c5607874700e0f14b7955",
+    "file": "robocasa-objects-lightwheel-a1db739b0e80.zip",
+    "size": 791939656,
+    "urls": [
+      "gdrive://13nvPznJ8iKNS0oOzah82WJPOrIKexeB_"
+    ]
+  }
+}

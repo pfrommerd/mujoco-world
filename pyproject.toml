@@ -9,7 +9,7 @@ description = "A JSX world format for upstream MuJoCo"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 readme = "README.md"
-dependencies = ["mujoco>=4.0.1,<4.1", "typing-extensions; python_version < '3.13'"]
+dependencies = ["mujoco>=4.0.1,<4.1", "numpy", "typing-extensions; python_version < '3.13'"]
 
 [project.scripts]
 mujoco-world = "mujoco_world.__main__:main"

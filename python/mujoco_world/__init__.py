@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from _thread import LockType
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path
+from threading import Lock
 from types import MappingProxyType
 from typing import Literal, TypeAlias, TypedDict
 
@@ -14,12 +16,15 @@ import mujoco
 
 from . import _native, obstore
 from .obstore.store import ObjectStore
+from .task import Rendering, Task
 
 __all__ = [
     "AssetRepository",
     "Bundle",
     "CompiledWorld",
     "Parameter",
+    "Task",
+    "Rendering",
     "obstore",
 ]
 
@@ -44,9 +49,35 @@ class CompiledWorld:
     parameters: Mapping[str, ParameterValue]
     exports: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
+    _task_json: str | None = field(default=None, repr=False)
+
+    _task_model: mujoco.MjModel | None = field(default=None, init=False, repr=False, compare=False)
+    _bound_task: Task | None = field(default=None, init=False, repr=False, compare=False)
+    _task_lock: LockType = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    @property
+    def task(self) -> Task | None:
+        """Task associated with this world’s MuJoCo model, if declared."""
+        if self._task_json is None:
+            return None
+        model = self.model
+        with self._task_lock:
+            if self._bound_task is None:
+                task = Task(model, json.loads(self._task_json), self.exports)
+                object.__setattr__(self, "_bound_task", task)
+            return self._bound_task
+
     @property
     def model(self) -> mujoco.MjModel:
-        """Create a MuJoCo model from the compiled world."""
+        """Load the MuJoCo model, sharing it with the task when present."""
+        if self._task_json is None:
+            return self._new_model()
+        with self._task_lock:
+            if self._task_model is None:
+                object.__setattr__(self, "_task_model", self._new_model())
+            return self._task_model
+
+    def _new_model(self) -> mujoco.MjModel:
         with mujoco.MjVfs() as vfs:
             vfs["model.xml"] = self.xml.encode()
             for name, data in self.assets.items():
@@ -98,12 +129,12 @@ class Bundle:
         self, *, seed: int = 0, parameters: Mapping[str, ParameterValue] | None = None
     ) -> CompiledWorld:
         """Evaluate the retained world entry and bundle its MJCF dependencies."""
-        xml, assets, resolved, exports = self._bundle.compile(
+        xml, assets, resolved, exports, task = self._bundle.compile(
             json.dumps(dict(parameters or {}), allow_nan=False), seed
         )
         return CompiledWorld(
             xml, MappingProxyType(assets), MappingProxyType(json.loads(resolved)),
-            MappingProxyType(exports),
+            MappingProxyType(exports), task,
         )
 
 

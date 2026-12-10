@@ -430,7 +430,9 @@
         return kind === "xml" ? imported(data) : data;
     };
 
+    const {task, e, dist, program} = createTask();
     const host = Object.freeze({
+        task, e, dist,
         rng: stream(""), inline: scopes.inline, rename, remove, update, load, withChildren, exists, tree,
     });
     for (const [name, value] of [
@@ -465,7 +467,7 @@
                 throw new TypeError("model() must return a <mujoco> element");
             }
             const {document, exports} = scopes.compile(doc);
-            return {document: flat(document), exports};
+            return {document: flat(document), exports, task: program()};
         },
     });
 })()

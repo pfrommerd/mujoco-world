@@ -1,0 +1,270 @@
+<mujoco model="panda">
+  <compiler angle="radian" inertiagrouprange="0 0" autolimits="true" />
+  <asset>
+    <mesh name="link0_mesh" file="assets/franka/panda/files/dfc6d94330de8ddb_link0.stl" />
+    <mesh name="link1_mesh" file="assets/franka/panda/files/d24e332dffccf260_link1.stl" />
+    <mesh name="link2_mesh" file="assets/franka/panda/files/370f7605a0fae352_link2.stl" />
+    <mesh name="link3_mesh" file="assets/franka/panda/files/0a8d638b9349c6c0_link3.stl" />
+    <mesh name="link4_mesh" file="assets/franka/panda/files/0180ebb5772ec984_link4.stl" />
+    <mesh name="link5_mesh" file="assets/franka/panda/files/dd17e688c7870e72_link5.stl" />
+    <mesh name="link6_mesh" file="assets/franka/panda/files/20b768e99a0e0440_link6.stl" />
+    <mesh name="link7_mesh" file="assets/franka/panda/files/92ac6afcf7574c03_link7.stl" />
+    <material name="Face636_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Part__Feature017_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature018_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature019_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature022_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Part__Feature023_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Shell001_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Shell002_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Shell003_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Shell009_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Shell010_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Shell_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <mesh name="link0_vis_0" file="assets/franka/panda/files/ff032aa0aa3514c0_link0_vis_0.obj" />
+    <mesh name="link0_vis_1" file="assets/franka/panda/files/d033464e59f40a30_link0_vis_1.obj" />
+    <mesh name="link0_vis_2" file="assets/franka/panda/files/5f8782b8a222da39_link0_vis_2.obj" />
+    <mesh name="link0_vis_3" file="assets/franka/panda/files/3fc91c0cd10c4aef_link0_vis_3.obj" />
+    <mesh name="link0_vis_4" file="assets/franka/panda/files/f23819a788f7ce26_link0_vis_4.obj" />
+    <mesh name="link0_vis_5" file="assets/franka/panda/files/e8e5ff98258aaca8_link0_vis_5.obj" />
+    <mesh name="link0_vis_6" file="assets/franka/panda/files/41be78cbdc6b0d40_link0_vis_6.obj" />
+    <mesh name="link0_vis_7" file="assets/franka/panda/files/75e3a2661f6366bb_link0_vis_7.obj" />
+    <mesh name="link0_vis_8" file="assets/franka/panda/files/d751e2ad68ca735b_link0_vis_8.obj" />
+    <mesh name="link0_vis_9" file="assets/franka/panda/files/19817601101caeea_link0_vis_9.obj" />
+    <mesh name="link0_vis_10" file="assets/franka/panda/files/5d879fddef795812_link0_vis_10.obj" />
+    <mesh name="link0_vis_11" file="assets/franka/panda/files/1f47131b0f4a638b_link0_vis_11.obj" />
+    <material name="Part__Feature_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <mesh name="link1_vis" file="assets/franka/panda/files/7e6cffc2656cac8c_link1_vis.obj" />
+    <material name="Part__Feature024" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <mesh name="link2_vis" file="assets/franka/panda/files/42ada2805819bd93_link2_vis.obj" />
+    <material name="Part__Feature001_010_001_002" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature002_007_001_002" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature003_004_001_002" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature_001_001_001_002" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <mesh name="link3_vis_0" file="assets/franka/panda/files/6a1f18e21663f2ac_link3_vis_0.obj" />
+    <mesh name="link3_vis_1" file="assets/franka/panda/files/73ad9e69c96283cc_link3_vis_1.obj" />
+    <mesh name="link3_vis_2" file="assets/franka/panda/files/9cd5a95e3599005b_link3_vis_2.obj" />
+    <mesh name="link3_vis_3" file="assets/franka/panda/files/01f69ca50a96cceb_link3_vis_3.obj" />
+    <material name="Part__Feature001_001_003_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature002_001_003_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Feature003_001_003_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Feature_002_003_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <mesh name="link4_vis_0" file="assets/franka/panda/files/76f42fd26edf4a6b_link4_vis_0.obj" />
+    <mesh name="link4_vis_1" file="assets/franka/panda/files/85907c1c058ea113_link4_vis_1.obj" />
+    <mesh name="link4_vis_2" file="assets/franka/panda/files/a019f7f862b782af_link4_vis_2.obj" />
+    <mesh name="link4_vis_3" file="assets/franka/panda/files/b0fcc4417a068086_link4_vis_3.obj" />
+    <material name="Part__Feature_002_004_003" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell001_001_001_003" specular="0.5" shininess="0.45" rgba="0.250000 0.250000 0.250000 1.000000" />
+    <material name="Shell_001_001_003" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <mesh name="link5_vis_0" file="assets/franka/panda/files/e30aa36ca950b2b5_link5_vis_0.obj" />
+    <mesh name="link5_vis_1" file="assets/franka/panda/files/1d4089d9f2d26ef6_link5_vis_1.obj" />
+    <mesh name="link5_vis_2" file="assets/franka/panda/files/c095257424ff9552_link5_vis_2.obj" />
+    <material name="Face064_002_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 0.000000 0.000000 1.000000" />
+    <material name="Face065_002_001_002_001" specular="0.5" shininess="0.45" rgba="0.000000 1.000000 0.000000 1.000000" />
+    <material name="Face374_002_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Face539_002_001_002_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Feature001_009_001_002_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Feature002_006_001_002_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Shell002_002_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell003_002_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell004_001_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell005_001_001_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell006_003_002_001" specular="0.5" shininess="0.45" rgba="0.901961 0.921569 0.929412 1.000000" />
+    <material name="Shell007_002_002_001" specular="0.5" shininess="0.45" rgba="0.250000 0.250000 0.250000 1.000000" />
+    <material name="Shell011_002_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell012_002_002_001" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Shell_003_001_002_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Union001_001_001_002_001" specular="0.5" shininess="0.45" rgba="0.039216 0.541176 0.780392 1.000000" />
+    <material name="Union_001_001_002_001" specular="0.5" shininess="0.45" rgba="0.039216 0.541176 0.780392 1.000000" />
+    <mesh name="link6_vis_0" file="assets/franka/panda/files/ca3ca6f238a0ed11_link6_vis_0.obj" />
+    <mesh name="link6_vis_1" file="assets/franka/panda/files/a96dc760e3b8b0f6_link6_vis_1.obj" />
+    <mesh name="link6_vis_2" file="assets/franka/panda/files/bef85a944a58e703_link6_vis_2.obj" />
+    <mesh name="link6_vis_3" file="assets/franka/panda/files/a8f1f77b3978a16f_link6_vis_3.obj" />
+    <mesh name="link6_vis_4" file="assets/franka/panda/files/0cf60228d0985408_link6_vis_4.obj" />
+    <mesh name="link6_vis_5" file="assets/franka/panda/files/dfdcbfb610c052e2_link6_vis_5.obj" />
+    <mesh name="link6_vis_6" file="assets/franka/panda/files/b13bafd7d8cee84a_link6_vis_6.obj" />
+    <mesh name="link6_vis_7" file="assets/franka/panda/files/52d8f9cac4326716_link6_vis_7.obj" />
+    <mesh name="link6_vis_8" file="assets/franka/panda/files/5e586f0aaa641cda_link6_vis_8.obj" />
+    <mesh name="link6_vis_9" file="assets/franka/panda/files/3a3caf4c3596ff26_link6_vis_9.obj" />
+    <mesh name="link6_vis_10" file="assets/franka/panda/files/915c2eedef0d0486_link6_vis_10.obj" />
+    <mesh name="link6_vis_11" file="assets/franka/panda/files/6edb35baa656d0b6_link6_vis_11.obj" />
+    <mesh name="link6_vis_12" file="assets/franka/panda/files/5af3b6bdecc4de42_link6_vis_12.obj" />
+    <mesh name="link6_vis_13" file="assets/franka/panda/files/21dfaf6cb5f27a85_link6_vis_13.obj" />
+    <mesh name="link6_vis_14" file="assets/franka/panda/files/8aa89ae8b85fb544_link6_vis_14.obj" />
+    <mesh name="link6_vis_15" file="assets/franka/panda/files/a9c3bcfb59c80b0e_link6_vis_15.obj" />
+    <mesh name="link6_vis_16" file="assets/franka/panda/files/0e76221e7c530dde_link6_vis_16.obj" />
+    <material name="Part__Mirroring001_004_002" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring002_004_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring003_004_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring004_004_002" specular="0.5" shininess="0.45" rgba="1.000000 1.000000 1.000000 1.000000" />
+    <material name="Part__Mirroring005_004_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring006_004_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring007_004_001" specular="0.5" shininess="0.45" rgba="0.250980 0.250980 0.250980 1.000000" />
+    <material name="Part__Mirroring_004_001" specular="0.5" shininess="0.45" rgba="0.898039 0.917647 0.929412 1.000000" />
+    <mesh name="link7_vis_0" file="assets/franka/panda/files/4a43571b6feb5dbb_link7_vis_0.obj" />
+    <mesh name="link7_vis_1" file="assets/franka/panda/files/0fefd18ce20e90da_link7_vis_1.obj" />
+    <mesh name="link7_vis_2" file="assets/franka/panda/files/44ae15f4a83bd36f_link7_vis_2.obj" />
+    <mesh name="link7_vis_3" file="assets/franka/panda/files/08c6308530928ae7_link7_vis_3.obj" />
+    <mesh name="link7_vis_4" file="assets/franka/panda/files/53e0bffb56a0fe9e_link7_vis_4.obj" />
+    <mesh name="link7_vis_5" file="assets/franka/panda/files/1fd161fb00e72973_link7_vis_5.obj" />
+    <mesh name="link7_vis_6" file="assets/franka/panda/files/cd4f2b39adfd4857_link7_vis_6.obj" />
+    <mesh name="link7_vis_7" file="assets/franka/panda/files/f4f9e3c8532df4d1_link7_vis_7.obj" />
+    <mesh name="mount_pedestal_mesh" file="assets/franka/panda/files/f96ff12bfb347c77_pedestal.stl" />
+    <mesh name="gripper_right_hand" file="assets/franka/panda/files/94493e94f30fe940_hand.stl" />
+    <mesh name="gripper_right_hand_vis" file="assets/franka/panda/files/fdeb1a924b8d0f1f_hand_vis.stl" />
+    <mesh name="gripper_right_finger" file="assets/franka/panda/files/2d07a740392f3b9b_finger.stl" />
+    <mesh name="gripper_right_finger_vis" file="assets/franka/panda/files/e49613148a74f1ba_finger_vis.stl" />
+  </asset>
+  <worldbody>
+    <body name="base" pos="0 0 0" quat="1 0 0 0">
+      <camera mode="fixed" name="robotview" pos="1.0 0 0.4" quat="0.653 0.271 0.271 0.653" />
+      <inertial diaginertia="0 0 0" mass="0" pos="0 0 0" />
+      <body name="link0" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0">
+        <site name="right_center" pos="0 0 0" size="0.01" rgba="1 0.3 0.3 1" group="2" />
+        <geom mesh="link0_vis_0" material="Shell010_001" type="mesh" contype="0" conaffinity="0" group="1" name="g0_vis" />
+        <geom mesh="link0_vis_1" material="Shell009_001" type="mesh" contype="0" conaffinity="0" group="1" name="g1_vis" />
+        <geom mesh="link0_vis_2" material="Shell003_001" type="mesh" contype="0" conaffinity="0" group="1" name="g2_vis" />
+        <geom mesh="link0_vis_3" material="Shell_001" type="mesh" contype="0" conaffinity="0" group="1" name="g3_vis" />
+        <geom mesh="link0_vis_4" material="Shell002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g4_vis" />
+        <geom mesh="link0_vis_5" material="Shell001_001" type="mesh" contype="0" conaffinity="0" group="1" name="g5_vis" />
+        <geom mesh="link0_vis_6" material="Face636_001" type="mesh" contype="0" conaffinity="0" group="1" name="g6_vis" />
+        <geom mesh="link0_vis_7" material="Part__Feature018_001" type="mesh" contype="0" conaffinity="0" group="1" name="g7_vis" />
+        <geom mesh="link0_vis_8" material="Part__Feature019_001" type="mesh" contype="0" conaffinity="0" group="1" name="g8_vis" />
+        <geom mesh="link0_vis_9" material="Part__Feature023_001" type="mesh" contype="0" conaffinity="0" group="1" name="g9_vis" />
+        <geom mesh="link0_vis_10" material="Part__Feature022_001" type="mesh" contype="0" conaffinity="0" group="1" name="g10_vis" />
+        <geom mesh="link0_vis_11" material="Part__Feature017_001" type="mesh" contype="0" conaffinity="0" group="1" name="g11_vis" />
+        <geom type="mesh" group="0" mesh="link0_mesh" name="link0_collision" rgba="0 0.5 0 1" />
+        <body name="link1" pos="0.0 0.0 0.333" quat="1.0 0.0 0.0 0.0">
+          <joint name="joint1" pos="0 0 0" axis="0 0 1" limited="true" range="-2.8973 2.8973" damping="0.1" frictionloss="0.1" armature="5.0" />
+          <geom material="Part__Feature_001" mesh="link1_vis" type="mesh" contype="0" conaffinity="0" group="1" name="g12_vis" />
+          <geom type="mesh" group="0" mesh="link1_mesh" name="link1_collision" rgba="0 0.5 0 1" />
+          <body name="link2" pos="0.0 0.0 0.0" quat="0.7071067811865475 -0.7071067811865475 0.0 0.0">
+            <joint name="joint2" pos="0 0 0" axis="0 0 1" limited="true" range="-1.7628 1.7628" damping="0.1" frictionloss="0.1" armature="2.5" />
+            <geom material="Part__Feature024" mesh="link2_vis" type="mesh" contype="0" conaffinity="0" group="1" name="g13_vis" />
+            <geom type="mesh" group="0" mesh="link2_mesh" name="link2_collision" rgba="0 0.5 0 1" />
+            <body name="link3" pos="0.0 -0.316 0.0" quat="0.7071067811865475 0.7071067811865475 0.0 0.0">
+              <joint name="joint3" pos="0 0 0" axis="0 0 1" limited="true" range="-2.8973 2.8973" damping="0.1" frictionloss="0.1" armature="1.6666666666666667" />
+              <geom mesh="link3_vis_0" material="Part__Feature003_004_001_002" type="mesh" contype="0" conaffinity="0" group="1" name="g14_vis" />
+              <geom mesh="link3_vis_1" material="Part__Feature002_007_001_002" type="mesh" contype="0" conaffinity="0" group="1" name="g15_vis" />
+              <geom mesh="link3_vis_2" material="Part__Feature001_010_001_002" type="mesh" contype="0" conaffinity="0" group="1" name="g16_vis" />
+              <geom mesh="link3_vis_3" material="Part__Feature_001_001_001_002" type="mesh" contype="0" conaffinity="0" group="1" name="g17_vis" />
+              <geom type="mesh" group="0" mesh="link3_mesh" name="link3_collision" rgba="0 0.5 0 1" />
+              <body name="link4" pos="0.0825 0.0 0.0" quat="0.7071067811865475 0.7071067811865475 0.0 0.0">
+                <joint name="joint4" pos="0 0 0" axis="0 0 1" limited="true" range="-3.0718 -0.0698" damping="0.1" frictionloss="0.1" armature="1.25" />
+                <geom mesh="link4_vis_0" material="Part__Feature001_001_003_001" type="mesh" contype="0" conaffinity="0" group="1" name="g18_vis" />
+                <geom mesh="link4_vis_1" material="Part__Feature003_001_003_001" type="mesh" contype="0" conaffinity="0" group="1" name="g19_vis" />
+                <geom mesh="link4_vis_2" material="Part__Feature002_001_003_001" type="mesh" contype="0" conaffinity="0" group="1" name="g20_vis" />
+                <geom mesh="link4_vis_3" material="Part__Feature_002_003_001" type="mesh" contype="0" conaffinity="0" group="1" name="g21_vis" />
+                <geom type="mesh" group="0" mesh="link4_mesh" name="link4_collision" rgba="0 0.5 0 1" />
+                <body name="link5" pos="-0.0825 0.384 0.0" quat="0.7071067811865475 -0.7071067811865475 0.0 0.0">
+                  <joint name="joint5" pos="0 0 0" axis="0 0 1" limited="true" range="-2.8973 2.8973" damping="0.1" frictionloss="0.1" armature="1.0" />
+                  <geom mesh="link5_vis_0" material="Shell001_001_001_003" type="mesh" contype="0" conaffinity="0" group="1" name="g22_vis" />
+                  <geom mesh="link5_vis_1" material="Shell_001_001_003" type="mesh" contype="0" conaffinity="0" group="1" name="g23_vis" />
+                  <geom mesh="link5_vis_2" material="Part__Feature_002_004_003" type="mesh" contype="0" conaffinity="0" group="1" name="g24_vis" />
+                  <geom type="mesh" group="0" mesh="link5_mesh" name="link5_collision" rgba="0 0.5 0 1" />
+                  <body name="link6" pos="0.0 0.0 0.0" quat="0.7071067811865475 0.7071067811865475 0.0 0.0">
+                    <joint name="joint6" pos="0 0 0" axis="0 0 1" limited="true" range="-0.0175 3.7525" damping="0.01" frictionloss="0.1" armature="0.8333333333333334" />
+                    <geom mesh="link6_vis_0" material="Shell006_003_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g25_vis" />
+                    <geom mesh="link6_vis_1" material="Shell011_002_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g26_vis" />
+                    <geom mesh="link6_vis_2" material="Shell007_002_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g27_vis" />
+                    <geom mesh="link6_vis_3" material="Shell005_001_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g28_vis" />
+                    <geom mesh="link6_vis_4" material="Shell004_001_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g29_vis" />
+                    <geom mesh="link6_vis_5" material="Shell003_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g30_vis" />
+                    <geom mesh="link6_vis_6" material="Shell002_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g31_vis" />
+                    <geom mesh="link6_vis_7" material="Union001_001_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g32_vis" />
+                    <geom mesh="link6_vis_8" material="Union_001_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g33_vis" />
+                    <geom mesh="link6_vis_9" material="Face539_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g34_vis" />
+                    <geom mesh="link6_vis_10" material="Shell_003_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g35_vis" />
+                    <geom mesh="link6_vis_11" material="Face374_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g36_vis" />
+                    <geom mesh="link6_vis_12" material="Face065_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g37_vis" />
+                    <geom mesh="link6_vis_13" material="Face064_002_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g38_vis" />
+                    <geom mesh="link6_vis_14" material="Part__Feature002_006_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g39_vis" />
+                    <geom mesh="link6_vis_15" material="Part__Feature001_009_001_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g40_vis" />
+                    <geom mesh="link6_vis_16" material="Shell012_002_002_001" type="mesh" contype="0" conaffinity="0" group="1" name="g41_vis" />
+                    <geom type="mesh" group="0" mesh="link6_mesh" name="link6_collision" rgba="0 0.5 0 1" />
+                    <body name="link7" pos="0.088 0.0 0.0" quat="0.7071067811865475 0.7071067811865475 0.0 0.0">
+                      <joint name="joint7" pos="0 0 0" axis="0 0 1" limited="true" range="-2.8973 2.8973" damping="0.01" frictionloss="0.1" armature="0.7142857142857143" />
+                      <geom mesh="link7_vis_0" material="Part__Mirroring004_004_002" type="mesh" contype="0" conaffinity="0" group="1" name="g42_vis" />
+                      <geom mesh="link7_vis_1" material="Part__Mirroring001_004_002" type="mesh" contype="0" conaffinity="0" group="1" name="g43_vis" />
+                      <geom mesh="link7_vis_2" material="Part__Mirroring007_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g44_vis" />
+                      <geom mesh="link7_vis_3" material="Part__Mirroring006_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g45_vis" />
+                      <geom mesh="link7_vis_4" material="Part__Mirroring005_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g46_vis" />
+                      <geom mesh="link7_vis_5" material="Part__Mirroring003_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g47_vis" />
+                      <geom mesh="link7_vis_6" material="Part__Mirroring002_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g48_vis" />
+                      <geom mesh="link7_vis_7" material="Part__Mirroring_004_001" type="mesh" contype="0" conaffinity="0" group="1" name="g49_vis" />
+                      <geom type="mesh" group="0" mesh="link7_mesh" name="link7_collision" rgba="0 0.5 0 1" />
+                      <body name="right_hand" pos="0.0 0.0 0.1065" quat="0.923785244892942 0.0 0.0 -0.38291098354328656">
+                        <camera mode="fixed" name="eye_in_hand" pos="0.05 0 0" quat="0 0.707108 0.707108 0" fovy="75" />
+                        <body name="gripper_right_right_gripper" pos="0.0 0.0 0.0" quat="0.7071067811865475 0.0 0.0 -0.7071067811865475">
+                          <site name="gripper_right_ft_frame" pos="0 0 0" size="0.01 0.01 0.01" rgba="1 0 0 1" type="sphere" group="1" />
+                          <geom pos="0 0 0." quat="0.707107 0 0 0.707107" type="mesh" contype="0" conaffinity="0" group="1" mesh="gripper_right_hand_vis" name="gripper_right_hand_visual" rgba="1 1 1 1" />
+                          <geom pos="0 0 0." quat="0.707107 0 0 0.707107" type="mesh" mesh="gripper_right_hand" group="0" name="gripper_right_hand_collision" rgba="0 0 0.5 1" />
+                          <body name="gripper_right_eef" pos="0.0 0.0 0.097" quat="1.0 0.0 0.0 0.0">
+                            <site name="gripper_right_grip_site" pos="0 0 0" size="0.01 0.01 0.01" rgba="1 0 0 0.5" type="sphere" group="1" />
+                            <site name="gripper_right_ee_x" pos="0.1 0 0" size="0.005 .1" quat="0.707105  0 0.707108 0 " rgba="1 0 0 0" type="cylinder" group="1" />
+                            <site name="gripper_right_ee_y" pos="0 0.1 0" size="0.005 .1" quat="0.707105 0.707108 0 0" rgba="0 1 0 0" type="cylinder" group="1" />
+                            <site name="gripper_right_ee_z" pos="0 0 0.1" size="0.005 .1" quat="1 0 0 0" rgba="0 0 1 0" type="cylinder" group="1" />
+                            <site name="gripper_right_grip_site_cylinder" pos="0 0 0" size="0.005 10" rgba="0 1 0 0.3" type="cylinder" group="1" />
+                          </body>
+                          <body name="gripper_right_leftfinger" pos="0.0 0.0 0.0524" quat="0.7071067811865475 0.0 0.0 0.7071067811865475">
+                            <joint name="gripper_right_finger_joint1" pos="0 0 0" axis="0 1 0" type="slide" limited="true" range="0.0 0.04" damping="100" armature="1.0" frictionloss="1.0" />
+                            <geom type="mesh" contype="0" conaffinity="0" group="1" mesh="gripper_right_finger_vis" name="gripper_right_finger1_visual" rgba="0.499 0.499 0.499 1" />
+                            <geom type="mesh" group="0" conaffinity="1" contype="0" solref="0.02 1" friction="1 0.005 0.0001" condim="4" mesh="gripper_right_finger" name="gripper_right_finger1_collision" rgba="0 0 0.5 1" />
+                            <body name="gripper_right_finger_joint1_tip" pos="0.0 0.0085 0.056" quat="1.0 0.0 0.0 0.0">
+                              <geom size="0.008 0.004 0.008" pos="0 -0.005 -0.015" quat="0 0 0 1" type="box" group="0" solref="0.01 0.5" friction="2 0.05 0.0001" conaffinity="1" contype="1" name="gripper_right_finger1_pad_collision" rgba="0 0 0.5 1" />
+                              <inertial mass="0.01" pos="0.0 0.0 0.0" quat="0.0 0.0 0.0 1.0" diaginertia="0.01 0.01 0.01" />
+                            </body>
+                            <inertial mass="0.1" pos="0.0 0.0 0.05" quat="1.0 0.0 0.0 0.0" diaginertia="0.01 0.01 0.005" />
+                          </body>
+                          <body name="gripper_right_rightfinger" pos="0.0 0.0 0.0524" quat="0.7071067811865475 0.0 0.0 0.7071067811865475">
+                            <joint name="gripper_right_finger_joint2" pos="0 0 0" axis="0 1 0" type="slide" limited="true" range="-0.04 0.0" damping="100" armature="1.0" frictionloss="1.0" />
+                            <geom quat="0 0 0 1" type="mesh" contype="0" conaffinity="0" group="1" mesh="gripper_right_finger_vis" name="gripper_right_finger2_visual" rgba="0.499 0.499 0.499 1" />
+                            <geom quat="0 0 0 1" type="mesh" group="0" conaffinity="1" contype="0" solref="0.02 1" friction="1 0.005 0.0001" condim="4" mesh="gripper_right_finger" name="gripper_right_finger2_collision" rgba="0 0 0.5 1" />
+                            <body name="gripper_right_finger_joint2_tip" pos="0.0 -0.0085 0.056" quat="1.0 0.0 0.0 0.0">
+                              <geom size="0.008 0.004 0.008" pos="0 0.005 -0.015" quat="0 0 0 1" type="box" group="0" solref="0.01 0.5" friction="2 0.05 0.0001" conaffinity="1" contype="1" name="gripper_right_finger2_pad_collision" rgba="0 0 0.5 1" />
+                              <inertial mass="0.01" pos="0.0 0.0 0.0" quat="0.0 0.0 0.0 1.0" diaginertia="0.01 0.01 0.01" />
+                            </body>
+                            <inertial mass="0.1" pos="0.0 0.0 0.05" quat="1.0 0.0 0.0 0.0" diaginertia="0.01 0.01 0.005" />
+                          </body>
+                          <inertial mass="0.3" pos="0.0 0.0 0.17" quat="0.7071067811865475 0.7071067811865475 0.0 0.0" diaginertia="0.09 0.07 0.05" />
+                        </body>
+                        <inertial mass="0.5" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0" diaginertia="0.05 0.05 0.05" />
+                      </body>
+                      <inertial mass="0.5" pos="0.0 0.0 0.08" quat="1.0 0.0 0.0 0.0" diaginertia="0.05 0.05 0.05" />
+                    </body>
+                    <inertial mass="1.5" pos="0.06 0.0 0.0" quat="1.0 0.0 0.0 0.0" diaginertia="0.1 0.1 0.1" />
+                  </body>
+                  <inertial mass="2.0" pos="0.0 0.0 -0.15" quat="1.0 0.0 0.0 0.0" diaginertia="0.2 0.2 0.2" />
+                </body>
+                <inertial mass="2.0" pos="-0.04 0.05 0.0" quat="1.0 0.0 0.0 0.0" diaginertia="0.2 0.2 0.2" />
+              </body>
+              <inertial mass="2.0" pos="0.04 0.0 -0.05" quat="1.0 0.0 0.0 0.0" diaginertia="0.2 0.2 0.2" />
+            </body>
+            <inertial mass="3.0" pos="0.0 -0.1 0.0" quat="1.0 0.0 0.0 0.0" diaginertia="0.3 0.3 0.3" />
+          </body>
+          <inertial mass="3.0" pos="0.0 0.0 -0.07" quat="1.0 0.0 0.0 0.0" diaginertia="0.3 0.3 0.3" />
+        </body>
+        <inertial mass="4.0" pos="0.0 0.0 0.05" quat="1.0 0.0 0.0 0.0" diaginertia="0.4 0.4 0.4" />
+      </body>
+      <body name="mount_base" pos="0.0 0.0 0.01" quat="1.0 0.0 0.0 0.0">
+        <body name="mount_controller_box" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0">
+          <geom pos="-0.325 0 -0.38" size="0.11 0.2 0.265" type="box" name="mount_controller_box_col" rgba="0.5 0.5 0 1" />
+          <inertial mass="46.64" pos="-0.325 0.0 -0.38" quat="1.0 0.0 0.0 0.0" diaginertia="1.71363 1.27988 0.809981" />
+        </body>
+        <body name="mount_pedestal_feet" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0">
+          <geom pos="-0.1225 0 -0.758" size="0.385 0.35 0.155" type="box" name="mount_pedestal_feet_col" rgba="0.5 0.5 0 1" />
+          <inertial mass="167.09" pos="-0.1225 0.0 -0.758" quat="1.0 0.0 0.0 0.0" diaginertia="8.16095 9.59375 15.0785" />
+        </body>
+        <body name="mount_torso" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0">
+          <geom conaffinity="0" contype="0" group="1" pos="0 0 -0.05" size="0.05 0.05 0.05" type="box" name="mount_torso_vis" rgba="0.2 0.2 0.2 1" />
+          <inertial mass="0.0001" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0" diaginertia="1e-08 1e-08 1e-08" />
+        </body>
+        <body name="mount_pedestal" pos="0.0 0.0 0.0" quat="1.0 0.0 0.0 0.0">
+          <geom conaffinity="0" contype="0" group="1" mesh="mount_pedestal_mesh" type="mesh" name="mount_pedestal_vis" rgba="0.2 0.2 0.2 1" />
+          <geom pos="-0.02 0 -0.29" rgba="0.5 0.5 0 1" size="0.18 0.31" type="cylinder" name="mount_pedestal_col" />
+          <inertial mass="60.864" pos="0.0 0.0 0.0" quat="0.6592669623548686 -0.2595049851818765 -0.2609449850996503 0.6556919625590065" diaginertia="6.0869 5.81635 4.20915" />
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

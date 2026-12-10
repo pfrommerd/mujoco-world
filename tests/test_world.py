@@ -18,8 +18,8 @@ WEDGE = (EXAMPLES / "assets" / "meshes" / "wedge.obj").read_bytes()
 
 def test_example_exports_and_steps(tmp_path):
     repo = AssetRepository()
-    repo["robots"] = LocalStore(EXAMPLES.parent)
-    bundle = repo.load("@robots/examples/world.tsx")
+    repo["examples"] = LocalStore(EXAMPLES)
+    bundle = repo.load("@examples/world.tsx")
     assert bundle.schema == {"spacing": {"type": "number", "default": 0.25}}
     world = bundle.compile(seed=2)
     assert bundle.compile(seed=2) == world

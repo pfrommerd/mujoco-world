@@ -20,7 +20,7 @@ import mujoco
 from mujoco_world import AssetRepository
 
 repo = AssetRepository.discover()
-bundle = repo.load("@robots/examples/world")
+bundle = repo.load("@examples/world")
 print(bundle.schema)
 
 world = bundle.compile(seed=7)
@@ -40,9 +40,14 @@ To type-check the world and its repository imports, build a mirror from the
 checked-in `sources.toml` and run TypeScript.
 
 ```sh
-mujoco-world mirror @robots/examples/world
+mujoco-world mirror @examples/world
 tsc -p .mujoco-types
 ```
+
+## Benchmark content
+
+The [content guide](content/README.md) covers PushT, Robomimic, RoboCasa,
+Franka Kitchen, and the shared Panda model.
 
 ## Optional controller plugins
 

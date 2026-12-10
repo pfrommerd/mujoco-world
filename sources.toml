@@ -1,2 +1,17 @@
 [sources.robots]
-path = "."
+path = "content/robots"
+
+[sources.pusht]
+path = "content/pusht"
+
+[sources.robomimic]
+path = "content/robomimic"
+
+[sources.robocasa]
+path = "content/robocasa"
+
+[sources.frankakitchen]
+path = "content/frankakitchen"
+
+[sources.examples]
+path = "examples"

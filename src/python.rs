@@ -7,7 +7,13 @@ use pyo3::{
 use pyo3_object_store::{PyLocalStore, PyObjectStore};
 use std::{collections::BTreeMap, path::PathBuf};
 
-type PythonWorld<'py> = (String, Bound<'py, PyDict>, String, BTreeMap<String, String>);
+type PythonWorld<'py> = (
+    String,
+    Bound<'py, PyDict>,
+    String,
+    BTreeMap<String, String>,
+    Option<String>,
+);
 
 #[pyclass(name = "AssetRepository", module = "mujoco_world._native")]
 struct PythonRepository(AssetRepository);
@@ -100,6 +106,7 @@ impl PythonBundle {
             assets,
             serde_json::Value::Object(world.parameters).to_string(),
             world.exports,
+            world.task.map(|task| task.to_string()),
         ))
     }
 

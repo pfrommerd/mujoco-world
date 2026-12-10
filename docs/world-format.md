@@ -130,9 +130,26 @@ builds. Use immutable object keys or a versioned prefix for reproducible builds.
 To migrate a BCRL reference such as `content://robots/arm/robot.xml`, publish
 the unpacked files at object keys under one prefix, mount that prefix as
 `robots`, and change the reference to `@robots/arm/robot.xml`. Replace
-manifest module aliases with explicit paths. The JSX runtime handles authored
-world construction. Use Python or another application layer for simulation
-loops and task logic. Evaluate JSX from sources you trust.
+manifest module aliases with explicit paths. Evaluate JSX from sources you trust.
+
+## Tasks
+
+Import `task`, `e`, and `dist` from `mjcf` to register episode behavior
+while rendering a world. Use a world’s emitted names or public export paths
+to identify MuJoCo objects. `task.initial` and `task.target` accept a joint
+name, expression, and optional coordinate index or index list.
+`task.observe(name, expression)` declares a named observation.
+`task.observe(expression)` declares one unnamed observation array.
+`task.controls(names, initial)` declares the action order and reset commands.
+
+In Python, `world.model` is the shared `mujoco.MjModel`. A world that
+registers a task also exposes `world.task`. Call `task.reset(seed=1234)`
+to create an independent `mujoco.MjData`, `task.observe(data)` to read it,
+`task.step(data, action)` to advance it in place, and
+`task.target_qpos(data.qpos)` to compute planning coordinates.
+Choose `mode="image"` or `mode="both"` and supply a `Rendering` callback
+for image observations. See the [benchmark content guide](../content/README.md)
+for a runnable example.
 
 ## TypeScript mirrors
 

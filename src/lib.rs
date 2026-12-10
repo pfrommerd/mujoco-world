@@ -31,6 +31,8 @@ pub struct CompiledWorld {
     pub assets: BTreeMap<String, Bytes>,
     pub parameters: Map<String, Value>,
     pub exports: BTreeMap<String, String>,
+    /// Declarative task program, when the TSX entry registers one.
+    pub task: Option<Value>,
 }
 
 impl AssetRepository {
@@ -84,11 +86,19 @@ impl Bundle {
             let mut document = xml::read(entry, &sources)?;
             xml::expand_import(&mut document, &sources)?;
             let exports = setup::xml_exports(&document, sources.clone())?;
-            (setup::RenderedWorld { document, exports }, Map::new())
+            (
+                setup::RenderedWorld {
+                    document,
+                    exports,
+                    task: None,
+                },
+                Map::new(),
+            )
         };
         let setup::RenderedWorld {
             document: mut root,
             exports,
+            task,
         } = world;
         let assets = xml::bundle(&mut root, entry, &sources)?;
         let xml = xml::serialize(&root)?;
@@ -97,6 +107,7 @@ impl Bundle {
             assets,
             parameters,
             exports,
+            task,
         })
     }
 }

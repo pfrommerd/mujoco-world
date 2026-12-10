@@ -9,3 +9,7 @@ fixtures for this repository.
 The bundled obstore bindings derive from developmentseed/obstore v0.12.1
 (tag py-v0.12.1). See vendor/obstore/LICENSE and
 vendor/obstore/pyo3-bytes/LICENSE for their license notices.
+
+The benchmark content and Panda model under content/ derive from the same BCRL
+revision. The shared Panda includes its robosuite license and provenance.
+The pinned scene asset archives retain their original license files.

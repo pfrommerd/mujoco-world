@@ -168,6 +168,8 @@ fn random(_: &JsValue, arguments: &[JsValue], context: &mut Context) -> JsResult
 const PRELUDE: &str = concat!(
     "(function () { const createScopes = ",
     include_str!("scopes.js"),
+    "; const createTask = ",
+    include_str!("task.js"),
     "; return (",
     include_str!("setup.js"),
     "); })()",
@@ -177,7 +179,7 @@ const XML_EXPORTS: &str = concat!(
     "(undefined, undefined, __model_name).xmlExports",
 );
 const HOST: &str = "const m = globalThis.__mjcf;\n\
-    export const rng = m.rng, inline = m.inline, rename = m.rename,\n        remove = m.remove, update = m.update, load = m.load, withChildren = m.withChildren,\n        exists = m.exists, tree = m.tree;\n";
+    export const rng = m.rng, inline = m.inline, rename = m.rename,\n        remove = m.remove, update = m.update, load = m.load, withChildren = m.withChildren,\n        exists = m.exists, tree = m.tree, task = m.task, e = m.e, dist = m.dist;\n";
 const HOST_LOCATION: &str = "mjcf:";
 const MAX_MODULES: usize = 512;
 
@@ -299,6 +301,7 @@ fn message(error: JsError, context: &mut Context) -> String {
 pub(crate) struct RenderedWorld {
     pub document: Node,
     pub exports: BTreeMap<String, String>,
+    pub task: Option<Value>,
 }
 
 pub(crate) fn evaluate(

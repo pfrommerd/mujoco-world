@@ -31,7 +31,7 @@ def main():
         data.actuator(world.exports["demo/closure"]).ctrl[0] = 1
         data.actuator(world.exports["demo/cart_target"]).ctrl[0] = 0.2
     else:
-        world = repo.load("@robots/examples/world").compile(seed=7)
+        world = repo.load("@examples/world").compile(seed=7)
         model = world.model
         data = mujoco.MjData(model)
         data.actuator(world.exports["left/drive"]).ctrl[0] = 0.2
