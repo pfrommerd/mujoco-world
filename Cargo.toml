@@ -1,0 +1,31 @@
+[package]
+name = "mujoco-world"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+repository = "https://github.com/pfrommerd/mujoco-world"
+
+[lib]
+name = "mujoco_world"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+boa_engine = { version = "0.21.1", default-features = false }
+boa_gc = "0.21.1"
+bytes = "1"
+object_store = { version = "0.12.5", features = ["aws", "azure", "gcp", "http"] }
+oxc = { version = "0.158", features = ["transformer", "codegen", "semantic"] }
+pyo3 = { version = "0.28", optional = true }
+quick-xml = "0.38"
+rand = "0.9"
+rand_chacha = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time", "net"] }

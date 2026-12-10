@@ -1,0 +1,7 @@
+mujoco-world
+Copyright 2026 Daniel Pfrommer
+
+The JSX compiler, composition runtime, and controller algorithms derive from
+Daniel Pfrommer's BCRL, source revision e32e6bc. This project links against
+upstream MuJoCo (Apache-2.0). The example models and meshes are original
+fixtures for this repository.

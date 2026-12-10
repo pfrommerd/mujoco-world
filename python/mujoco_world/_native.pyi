@@ -1,0 +1,9 @@
+from obstore.store import ObjectStore
+
+class AssetRepository:
+    def __init__(self, store: ObjectStore, prefix: str = "") -> None: ...
+
+def compile(
+    source: str, repositories: dict[str, AssetRepository], parameters: str, seed: int
+) -> tuple[str, dict[str, bytes], str]: ...
+def schema(source: str, repositories: dict[str, AssetRepository]) -> str: ...

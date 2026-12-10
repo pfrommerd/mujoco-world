@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "mujoco-world"
+version = "0.1.0"
+description = "A JSX world format for upstream MuJoCo"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+readme = "README.md"
+dependencies = ["mujoco>=4.0.1,<4.1", "obstore>=0.12,<0.13"]
+
+[tool.maturin]
+features = ["extension-module"]
+python-source = "python"
+module-name = "mujoco_world._native"

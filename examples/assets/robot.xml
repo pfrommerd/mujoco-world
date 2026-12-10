@@ -1,0 +1,16 @@
+<mujoco model="slider">
+  <compiler meshdir="meshes"/>
+  <asset>
+    <mesh name="marker" file="wedge.obj"/>
+  </asset>
+  <worldbody>
+    <body name="carriage" pos="0 0 0.12">
+      <joint name="travel" type="slide" axis="1 0 0" range="-.5 .5" damping="4"/>
+      <geom type="box" size=".06 .04 .035" mass="1"/>
+      <geom type="mesh" mesh="marker" pos="0 0 .04" rgba=".2 .55 .85 1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="drive" joint="travel" kp="40" ctrlrange="-.5 .5"/>
+  </actuator>
+</mujoco>
