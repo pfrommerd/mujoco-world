@@ -30,5 +30,5 @@ if(BUILD_TESTING)
   add_executable(native_smoke native_smoke.c)
   target_link_libraries(native_smoke PRIVATE mujoco::mujoco)
   add_test(NAME native_plugin_registration COMMAND native_smoke
-    "$<TARGET_FILE:mujoco_world_plugins>" "${CMAKE_CURRENT_SOURCE_DIR}/../examples/controllers.xml")
+    "$<TARGET_FILE:mujoco_world_plugins>" "${CMAKE_CURRENT_SOURCE_DIR}/../../../examples/controllers.xml")
 endif()

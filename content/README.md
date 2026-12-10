@@ -6,7 +6,7 @@ upstream MuJoCo and the [controller plugins](../docs/controllers.md).
 
 | Entry point | Parameters |
 | --- | --- |
-| `@pusht/pusht` | Goal pose, pusher radius, block scale, friction, damping, success threshold |
+| `@pusht/pusht` | Goal pose, pusher radius, block scale, friction, success threshold |
 | `@robomimic/robomimic` | `task` is `lift`, `can`, `square`, `tool_hang`, or `transport` |
 | `@robocasa/robocasa` | `task` is `OpenDrawer` or `CloseDrawer`. `layout` and `style` are integers from 1 to 60 and default to 20 and 1 |
 | `@frankakitchen/kitchen` | Boolean switches for `microwave`, `kettle`, `light_switch`, `slide_cabinet`, `hinge_cabinet`, `top_burner`, and `bottom_burner`. The first four default to true. Set exactly one switch to true for a single-appliance task |
@@ -17,9 +17,9 @@ Robomimic, RoboCasa, and Franka Kitchen also need the robots package. The
 RoboCasa archives total about 5.4 GB before extraction.
 
 ```sh
-uv run python content/fetch.py
-uv run python content/robots/fetch.py
-uv run python content/robomimic/fetch.py
+uv run --package mujoco-world python content/fetch.py
+uv run --package mujoco-world python content/robots/fetch.py
+uv run --package mujoco-world python content/robomimic/fetch.py
 ```
 
 Each script verifies the original archive size and SHA-256 before installation.
@@ -51,6 +51,6 @@ trajectories.
 
 For camera observations, call `task.observe(data, mode="image", renderer=callback)`
 or use `mode="both"` to include state. The callback follows the
-[`Rendering` protocol](../python/mujoco_world/task.py) and receives the
+[`Rendering` protocol](../crates/mujoco-world/python/mujoco_world/task.py) and receives the
 model, data, camera name, image dimensions, and geometry groups. The same
 options are available on `step()`.

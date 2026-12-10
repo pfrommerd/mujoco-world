@@ -59,6 +59,9 @@ class Task:
     """A compiled task bound to a shared MuJoCo model."""
 
     def __init__(self, model: mujoco.MjModel, spec: dict, exports):
+        for key in ("substeps", "damping"):
+            if key in spec:
+                raise ValueError(f"Task {key} is unsupported. Define physics in MJCF.")
         self.model = model
         self._spec = spec
         self._exports = exports
@@ -72,9 +75,8 @@ class Task:
         self.groups = tuple(spec["groups"]) if "groups" in spec else None
         self.image_size = tuple(spec.get("image", (128, 128)))
         self.controller = spec.get("controller")
-        self.substeps = spec.get("substeps", 1)
         self.horizon = spec.get("horizon")
-        for key, default, minimum in (("substeps", 1, 1), ("settle", 0, 0), ("horizon", 1, 1)):
+        for key, default, minimum in (("settle", 0, 0), ("horizon", 1, 1)):
             value = spec.get(key, default)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"Task {key} must be an integer greater than or equal to {minimum}")
@@ -256,14 +258,7 @@ class Task:
         return data
 
     def _advance(self, data):
-        damping = self._spec.get("damping")
-        if damping is None or damping == 1:
-            mujoco.mj_step(self.model, data, nstep=self.substeps)
-        else:
-            retention = damping ** self.model.opt.timestep
-            for _ in range(self.substeps):
-                mujoco.mj_step(self.model, data)
-                data.qvel *= retention
+        mujoco.mj_step(self.model, data)
         mujoco.mj_forward(self.model, data)
 
     def _run(self, data):
@@ -301,17 +296,29 @@ class Task:
         return image if mode == "image" else {"state": state, "image": image}
 
     def step(self, data: mujoco.MjData, action, *, mode: ObservationMode = "state", renderer: Rendering | None = None):
-        """Advance data in place and return observation, reward, flags, and info."""
+        """Apply an action over one model timestep and evaluate the task."""
         self._check_observation(mode, renderer)
-        run = self._run(data)
+        self._run(data)
         action = np.asarray(action, dtype=np.float64)
         if action.shape != (self.action_size,) or not np.all(np.isfinite(action)):
             raise ValueError(f"Expected {self.action_size} finite action controls")
         data.ctrl[self._action_indices] = action
         self._advance(data)
+        return self.record_tick(data, mode=mode, renderer=renderer)
+
+    def record_tick(self, data: mujoco.MjData, *, mode: ObservationMode = "state", renderer: Rendering | None = None):
+        """Advance task bookkeeping after the caller advances MuJoCo."""
+        self._check_observation(mode, renderer)
+        run = self._run(data)
         run.values = {name: self._evaluate(update, data, run.values)
                       for name, _, update in self._spec.get("states", ())}
         run.steps += 1
+        return self.evaluate(data, mode=mode, renderer=renderer)
+
+    def evaluate(self, data: mujoco.MjData, *, mode: ObservationMode = "state", renderer: Rendering | None = None):
+        """Read observation, reward, flags, and info without advancing the episode."""
+        self._check_observation(mode, renderer)
+        run = self._run(data)
         goals = self._spec.get("success", ())
         success = bool(goals) and all(bool(self._evaluate(node, data, run.values)) for node in goals)
         reward = self._spec.get("reward")

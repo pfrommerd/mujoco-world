@@ -91,7 +91,6 @@ export default function Kitchen({props: selected}: {props: KitchenProps}) {
   task.initial("kettle", meta.qpos.slice(-7));
   observeArm(0, PREFIX);
   task.observe("object", [...meta.joints.map(j => e.qpos(j)), ...meta.joints.map(j => e.qvel(j))]);
-  task.substeps(40);  // v1's 12.5 Hz control
   task.camera("agentview");
   task.groups([1]);
   task.controller("arm");

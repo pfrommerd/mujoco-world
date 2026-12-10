@@ -162,9 +162,8 @@ export default function RoboCasa({props: {task: name, layout, style}}: {props: R
     task.observe(`${obj.name}_pos`, e.pos("body", obj.get_obj().get("name")));
     task.observe(`${obj.name}_quat`, e.index(e.quat("body", obj.get_obj().get("name")), [1, 2, 3, 0]));
   }
-  task.substeps(25);  // 20 Hz control
-  task.settle(10);  // 250 physics steps, as RoboCasa's reset
-  task.horizon(500);
+  task.settle(250);  // Physics steps used by RoboCasa's reset.
+  task.horizon(12500);  // Physics steps in the original 25-second episode.
   task.camera(`${PREFIX}agentview_center`);
   task.groups([1]);  // visual geoms (collision geoms are group 0)
   task.image(128, 128);

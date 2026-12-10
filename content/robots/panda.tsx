@@ -16,11 +16,13 @@ type PandaProps = {
   gripper?: number;
   pos?: number[];
   quat?: number[];
+  keyboard?: boolean;
+  hideCollision?: boolean;
 };
 
 export default inline(function Panda({props}: {props: PandaProps}) {
   const {prefix = "robot_", mount = true, fingerCollision = false,
-    home, noise = 0.02, gripper, pos, quat} = props;
+    home, noise = 0.02, gripper, pos, quat, keyboard = false, hideCollision = false} = props;
   let robot = mount ? panda : remove(panda, "body", "mount_base");
   if (pos || quat) {
     robot = update(robot, "body", "base", {...(pos && {pos}), ...(quat && {quat})});
@@ -29,6 +31,15 @@ export default inline(function Panda({props}: {props: PandaProps}) {
     for (const i of [1, 2]) {
       robot = update(robot, "geom", `gripper_right_finger${i}_collision`, {contype: 1});
     }
+  }
+  if (hideCollision) {
+    const names = [
+      ...Array.from({length: 8}, (_, i) => `link${i}_collision`),
+      "gripper_right_hand_collision",
+      ...[1, 2].flatMap(i => [`gripper_right_finger${i}_collision`, `gripper_right_finger${i}_pad_collision`]),
+      ...(mount ? ["mount_controller_box_col", "mount_pedestal_feet_col", "mount_pedestal_col"] : []),
+    ];
+    for (const name of names) robot = update(robot, "geom", name, {rgba: [0, 0, 0, 0]});
   }
   robot = rename(robot, prefix);
 
@@ -52,6 +63,28 @@ export default inline(function Panda({props}: {props: PandaProps}) {
     ...[0, 1, 2, 3].map(i => e.index(e.quat("site", site), i)),
     e.clip(e.sub(1, e.mul(50, e.qpos(fingers[0]))), -1, 1),
   ], {instance: osc, joints});
+  if (keyboard) {
+    const translation = [
+      ["ArrowLeft", "Move −X", 0, -0.15], ["ArrowRight", "Move +X", 0, 0.15],
+      ["ArrowDown", "Move −Y", 1, -0.15], ["ArrowUp", "Move +Y", 1, 0.15],
+      ["KeyS", "Move −Z", 2, -0.15], ["KeyW", "Move +Z", 2, 0.15],
+    ] as const;
+    const rotation = [
+      ["KeyQ", "Rotate −X", "x", -0.75], ["KeyE", "Rotate +X", "x", 0.75],
+      ["KeyA", "Rotate −Y", "y", -0.75], ["KeyD", "Rotate +Y", "y", 0.75],
+      ["KeyZ", "Rotate −Z", "z", -0.75], ["KeyC", "Rotate +Z", "z", 0.75],
+    ] as const;
+    task.keyboard([
+      ...translation.map(([code, label, index, rate]) => ({
+        code, label, command: {type: "increment", control: poseControls[index], rate},
+      })),
+      ...rotation.map(([code, label, axis, rate]) => ({
+        code, label, command: {type: "rotate", controls: poseControls.slice(3), axis, rate},
+      })),
+      {code: "KeyR", label: "Open gripper", command: {type: "set", control: closure, value: -1}},
+      {code: "KeyF", label: "Close gripper", command: {type: "set", control: closure, value: 1}},
+    ]);
+  }
 
   return withChildren(robot, [...robot.children,
     <extension>

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "mujoco-world"
+version = "0.1.0"
+description = "A JSX world format for upstream MuJoCo"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSE.obstore", "LICENSE.pyo3-bytes"]
+readme = "../../README.md"
+dependencies = ["mujoco>=4.0.1,<4.1", "numpy", "typing-extensions; python_version < '3.13'"]
+
+[project.scripts]
+mujoco-world = "mujoco_world.__main__:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "../../Cargo.lock" },
+    { file = "src/**/*" },
+]
+
+[tool.maturin]
+features = ["mujoco-world/extension-module"]
+python-source = "python"
+module-name = "mujoco_world._native"

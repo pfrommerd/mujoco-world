@@ -144,7 +144,6 @@ export function robosuite(name: string) {
     .filter(c => !["worldbody", "extension", "actuator"].includes(c.tag))
     .map(c => c.tag === "option" ? update(c, "option", undefined, PHYSICS) : c.tag !== "asset" ? c :
       <asset>{c.children.filter(a => !robot.test(a.attributes.name || ""))}</asset>);
-  task.substeps(25);
   task.camera("agentview");
   task.groups([1]);
   task.image(84, 84);

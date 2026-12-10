@@ -10,3 +10,8 @@ __pycache__/
 *.dll
 
 /content/*/assets/
+
+/crates/mujoco-world-web/python/mujoco_world_web/viewer/mujoco_world_web.js
+/crates/mujoco-world-web/python/mujoco_world_web/viewer/mujoco_world_web_bg.wasm
+/crates/mujoco-world-web/python/mujoco_world_web/viewer/LICENSE
+/crates/mujoco-world-web/python/mujoco_world_web/viewer/NOTICE

@@ -1,3 +1,5 @@
+import json
+
 import mujoco
 import numpy as np
 import pytest
@@ -13,8 +15,8 @@ import {dist, e, task} from "mjcf";
 export default function World() {
   task.initial("slide", dist.uniform(0.1, 0.2));
   task.controls(["drive"], [0]);
+  task.keyboard([{code: "KeyD", label: "Drive", command: {type: "set", control: "drive", value: 0.5}}]);
   task.horizon(2);
-  task.substeps(3);
   task.state("last", e.qpos("slide"), e.qpos("slide"));
   task.state("lagged", e.qpos("slide"), e.state("last"));
   task.observe("lagged", e.state("lagged"));
@@ -67,11 +69,24 @@ export default function World() {
     assert observation["state"]["current"] > observation["state"]["lagged"]
     assert reward == pytest.approx(first.qpos[0])
     assert (terminated, truncated, info) == (False, False, {"success": True, "reset_valid": True})
-    assert first.time == pytest.approx(0.03) and second.time == 0
+    assert first.time == pytest.approx(0.01) and second.time == 0
     assert task.step(first, [1])[3] is True
-    assert task.step(second, [1])[3] is False
+    second.ctrl[0] = 1
+    mujoco.mj_step(world.model, second)
+    mujoco.mj_forward(world.model, second)
+    assert task.record_tick(second)[3] is False
+    assert task.evaluate(second)[3] is False
+    assert second.time == pytest.approx(0.01)
     with pytest.raises(ValueError, match="different MuJoCo model"):
         task.observe(mujoco.MjData(mujoco.MjModel.from_xml_string("<mujoco/>")))
+
+    exported = world.write(tmp_path / "web-world", include_task=True)
+    metadata = json.loads(exported.with_name("task.json").read_text())
+    assert metadata["task"]["horizon"] == 2
+    assert metadata["task"]["keyboard"] == [
+        {"code": "KeyD", "label": "Drive", "command": {"type": "set", "control": "drive", "value": 0.5}},
+    ]
+    assert metadata["exports"] == dict(world.exports)
 
 
 def test_plain_world_has_no_task(tmp_path):

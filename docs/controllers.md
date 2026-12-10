@@ -1,15 +1,15 @@
 # Native controllers
 
-The optional shared library registers three engine actuator plugins. Build with
+The optional shared library in [mujoco-core](../crates/mujoco-core/plugins) registers three engine actuator plugins. Build with
 the same MuJoCo 4.0.1 library used by the host. On Linux with the official Python
 wheel installed, run the following from the repository root.
 
 ```sh
-MUJOCO_ROOT="$(python -c 'import pathlib, mujoco; print(pathlib.Path(mujoco.__file__).parent)')"
-cmake -S plugins -B build/plugins -DMUJOCO_ROOT="$MUJOCO_ROOT" -DCMAKE_BUILD_TYPE=Release
+MUJOCO_ROOT="$(uv run --package mujoco-world python -c 'import pathlib, mujoco; print(pathlib.Path(mujoco.__file__).parent)')"
+cmake -S crates/mujoco-core/plugins -B build/plugins -DMUJOCO_ROOT="$MUJOCO_ROOT" -DCMAKE_BUILD_TYPE=Release
 cmake --build build/plugins
 ctest --test-dir build/plugins --output-on-failure
-python examples/run.py --plugins build/plugins/libmujoco_world_plugins.so
+uv run --package mujoco-world examples/run.py --plugins build/plugins/libmujoco_world_plugins.so
 ```
 
 In C, call `mj_loadPluginLibrary(path)` before compiling the MJCF. In official

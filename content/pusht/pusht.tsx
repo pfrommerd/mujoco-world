@@ -10,8 +10,8 @@ export const parameters = {
   agent_radius: {type: "number", default: 0.05859375},  // 15/256
   block_scale: {type: "number", default: 0.1171875},  // 30/256
   friction: {type: "number", default: 0},
-  // Velocity retained per second. Zero stops bodies after each physics step.
-  damping: {type: "number", default: 0},
+  block_damping: {type: "number", default: 20},
+  block_frictionloss: {type: "number", default: 0.05},
   success_threshold: {type: "number", default: 0.9},
 };
 
@@ -44,14 +44,30 @@ export default function PushT({props: p}: {props: PushTProps}) {
   if (!(p.agent_radius > 0 && s > 0 && p.success_threshold > 0 && p.success_threshold <= 1)) {
     throw new Error("Invalid PushT dimensions or success threshold");
   }
-  if (!(p.damping >= 0 && p.damping <= 1 && p.friction >= 0)) {
-    throw new Error("PushT damping must lie in [0, 1] and friction be nonnegative");
+  if (!(p.friction >= 0)) {
+    throw new Error("PushT friction must be nonnegative");
+  }
+  if (!(p.block_damping >= 0 && p.block_frictionloss >= 0)) {
+    throw new Error("PushT block damping and friction loss must be nonnegative");
   }
   const scale = s / (30 / 256);
-  task.substeps(10);
+  const inertia = [0.02288818359375, 0.02288818359375, 0.0457763671875].map(x => x * scale * scale);
+  const blockJoints = [
+    ["block_x", "slide", [1, 0, 0], 1],
+    ["block_y", "slide", [0, 1, 0], 1],
+    ["block_angle", "hinge", [0, 0, 1], inertia[2]],
+  ] as const;
   task.controller("planar");
-  task.damping(p.damping);
   task.controls(["agent_target_x", "agent_target_y"], [e.qpos("agent_x"), e.qpos("agent_y")]);
+  const extent = Math.max(0, WALL - p.agent_radius);
+  task.keyboard([
+    ["ArrowLeft", "Move left", "agent_target_x", -0.8],
+    ["ArrowRight", "Move right", "agent_target_x", 0.8],
+    ["ArrowDown", "Move down", "agent_target_y", -0.8],
+    ["ArrowUp", "Move up", "agent_target_y", 0.8],
+  ].map(([code, label, control, rate]) => ({
+    code, label, command: {type: "increment", control, rate, range: [-extent, extent]},
+  })));
   task.camera("overhead");
 
   task.initial("agent_x", dist.uniform(-0.8, 0.8));
@@ -121,11 +137,10 @@ export default function PushT({props: p}: {props: PushTProps}) {
           <geom name="pusher" type="sphere" size={p.agent_radius} rgba={RGB(65, 105, 225)} {...contact}/>
         </body>
         <body name="block">
-          <joint name="block_x" type="slide" axis={[1, 0, 0]}/>
-          <joint name="block_y" type="slide" axis={[0, 1, 0]}/>
-          <joint name="block_angle" type="hinge" axis={[0, 0, 1]}/>
-          <inertial mass={1} pos={[0, -0.17578125 * scale, 0]}
-                    diaginertia={[0.02288818359375, 0.02288818359375, 0.0457763671875].map(x => x * scale * scale)}/>
+          {blockJoints.map(([name, type, axis, inertia]) =>
+            <joint name={name} type={type} axis={axis}
+                   damping={inertia * p.block_damping} frictionloss={inertia * p.block_frictionloss}/>)}
+          <inertial mass={1} pos={[0, -0.17578125 * scale, 0]} diaginertia={inertia}/>
           {boxes(s).map(([name, [w, h], [x, y], q]) =>
             <geom name={name} type="box" size={[w, h, 0.1]} pos={[x, y, 0]} quat={q} rgba={RGB(143, 163, 184)} {...contact}/>)}
         </body>

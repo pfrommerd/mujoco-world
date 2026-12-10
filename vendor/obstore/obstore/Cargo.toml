@@ -1,16 +1,18 @@
+# Keep this vendored crate buildable in the Python sdist, which includes the
+# path dependency but does not bundle the enclosing obstore workspace manifest.
 [package]
 name = "obstore"
 version = "0.12.1"
-authors = { workspace = true }
-edition = { workspace = true }
+authors = ["Kyle Barron <kyle@developmentseed.org>"]
+edition = "2021"
 description = "The simplest, highest-throughput interface to Amazon S3, Google Cloud Storage, Azure Blob Storage, and S3-compliant APIs like Cloudflare R2."
 readme = "README.md"
-repository = { workspace = true }
-homepage = { workspace = true }
-license = { workspace = true }
-keywords = { workspace = true }
-categories = { workspace = true }
-rust-version = { workspace = true }
+repository = "https://github.com/developmentseed/obstore"
+homepage = "https://developmentseed.org/obstore"
+license = "MIT OR Apache-2.0"
+keywords = ["python"]
+categories = []
+rust-version = "1.75"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [lib]
@@ -25,25 +27,25 @@ generate-import-lib = ["pyo3/generate-import-lib"]
 
 [dependencies]
 arrow = "59"
-bytes = { workspace = true }
-chrono = { workspace = true }
-futures = { workspace = true }
-http = { workspace = true }
-indexmap = { workspace = true }
-object_store = { workspace = true }
-pyo3 = { workspace = true, features = ["chrono"] }
+bytes = "1.10.1"
+chrono = "0.4.44"
+futures = "0.3.31"
+http = "1.4"
+indexmap = "2"
+object_store = { version = "0.14.0", features = ["aws", "azure", "gcp", "http"] }
+pyo3 = { version = "0.30", features = ["macros", "indexmap", "chrono"] }
 pyo3-arrow = "0.20"
-pyo3-async-runtimes = { workspace = true, features = ["tokio-runtime"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 pyo3-bytes = { path = "../pyo3-bytes" }
-pyo3-file = { workspace = true }
+pyo3-file = { git = "https://github.com/kylebarron/pyo3-file", rev = "8ec53a9202aa36fc799094f39bc2982aa795b3ff" }
 pyo3-object_store = { path = "../pyo3-object_store" }
-tokio = { workspace = true, features = [
+tokio = { version = "1.50", features = [
     "macros",
     "rt",
     "rt-multi-thread",
     "sync",
 ] }
-url = { workspace = true }
+url = "2"
 
 [build-dependencies]
 cargo-lock = "11.0.1"

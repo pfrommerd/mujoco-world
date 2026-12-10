@@ -1,0 +1,19 @@
+[package]
+name = "mujoco-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+
+[features]
+default = ["rust-engine"]
+rust-engine = ["dep:nalgebra", "dep:parry3d-f64", "dep:quick-xml"]
+native-bindings = ["dep:libloading"]
+
+[dependencies]
+nalgebra = { version = "0.34", optional = true, default-features = false, features = ["std"] }
+parry3d-f64 = { version = "0.25.3", optional = true, default-features = false, features = ["required-features", "std", "alloc"] }
+quick-xml = { version = "0.38", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = { version = "0.8", optional = true }

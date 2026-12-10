@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MuJoCo world viewer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./viewer.css">
+  <script type="module" src="./viewer.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1 id="title">MuJoCo world viewer</h1>
+      <form id="world-picker" hidden>
+        <label for="world-path">World path</label>
+        <input id="world-path" name="path" type="text" placeholder="examples/world.tsx or @pusht/pusht" required spellcheck="false" autocomplete="off">
+        <button id="load-world" type="submit">Load</button>
+      </form>
+      <p id="status" role="status">Loading world…</p>
+    </header>
+    <div id="workspace" hidden>
+      <section class="viewport" aria-label="Simulation view">
+        <canvas id="view" width="900" height="600" aria-label="Interactive 3D simulation"></canvas>
+        <div class="toolbar">
+          <div class="playback">
+            <button id="play" type="button">Play</button>
+            <button id="step" type="button">Single step</button>
+            <button id="reset" type="button">Reset</button>
+          </div>
+          <label>Camera <select id="camera"></select></label>
+          <output id="time" aria-label="Simulation time"></output>
+        </div>
+        <p class="help">Drag to orbit. Scroll to zoom. Shift-drag a body to apply force while the simulation runs.</p>
+      </section>
+      <aside id="sidebar" aria-label="Simulation controls" hidden>
+        <details id="keyboard" open hidden>
+          <summary>Keyboard controls</summary>
+          <dl id="bindings"></dl>
+        </details>
+        <details id="actuators" open hidden>
+          <summary>Actuator controls</summary>
+          <div id="inputs"></div>
+        </details>
+        <details id="task" open hidden>
+          <summary>Task</summary>
+          <dl id="outcome"></dl>
+          <label for="observation">State observation</label>
+          <pre id="observation"></pre>
+          <button id="image" type="button" aria-expanded="false">Show image observation</button>
+          <canvas id="observation-image" aria-label="Image observation" hidden></canvas>
+        </details>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

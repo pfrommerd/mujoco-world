@@ -84,8 +84,11 @@ class CompiledWorld:
                 vfs[name] = data
             return mujoco.MjModel.from_xml_path("model.xml", vfs=vfs)
 
-    def write(self, directory: Source) -> Path:
-        """Export to a new directory and return the path to model.xml."""
+    def write(self, directory: Source, *, include_task: bool = False) -> Path:
+        """Export to a new directory and return the path to model.xml.
+
+        Include task declarations and exported names for browser resets and observations.
+        """
         directory = Path(directory)
         directory.mkdir()
         created = []
@@ -103,6 +106,11 @@ class CompiledWorld:
             with model.open("xb") as stream:
                 created.append(model)
                 stream.write(self.xml.encode())
+            if include_task and self._task_json is not None:
+                metadata = directory / "task.json"
+                with metadata.open("x", encoding="utf-8") as stream:
+                    created.append(metadata)
+                    json.dump({"task": json.loads(self._task_json), "exports": dict(self.exports)}, stream)
         except BaseException:
             for path in reversed(created):
                 path.unlink()

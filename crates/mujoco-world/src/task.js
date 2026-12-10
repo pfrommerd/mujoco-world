@@ -63,10 +63,11 @@
         success: value => push("success", operand(value)),
         terminate: value => push("terminate", operand(value)),
         controls: (names, initial, osc) => push("controls", {names, initial: initial.map(operand), osc}),
-        substeps: value => save("substeps", value),
+        keyboard(bindings) {
+            for (const binding of bindings) push("keyboard", binding);
+        },
         settle: value => save("settle", value),
         horizon: value => save("horizon", value),
-        damping: value => save("damping", value),
         controller: value => save("controller", value),
         camera: value => save("camera", value),
         groups: value => save("groups", value),

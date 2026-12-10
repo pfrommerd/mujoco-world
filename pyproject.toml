@@ -1,25 +1,9 @@
-[build-system]
-requires = ["maturin>=1.9,<2"]
-build-backend = "maturin"
+[dependency-groups]
+dev = ["mujoco-world", "mujoco-world-web"]
 
-[project]
-name = "mujoco-world"
-version = "0.1.0"
-description = "A JSX world format for upstream MuJoCo"
-requires-python = ">=3.11"
-license = "Apache-2.0"
-readme = "README.md"
-dependencies = ["mujoco>=4.0.1,<4.1", "numpy", "typing-extensions; python_version < '3.13'"]
+[tool.uv.sources]
+mujoco-world = { workspace = true }
+mujoco-world-web = { workspace = true }
 
-[project.scripts]
-mujoco-world = "mujoco_world.__main__:main"
-
-[tool.maturin]
-features = ["extension-module"]
-python-source = "python"
-module-name = "mujoco_world._native"
-include = [
-    { path = "vendor/obstore/Cargo.toml", format = "sdist" },
-    { path = "vendor/obstore/LICENSE", format = ["sdist", "wheel"] },
-    { path = "vendor/obstore/pyo3-bytes/LICENSE", format = "wheel" },
-]
+[tool.uv.workspace]
+members = ["crates/mujoco-world", "crates/mujoco-world-web"]

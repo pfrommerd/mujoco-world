@@ -142,11 +142,48 @@ name, expression, and optional coordinate index or index list.
 `task.observe(expression)` declares one unnamed observation array.
 `task.controls(names, initial)` declares the action order and reset commands.
 
+### Keyboard bindings
+
+Register `task.keyboard(bindings)` inside a world or component to make its
+declared task controls available from the keyboard in the browser viewer.
+Each binding has a physical `KeyboardEvent.code`, a help label, and a command.
+Use the same actuator names or public export paths as in `task.controls`.
+
+```tsx
+task.controls(["x"], [0]);
+task.keyboard([
+  {code: "ArrowLeft", label: "Move left",
+   command: {type: "increment", control: "x", rate: -0.8, range: [-1, 1]}},
+  {code: "ArrowRight", label: "Move right",
+   command: {type: "increment", control: "x", rate: 0.8, range: [-1, 1]}},
+]);
+```
+
+| Command | Fields and behavior |
+| --- | --- |
+| `increment` | `control`, signed `rate` in control units per simulation second, and optional `range` as `[min, max]`. Bindings for the same control share a range. |
+| `set` | `control` and `value`. A press sets the command once. |
+| `rotate` | `controls` ordered WXYZ, world `axis` of `"x"`, `"y"`, or `"z"`, and signed `rate` in radians per simulation second. The viewer updates the four coordinates as a unit quaternion. |
+
+Key codes must be unique within the world. Held keys update commands during
+playback and releasing a key leaves its command at the current value. The
+bindings travel with task metadata when you export with `include_task=True`.
+
+### Running tasks from Python
+
 In Python, `world.model` is the shared `mujoco.MjModel`. A world that
 registers a task also exposes `world.task`. Call `task.reset(seed=1234)`
 to create an independent `mujoco.MjData`, `task.observe(data)` to read it,
-`task.step(data, action)` to advance it in place, and
+`task.step(data, action)` to apply an action over one MuJoCo timestep, and
 `task.target_qpos(data.qpos)` to compute planning coordinates.
+The MJCF model defines physics, including `<option timestep="..."/>` and joint
+damping. Task `settle` and `horizon` count individual model timesteps.
+
+When you advance MuJoCo directly, call `mj_forward` to refresh derived poses,
+then call `task.record_tick(data)` to update task state and get the outcome.
+`task.evaluate(data)` reads observations, reward, success, and termination
+without advancing simulation or task state.
+
 Choose `mode="image"` or `mode="both"` and supply a `Rendering` callback
 for image observations. See the [benchmark content guide](../content/README.md)
 for a runnable example.
