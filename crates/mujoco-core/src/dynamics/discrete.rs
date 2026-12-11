@@ -3,6 +3,17 @@ use nalgebra::DMatrix;
 use super::passive::{force_slope, joint_spring_components};
 use super::{Data, JointKind, Model, Solver, Vec3, dot};
 
+impl Model {
+    pub(super) fn uses_interpolated_stretch(&self) -> bool {
+        self.flexes.iter().any(|flex| {
+            flex.grid
+                .as_ref()
+                .is_some_and(|grid| !grid.rigid && grid.has_stretch())
+                && (self.springs_enabled || (self.dampers_enabled && flex.elasticity.damping > 0.))
+        })
+    }
+}
+
 impl Data {
     pub(super) fn add_passive_flex_contact(
         &mut self,
@@ -86,12 +97,14 @@ impl Data {
         // The full Newton metric includes outer products of tendon and actuator
         // moments. Only their diagonals contribute to the Delassus approximation.
         for dof in 0..self.qvel.len() {
-            self.factor[(dof, dof)] = metric[(dof, dof)];
-            self.discrete_diagonal[dof] = metric[(dof, dof)];
+            let diagonal = metric[(dof, dof)];
+            self.factor[(dof, dof)] = diagonal;
+            self.discrete_diagonal[dof] = diagonal;
+            self.discrete_backbone_diagonal[dof] = diagonal;
         }
         self.add_discrete_flex_terms(model, metric);
-        // The exact Delassus diagonal uses flex's diagonal only on standalone
-        // translation triples. The approximate diagonal excludes flex stiffness.
+        // The backbone used by the smooth PCG solve and exact Delassus
+        // diagonal includes flex stiffness on standalone translation triples.
         for body in &model.bodies {
             let [first, _, last] = body.ancestors.as_slice() else {
                 continue;
@@ -110,6 +123,7 @@ impl Data {
             if body.simple == 2 || world_sliders {
                 for dof in *first..=*last {
                     self.factor[(dof, dof)] = metric[(dof, dof)];
+                    self.discrete_backbone_diagonal[dof] = metric[(dof, dof)];
                 }
             }
         }

@@ -29,6 +29,11 @@
     delete globalThis.__exists;
     const modelName = __model_name;
     delete globalThis.__model_name;
+    // Task bindings are native: expressions carry Rust values that `setup.rs` collects.
+    const task = __task, e = __e, dist = __dist;
+    delete globalThis.__task;
+    delete globalThis.__e;
+    delete globalThis.__dist;
 
     // ---------------------------------------------------------------- randomness
 
@@ -433,7 +438,6 @@
         return kind === "xml" ? imported(data) : data;
     };
 
-    const {task, e, dist, program} = createTask();
     const host = Object.freeze({
         task, e, dist,
         rng: stream(""), inline: scopes.inline, rename, remove, update, load, withChildren, exists, tree,
@@ -470,7 +474,7 @@
                 throw new TypeError("model() must return a <mujoco> element");
             }
             const {document, exports} = scopes.compile(doc);
-            return {document: flat(document), exports, task: program()};
+            return {document: flat(document), exports};
         },
     });
 })()

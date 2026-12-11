@@ -124,7 +124,7 @@ def check(job: tuple) -> dict:
         free = [j for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
         adr = [model.jnt_qposadr[j] for j in free]
         start = np.array([data.qpos[a:a + 3] for a in adr]) if adr else np.zeros((0, 3))
-        action = data.ctrl[task._action_indices].copy()
+        action = data.ctrl[task.action_indices].copy()
         for _ in range(300):
             task.step(data, action)
         end = np.array([data.qpos[a:a + 3] for a in adr]) if adr else np.zeros((0, 3))
@@ -141,7 +141,7 @@ def check(job: tuple) -> dict:
             goal.qpos[:] = task.target_qpos(goal.qpos)
             goal.qvel[:] = 0
             mujoco.mj_forward(model, goal)
-            action = goal.ctrl[task._action_indices].copy()
+            action = goal.ctrl[task.action_indices].copy()
             info = None
             for _ in range(300):
                 info = task.step(goal, action)[4]

@@ -275,6 +275,81 @@ fn mesh_touch_site_reports_an_error_only_when_sampling_a_contact() {
 mod tests {
     use crate::{Assets, Model, native::Library};
 
+    #[test]
+    fn interpolated_plane_contact_reduction_matches_native() {
+        use std::fmt::Write as _;
+
+        let Ok(library) = Library::open_installed() else {
+            return;
+        };
+        let entry = "interpolated_plane.xml";
+        let mut points = String::new();
+        let mut triangles = String::new();
+        // Offset the lattice vertices so rounding cannot break distance ties.
+        for x in 0..9 {
+            for y in 0..9 {
+                let id = 9 * x + y;
+                let px = f64::from(x) * 0.02 + f64::from(17 * id % 13) * 0.00007;
+                let py = f64::from(y) * 0.02 + f64::from(29 * id % 23) * 0.00007;
+                let pz = f64::from(11 * id % 31) * 0.00002;
+                write!(points, "{px} {py} {pz} ").unwrap();
+                if x < 8 && y < 8 {
+                    write!(
+                        triangles,
+                        "{id} {} {} {id} {} {} ",
+                        id + 9,
+                        id + 10,
+                        id + 10,
+                        id + 1
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let xml = format!(
+            r#"<mujoco>
+                <option integrator="discrete"/>
+                <worldbody>
+                    <geom type="plane" size="0 0 1"/>
+                    <flexcomp name="surface" type="direct" dim="2" point="{points}"
+                              element="{triangles}" dof="trilinear" cellcount="2 2 1"
+                              radius=".001" mass=".05">
+                        <elasticity young="1000" poisson=".1" damping=".01" elastic2d="none"/>
+                        <contact selfcollide="none"/>
+                    </flexcomp>
+                </worldbody>
+            </mujoco>"#
+        );
+        let xml = xml.as_bytes();
+        let assets = Assets::new();
+        let native = library.load_bundle(entry, xml, &assets).unwrap();
+        let mut reference = native.make_data().unwrap();
+        reference.forward();
+        let expected: Vec<_> = reference.contact_positions().collect();
+        assert_eq!(expected.len(), 50);
+        let rust = crate::mjcf::Model::from_bytes(entry, xml, &assets).unwrap();
+        let imported = crate::mjcf::Model::from_bytes(
+            "interpolated_plane.mjb",
+            &native.to_hermetic_mjb().unwrap(),
+            &assets,
+        )
+        .unwrap();
+        for (path, model) in [("XML", &rust), ("MJB", &imported)] {
+            let mut data = super::Data::new(model);
+            data.contact_loads = Some(Vec::new());
+            data.forward(model).unwrap();
+            let contacts = data.contact_loads.unwrap();
+            assert_eq!(contacts.len(), expected.len());
+            for (id, (actual, expected)) in contacts.iter().zip(&expected).enumerate() {
+                assert!(
+                    (actual.contact.point - super::Vec3::from(*expected)).norm() < 1e-12,
+                    "{path}, contact {id}: {:?} vs {expected:?}",
+                    actual.contact.point,
+                );
+            }
+        }
+    }
+
     fn compare_touch(xml: &str, velocity: &[f64], frames: usize) -> Vec<f64> {
         let assets = Assets::new();
         let library = Library::open_installed().unwrap();

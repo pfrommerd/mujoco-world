@@ -74,9 +74,10 @@ size for the download bar.
 
 Press **Play** or **Single step** to advance MuJoCo using the model timestep.
 Drag to orbit, scroll to zoom, and Shift-drag a movable body during playback
-to apply a force. The viewer displays task observations, reward, success, and
-termination from the current state. A task camera and its geom groups apply to
-the separate image observation.
+to apply a force. The viewer displays task observations, reward, success,
+sub-goals, and termination from the current state. The browser runs the same
+Rust task evaluator as Python, so a reset seed produces the same episode in
+both. A task camera and its geom groups apply to the separate image observation.
 
 ### Play PushT and Panda with the keyboard
 

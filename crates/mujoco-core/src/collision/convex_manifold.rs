@@ -1,5 +1,14 @@
-use super::{Contact, Pose, Shape, Vec3, convex_contact};
-use crate::mjcf::Model;
+use nalgebra::Unit;
+use parry3d_f64::query::gjk::{self, CSOPoint, GJKResult, VoronoiSimplex};
+
+use super::{
+    Contact, Pose, Shape, Vec3, convex_contact,
+    geometry_query::{CoreShape, QueryShape},
+};
+use crate::mjcf::{MeshPolygon, Model};
+
+const FACE_ALIGNMENT: f64 = 0.999999;
+const MULTICCD_FACE_ALIGNMENT: f64 = 0.996;
 
 pub(crate) fn collide(
     model: &Model,
@@ -33,18 +42,58 @@ pub(crate) fn collide(
     }
     let [a, b] = geoms.map(|id| &model.geoms[id]);
     let [p, q] = poses;
+    let sign = if reverse { -1. } else { 1. };
+    if let (Shape::Capsule, Shape::Mesh(mesh)) = (a.shape, b.shape)
+        && capsule_mesh(model, geoms, mesh, poses, margin, sign, &mut add).is_some()
+    {
+        return true;
+    }
     let Some(witness) = convex_contact(a, b, p, q, margin).filter(|contact| contact.dist < margin)
     else {
         return true;
     };
     let normal = *witness.normal1;
-    let sign = if reverse { -1. } else { 1. };
-    let reference = face(model, geoms[0], p, normal);
-    let incident = face(model, geoms[1], q, -normal);
+    let reference = face(model, geoms[0], p, normal, FACE_ALIGNMENT);
+    let incident = face(model, geoms[1], q, -normal, FACE_ALIGNMENT);
+    // A penetration direction can be oblique to one or both faces of a
+    // polygonal pair. Recover opposing faces within MuJoCo's alignment tolerance.
+    let (reference, incident) = if let (Shape::Mesh(left), Shape::Mesh(right)) = (a.shape, b.shape)
+        && let Some((first, second)) = opposing_mesh_faces(
+            model,
+            [left, right],
+            poses,
+            [witness.point1.coords, witness.point2.coords],
+            normal,
+        ) {
+        (Some(first), Some(second))
+    } else if matches!(
+        (a.shape, b.shape),
+        (Shape::Box | Shape::Mesh(_), Shape::Mesh(_))
+    ) && (reference.is_none() || incident.is_none())
+        && let (Some(candidate1), Some(candidate2)) = (
+            face(model, geoms[0], p, normal, MULTICCD_FACE_ALIGNMENT),
+            face(model, geoms[1], q, -normal, MULTICCD_FACE_ALIGNMENT),
+        )
+        && candidate1.normal.dot(&candidate2.normal) < -MULTICCD_FACE_ALIGNMENT
+    {
+        (Some(candidate1), Some(candidate2))
+    } else {
+        (reference, incident)
+    };
     let edge_pair = match (reference, incident) {
-        (Some(reference), None) => Some((reference, geoms[1], q, sign)),
-        (None, Some(incident)) => Some((incident, geoms[0], p, -sign)),
-        (None, None) => None,
+        (Some(reference), None) => Some((reference, geoms[1], q, sign, witness.point2.coords)),
+        (None, Some(incident)) => Some((incident, geoms[0], p, -sign, witness.point1.coords)),
+        (None, None) => match (a.shape, b.shape) {
+            (Shape::Mesh(left), Shape::Mesh(right)) => {
+                witness_face(model, left, p, normal, witness.point1.coords)
+                    .map(|face| (face, geoms[1], q, sign, witness.point2.coords))
+                    .or_else(|| {
+                        witness_face(model, right, q, -normal, witness.point2.coords)
+                            .map(|face| (face, geoms[0], p, -sign, witness.point1.coords))
+                    })
+            }
+            _ => None,
+        },
         (Some(reference), Some(incident)) => {
             let mut polygon = clip(&reference, incident.vertices);
             let origin = reference.vertices[0];
@@ -68,8 +117,8 @@ pub(crate) fn collide(
             None
         }
     };
-    if let Some((face, other, pose, orientation)) = edge_pair
-        && let Some(edge) = supporting_edge(model, other, pose, -face.normal)
+    if let Some((face, other, pose, orientation, witness)) = edge_pair
+        && let Some(edge) = supporting_edge(model, other, pose, -face.normal, witness)
         && let Some([start, end]) = clip_edge(&face, edge)
     {
         let mut found = false;
@@ -94,6 +143,112 @@ pub(crate) fn collide(
         distance: witness.dist,
     });
     true
+}
+
+// Recover shallow capsule contacts from the segment core. The simplex's mesh
+// vertices identify eligible clipping faces even at an angled edge contact.
+fn capsule_mesh(
+    model: &Model,
+    [capsule, mesh_geom]: [usize; 2],
+    mesh_id: usize,
+    [capsule_pose, mesh_pose]: [&Pose; 2],
+    margin: f64,
+    sign: f64,
+    add: &mut impl FnMut(Contact),
+) -> Option<()> {
+    let [capsule, mesh_geom] = [capsule, mesh_geom].map(|id| &model.geoms[id]);
+    let size = capsule.size;
+    let capsule = QueryShape::new(model, capsule.shape, size, *capsule_pose);
+    let core = CoreShape(&capsule);
+    let mesh_support = QueryShape::new(model, mesh_geom.shape, mesh_geom.size, *mesh_pose);
+    let relative = capsule_pose.inv_mul(mesh_pose);
+    let initial = Unit::try_new(relative.translation.vector, 1e-15).unwrap_or_else(Vec3::x_axis);
+    let mut simplex = VoronoiSimplex::new();
+    simplex.reset(CSOPoint::from_shapes(
+        &relative,
+        &core,
+        &mesh_support,
+        &initial,
+    ));
+    let (point1, point2) = match gjk::closest_points(
+        &relative,
+        &core,
+        &mesh_support,
+        size.x + margin,
+        true,
+        &mut simplex,
+    ) {
+        GJKResult::NoIntersection(_) => return Some(()),
+        GJKResult::ClosestPoints(point1, point2, _) => (point1, point2),
+        _ => return None,
+    };
+    let delta = point2 - point1;
+    let separation = delta.norm();
+    if separation <= model.ccd_tolerance {
+        return None;
+    }
+    let distance = separation - size.x;
+    if distance >= margin {
+        return Some(());
+    }
+
+    let normal = capsule_pose.rotation * (delta / separation);
+    let point = capsule_pose.transform_point(&point1).coords;
+    let capsule_witness = point + (size.x + 0.5 * margin) * normal;
+    let axis = capsule_pose.rotation * Vec3::z();
+    let mesh = &model.meshes[mesh_id];
+    let polygon = model.mesh_frames[mesh_id].polygons.iter().find(|polygon| {
+        let outward = mesh_pose.rotation * polygon.normal;
+        outward.dot(&normal) < -1e-15
+            && outward.dot(&axis).abs() < 0.0888
+            && (0..=simplex.dimension()).all(|i| {
+                let support = simplex.point(i).orig2;
+                polygon.vertices.iter().any(|&vertex| {
+                    relative.transform_point(&mesh.vertices[vertex].into()) == support
+                })
+            })
+    });
+    if let Some(polygon) = polygon {
+        let face = Face {
+            normal: mesh_pose.rotation * polygon.normal,
+            vertices: polygon
+                .vertices
+                .iter()
+                .rev()
+                .map(|&vertex| {
+                    mesh_pose
+                        .transform_point(&mesh.vertices[vertex].into())
+                        .coords
+                })
+                .collect(),
+        };
+        let center =
+            capsule_witness - axis * (capsule_witness - capsule_pose.translation.vector).dot(&axis);
+        let extent = size.y * axis;
+        if let Some(edge) = clip_edge(&face, [center - extent, center + extent]) {
+            let mut clipped = false;
+            for vertex in edge {
+                let distance = face.normal.dot(&(vertex - face.vertices[0]));
+                if distance <= 0.5 * margin {
+                    add(Contact {
+                        distance: distance + 0.5 * margin,
+                        point: vertex + (0.25 * margin - 0.5 * distance) * face.normal,
+                        normal: -face.normal * sign,
+                    });
+                    clipped = true;
+                }
+            }
+            if clipped {
+                return Some(());
+            }
+        }
+    }
+    add(Contact {
+        distance,
+        normal: normal * sign,
+        point: point + 0.5 * (separation + size.x) * normal,
+    });
+    Some(())
 }
 
 fn manifold_corners(polygon: &[Vec3]) -> ([usize; 4], usize) {
@@ -143,17 +298,117 @@ struct Face {
     vertices: Vec<Vec3>,
 }
 
-fn face(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> Option<Face> {
+// An edge-on-edge penetration witness can be oblique to both adjacent
+// polygons. Only consider faces incident to the witness and facing the other
+// geom before trying to clip its supporting edge.
+fn witness_face(
+    model: &Model,
+    mesh: usize,
+    pose: &Pose,
+    direction: Vec3,
+    witness: Vec3,
+) -> Option<Face> {
+    let local_direction = pose.rotation.inverse_transform_vector(&direction);
+    let polygon = witness_polygons(model, mesh, pose, direction, witness).max_by(|a, b| {
+        a.normal
+            .dot(&local_direction)
+            .total_cmp(&b.normal.dot(&local_direction))
+    })?;
+    Some(mesh_face(model, mesh, pose, polygon))
+}
+
+fn witness_polygons<'a>(
+    model: &'a Model,
+    mesh: usize,
+    pose: &Pose,
+    direction: Vec3,
+    witness: Vec3,
+) -> impl Iterator<Item = &'a MeshPolygon> {
+    let point = pose.inverse_transform_point(&witness.into()).coords;
+    let direction = pose.rotation.inverse_transform_vector(&direction);
+    let frame = &model.mesh_frames[mesh];
+    let vertices = &model.meshes[mesh].vertices;
+    let planar_tolerance = (frame.max - frame.min).norm() * 1e-7;
+    frame.polygons.iter().filter(move |polygon| {
+        polygon.normal.dot(&direction) > 1e-15
+            && polygon
+                .normal
+                .dot(&(point - vertices[polygon.vertices[0]]))
+                .abs()
+                <= planar_tolerance
+            && polygon
+                .vertices
+                .iter()
+                .zip(polygon.vertices.iter().cycle().skip(1))
+                .all(|(&a, &b)| {
+                    let edge = vertices[b] - vertices[a];
+                    let inward = polygon.normal.cross(&edge);
+                    inward.dot(&(point - vertices[a])) >= -planar_tolerance * inward.norm()
+                })
+    })
+}
+
+fn mesh_face(model: &Model, mesh: usize, pose: &Pose, polygon: &MeshPolygon) -> Face {
+    Face {
+        normal: pose.rotation * polygon.normal,
+        vertices: polygon
+            .vertices
+            .iter()
+            .rev()
+            .map(|&vertex| {
+                pose.transform_point(&model.meshes[mesh].vertices[vertex].into())
+                    .coords
+            })
+            .collect(),
+    }
+}
+
+fn opposing_mesh_faces(
+    model: &Model,
+    [left, right]: [usize; 2],
+    [p, q]: [&Pose; 2],
+    [first, second]: [Vec3; 2],
+    direction: Vec3,
+) -> Option<(Face, Face)> {
+    let incident: Vec<_> = witness_polygons(model, right, q, -direction, second).collect();
+    let between = p.rotation.inverse() * q.rotation;
+    let mut best = -MULTICCD_FACE_ALIGNMENT;
+    let mut result = None;
+    for a in witness_polygons(model, left, p, direction, first) {
+        for &b in &incident {
+            let alignment = a.normal.dot(&(between * b.normal));
+            if alignment < best {
+                result = Some((a, b));
+                best = alignment;
+            }
+        }
+    }
+    let (a, b) = result?;
+    Some((mesh_face(model, left, p, a), mesh_face(model, right, q, b)))
+}
+
+fn face(model: &Model, geom: usize, pose: &Pose, direction: Vec3, tolerance: f64) -> Option<Face> {
     // Recover the planar feature indicated by the penetration direction.
-    const FACE_ALIGNMENT: f64 = 0.999999;
     let geom = &model.geoms[geom];
     let local = pose.rotation.inverse_transform_vector(&direction);
     let (normal, mut vertices): (Vec3, Vec<Vec3>) = match geom.shape {
         Shape::Mesh(id) => {
-            let polygon = model.mesh_frames[id]
+            let mut candidates = model.mesh_frames[id]
                 .polygons
                 .iter()
-                .find(|polygon| polygon.normal.dot(&local) >= FACE_ALIGNMENT)?;
+                .map(|polygon| (polygon.normal.dot(&local), polygon))
+                .filter(|(alignment, _)| *alignment >= tolerance);
+            let (_, polygon) = if tolerance == FACE_ALIGNMENT {
+                candidates.next()?
+            } else {
+                candidates.reduce(|best, candidate| {
+                    if candidate.0 > best.0 {
+                        candidate
+                    } else {
+                        best
+                    }
+                })?
+            };
             (
                 polygon.normal,
                 polygon
@@ -166,7 +421,7 @@ fn face(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> Option<Face
         }
         Shape::Box => {
             let axis = local.iamax();
-            if local[axis].abs() < FACE_ALIGNMENT {
+            if local[axis].abs() < tolerance {
                 return None;
             }
             let sign = local[axis].signum();
@@ -174,7 +429,7 @@ fn face(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> Option<Face
             normal[axis] = sign;
             (normal, box_face_vertices(geom.size, axis, sign).into())
         }
-        Shape::Cylinder if local.z.abs() >= FACE_ALIGNMENT => {
+        Shape::Cylinder if local.z.abs() >= tolerance => {
             let sign = local.z.signum();
             let vertices = (0..16)
                 .map(|i| {
@@ -217,7 +472,13 @@ pub(crate) fn box_face_vertices(size: Vec3, axis: usize, sign: f64) -> [Vec3; 4]
     })
 }
 
-fn supporting_edge(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> Option<[Vec3; 2]> {
+fn supporting_edge(
+    model: &Model,
+    geom: usize,
+    pose: &Pose,
+    direction: Vec3,
+    witness: Vec3,
+) -> Option<[Vec3; 2]> {
     // MuJoCo permits a small slope between a straight edge and the face.
     const EDGE_ALIGNMENT: f64 = 0.0888;
     const SUPPORT_TOLERANCE: f64 = 1e-6;
@@ -252,6 +513,26 @@ fn supporting_edge(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> 
         Shape::Mesh(id) => {
             let vertices = &model.meshes[id].vertices;
             let frame = &model.mesh_frames[id];
+            let extent = (frame.max - frame.min).norm();
+            let witness = pose.inverse_transform_point(&witness.into()).coords;
+            let aligned = |edge: Vec3| local.dot(&edge).abs() < EDGE_ALIGNMENT * edge.norm();
+            // A vertex witness can lie on several edges. Visit the incoming
+            // edge of each incident polygon in compiled order. Render meshes
+            // can have several vertex IDs at the same position, so match the
+            // position against the vertices that actually belong to the hull.
+            let vertex_tolerance = (128. * f64::EPSILON * extent).powi(2);
+            let at_witness = |vertex: &Vec3| (vertex - witness).norm_squared() <= vertex_tolerance;
+            if vertices.iter().any(at_witness)
+                && let Some(edge) = frame.polygons.iter().find_map(|polygon| {
+                    let ids = &polygon.vertices;
+                    let index = ids.iter().position(|&id| at_witness(&vertices[id]))?;
+                    let previous = ids[(index + ids.len() - 1) % ids.len()];
+                    let [start, end] = [vertices[ids[index]], vertices[previous]];
+                    aligned(end - start).then_some([start, end])
+                })
+            {
+                return Some(edge.map(|vertex| pose.translation.vector + pose.rotation * vertex));
+            }
             let extreme = if let Some(hull) = frame.support_graph(vertices.len()) {
                 local.dot(&vertices[hull.deepest(vertices, -local)])
             } else {
@@ -260,18 +541,42 @@ fn supporting_edge(model: &Model, geom: usize, pose: &Pose, direction: Vec3) -> 
                     .map(|vertex| local.dot(vertex))
                     .reduce(f64::max)?
             };
-            let tolerance = (frame.max - frame.min).norm() * SUPPORT_TOLERANCE;
-            frame.polygons.iter().find_map(|polygon| {
+            let tolerance = extent * SUPPORT_TOLERANCE;
+            let mut nearest = None::<(f64, [Vec3; 2], f64)>;
+            let mut nearest_support = None::<(f64, [Vec3; 2])>;
+            for polygon in &frame.polygons {
                 let face = &polygon.vertices;
-                face.iter()
-                    .zip(face.iter().cycle().skip(1))
-                    .find_map(|(&a, &b)| {
-                        let [a, b] = [vertices[a], vertices[b]];
-                        (extreme - local.dot(&a).max(local.dot(&b)) <= tolerance
-                            && local.dot(&(b - a)).abs() < EDGE_ALIGNMENT * (b - a).norm())
-                        .then_some([a, b])
-                    })
-            })?
+                for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                    let [a, b] = [vertices[a], vertices[b]];
+                    let edge = b - a;
+                    let length_squared = edge.norm_squared();
+                    if length_squared == 0. {
+                        continue;
+                    }
+                    let parameter = ((witness - a).dot(&edge) / length_squared).clamp(0., 1.);
+                    let distance = (witness - (a + parameter * edge)).norm_squared();
+                    if nearest.is_none_or(|(best, _, _)| distance < best) {
+                        nearest = Some((distance, [a, b], parameter));
+                    }
+                    if aligned(edge)
+                        && extreme - local.dot(&a).max(local.dot(&b)) <= tolerance
+                        && nearest_support.is_none_or(|(best, _)| distance < best)
+                    {
+                        nearest_support = Some((distance, [a, b]));
+                    }
+                }
+            }
+            // A witness inside an edge identifies the feature even when that
+            // edge fails the face-angle test. Keep the single contact in that case.
+            if let Some((distance, [a, b], parameter)) = nearest
+                && distance <= tolerance.powi(2)
+                && parameter > 128. * f64::EPSILON
+                && parameter < 1. - 128. * f64::EPSILON
+            {
+                aligned(b - a).then_some([a, b])?
+            } else {
+                nearest_support?.1
+            }
         }
         _ => return None,
     };
@@ -392,47 +697,47 @@ mod tests {
         }
         let library = Library::open_installed().unwrap();
         let assets = Assets::new();
-        for (fixed, moving, offset, height, rotation) in [
+        for (fixed, moving, position, rotation) in [
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="cylinder" size=".052 .15""#,
-                0.11,
-                0.096,
+                ".11 .025 .096",
                 "0 1.5707963267948966 0",
             ),
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="cylinder" size=".052 .15""#,
-                0.11,
-                0.096,
+                ".11 .025 .096",
                 "0 1.55 0",
             ),
             (
                 r#"type="mesh" mesh="support""#,
                 r#"type="capsule" size=".052 .15""#,
-                0.11,
-                0.096,
+                ".11 .025 .096",
                 "0 1.5707963267948966 0",
             ),
             (
                 r#"type="mesh" mesh="support""#,
+                r#"type="capsule" size=".052 .15""#,
+                ".22 .172 .056",
+                ".35 1.545 .01",
+            ),
+            (
+                r#"type="mesh" mesh="support""#,
                 r#"type="box" size=".14 .065 .045""#,
-                -0.105,
-                0.105,
+                "-.105 .025 .105",
                 ".34 0 0",
             ),
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="mesh" mesh="support""#,
-                -0.105,
-                0.115,
+                "-.105 .025 .115",
                 ".17 0 0",
             ),
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="mesh" mesh="support""#,
-                -0.105,
-                0.115,
+                "-.105 .025 .115",
                 ".17 .02 0",
             ),
         ] {
@@ -445,7 +750,7 @@ mod tests {
                     </asset>
                     <worldbody>
                         <geom name="fixed" {fixed}/>
-                        <body pos="{offset} .025 {height}" euler="{rotation}">
+                        <body pos="{position}" euler="{rotation}">
                             <freejoint/>
                             <geom name="moving" {moving} mass="1.2"/>
                         </body>
@@ -470,7 +775,7 @@ mod tests {
                 (&model, &roundtrip, "Rust MJCF"),
                 (&imported, &reference, "native MJCF"),
             ] {
-                let label = format!("{fixed}/{moving}, {source}");
+                let label = format!("{fixed}/{moving} at {position}, {source}");
                 assert_eq!(reference.sensordata()[0], 2., "{label}");
                 let mut data = model.make_data().unwrap();
                 data.forward().unwrap();
@@ -506,31 +811,48 @@ mod tests {
         }
         let library = Library::open_installed().unwrap();
         let assets = Assets::new();
-        for (fixed, moving, offset) in [
+        for (fixed, moving, offset, rotation) in [
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="mesh" mesh="small""#,
                 0.01,
+                "0 0 .13",
             ),
             (
                 r#"type="box" size=".19 .17 .05""#,
                 r#"type="mesh" mesh="small""#,
                 0.15,
+                "0 0 .13",
             ),
             (
                 r#"type="mesh" mesh="large""#,
                 r#"type="mesh" mesh="small""#,
                 0.15,
+                "0 0 .13",
+            ),
+            (
+                r#"type="box" size=".19 .17 .05""#,
+                r#"type="mesh" mesh="small""#,
+                0.,
+                ".025 0 .13",
+            ),
+            (
+                r#"type="mesh" mesh="large""#,
+                r#"type="mesh" mesh="small""#,
+                0.,
+                ".025 0 .13",
             ),
             (
                 r#"type="cylinder" size=".28 .05""#,
                 r#"type="box" size=".10 .08 .04""#,
                 0.01,
+                "0 0 .13",
             ),
             (
                 r#"type="cylinder" size=".12 .05""#,
                 r#"type="box" size=".13 .11 .04""#,
                 0.034,
+                "0 0 .13",
             ),
         ] {
             for (flag, count) in [("enable", 4.), ("disable", 1.)] {
@@ -546,7 +868,7 @@ mod tests {
                         </asset>
                         <worldbody>
                             <geom name="fixed" {fixed}/>
-                            <body pos="{offset} .025 .084" euler="0 0 .13">
+                            <body pos="{offset} .025 .084" euler="{rotation}">
                                 <freejoint/>
                                 <geom name="moving" {moving} mass="1.2"/>
                             </body>
@@ -567,7 +889,9 @@ mod tests {
                 let mut roundtrip = exported.make_data().unwrap();
                 reference.forward();
                 roundtrip.forward();
-                let label = format!("{fixed}/{moving}, offset {offset}, multiccd {flag}");
+                let label = format!(
+                    "{fixed}/{moving}, offset {offset}, rotation {rotation}, multiccd {flag}"
+                );
                 assert_eq!(reference.sensordata()[0], count, "{label}");
                 assert_eq!(roundtrip.sensordata()[0], count, "{label}");
                 for (model, reference) in [(&model, &roundtrip), (&imported, &reference)] {

@@ -1,0 +1,40 @@
+{
+  "nodes": {
+    "jail-lib": {
+      "locked": {
+        "lastModified": 1,
+        "narHash": "sha256-APVxn06D6zT79vjobAcjjD/kmoTroVpAzAPAA25dcHM=",
+        "path": "/nix/store/41ddxblz4q0y343b7rwych29fnfq43c9-jail-library",
+        "type": "path"
+      },
+      "original": {
+        "path": "/nix/store/41ddxblz4q0y343b7rwych29fnfq43c9-jail-library",
+        "type": "path"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1793726008,
+        "narHash": "sha256-jQp1wKvbwWdLBASTXkSi/VYmDJ5AbBi1WvcMt9HWJC8=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1d060086d60cb76a40cf37109f979d88a5bd6396",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1d060086d60cb76a40cf37109f979d88a5bd6396",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "jail-lib": "jail-lib",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

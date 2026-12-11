@@ -147,10 +147,10 @@ fn portable_worlds_match_reference() {
                     check(world.data.qvel(), &checkpoint[1]["qvel"], 1e-7);
                 }
                 if let Some((task, run)) = &mut world.task {
-                    let actual = task.record_tick(&world.model, &world.data, run).unwrap();
+                    let actual = task.record_tick(&world.data, run).unwrap();
                     let expected = &expected["outputs"][step];
-                    let observed = actual
-                        .observation
+                    let observed = serde_json::to_value(&actual.observation).unwrap();
+                    let observed = observed
                         .as_array()
                         .unwrap()
                         .iter()

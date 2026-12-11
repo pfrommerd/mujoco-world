@@ -2118,6 +2118,8 @@ dependencies = [
  "boa_engine",
  "boa_gc",
  "bytes",
+ "mujoco-core",
+ "numpy",
  "object_store",
  "obstore",
  "oxc",

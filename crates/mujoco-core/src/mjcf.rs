@@ -50,6 +50,8 @@ mod heightfield;
 mod mass;
 mod mesh;
 pub(crate) mod muscle;
+mod same_frame;
+pub(crate) use same_frame::SameFrame;
 mod scene_settings;
 mod sleep;
 pub(crate) use sleep::SleepPolicy;
@@ -554,6 +556,7 @@ pub struct Geom {
     pub name: String,
     pub body: usize,
     pub pose: Pose,
+    pub(crate) same_frame: SameFrame,
     pub shape: Shape,
     pub size: Vec3,
     pub rgba: [f32; 4],
@@ -685,6 +688,7 @@ pub(crate) struct Body {
     pub parent: usize,
     pub pose: Pose,
     pub inertia: Inertia,
+    pub inertia_frame: SameFrame,
     pub gravity_compensation: f64,
     pub joints: std::ops::Range<usize>,
     pub ancestors: Vec<usize>,
@@ -1079,6 +1083,7 @@ pub struct Model {
     pub(crate) arena_memory: Option<usize>,
     pub(crate) legacy_arena: LegacyArena,
     pub(crate) sites: Vec<Site>,
+    pub(crate) site_frames: Vec<SameFrame>,
     pub(crate) actuators: Vec<Actuator>,
     pub(crate) tendons: Vec<Tendon>,
     pub(crate) controllers: Vec<Controller>,
@@ -1685,6 +1690,7 @@ impl<'a> Compiler<'a> {
                     parent: 0,
                     pose: Pose::identity(),
                     inertia: Inertia::default(),
+                    inertia_frame: SameFrame::Body,
                     gravity_compensation: 0.,
                     joints: 0..0,
                     ancestors: vec![],
@@ -1707,6 +1713,7 @@ impl<'a> Compiler<'a> {
                 legacy_arena: LegacyArena::default(),
                 geoms: vec![],
                 sites: vec![],
+                site_frames: vec![],
                 meshes: Rc::default(),
                 mesh_frames: vec![],
                 mesh_attributes: vec![],
@@ -2086,6 +2093,7 @@ impl<'a> Compiler<'a> {
         }
         compiler.validate()?;
         compiler.mass_options.rescale(&mut compiler.model.bodies)?;
+        compiler.model.compile_same_frames();
         compiler.finish_placements()?;
         compiler.model.compile_sleep()?;
         // Upstream enables compensation if at least one body has a positive coefficient.
@@ -2782,6 +2790,7 @@ impl<'a> Compiler<'a> {
             parent: parent_id,
             pose: element.frame.place(pose),
             inertia: Inertia::default(),
+            inertia_frame: SameFrame::None,
             gravity_compensation: child.number("gravcomp", 0.)?,
             joints: 0..0,
             ancestors: parent.ancestors.clone(),
@@ -3380,6 +3389,7 @@ impl<'a> Compiler<'a> {
             name: node.name(),
             body,
             pose,
+            same_frame: SameFrame::None,
             shape,
             size: size.into(),
             rgba: node.array("rgba", [0.5, 0.5, 0.5, 1.])?.map(|x| x as f32),

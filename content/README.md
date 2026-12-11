@@ -71,6 +71,6 @@ trajectories.
 
 For camera observations, call `task.observe(data, mode="image", renderer=callback)`
 or use `mode="both"` to include state. The callback follows the
-[`Rendering` protocol](../crates/mujoco-world/python/mujoco_world/task.py) and receives the
+[`Rendering` protocol](../crates/mujoco-world/python/mujoco_world/__init__.py) and receives the
 model, data, camera name, image dimensions, and geometry groups. The same
 options are available on `step()`.

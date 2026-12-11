@@ -895,3 +895,43 @@ fn authored_and_imported_hull_graphs_survive_mjb_for_mjcf_and_urdf() {
         }
     }
 }
+
+#[test]
+fn convex_mesh_merges_hull_triangles_by_authored_normal() {
+    let Ok(library) = Library::open_installed() else {
+        return;
+    };
+    let assets = Assets::new();
+    // The upper slopes differ by several milliradians and land inside the same
+    // angular bucket of MuJoCo's mesh compiler.
+    let xml = br#"<mujoco>
+        <asset><mesh name="slightly_twisted" vertex="
+          -1 -1 -1   1 -1 -1   1 1 -1   -1 1 -1
+          -1 -1  1   0 -1 1.303   1 -1 1.603
+          -1  1  1   0  1 1.303   1  1 1.603"/></asset>
+        <worldbody><geom type="mesh" mesh="slightly_twisted"/></worldbody>
+    </mujoco>"#;
+    let source = Model::from_bytes("twist.xml", xml, &assets).unwrap();
+    let native = library.load_bundle("twist.xml", xml, &assets).unwrap();
+    let native = mjb::read(&native.to_hermetic_mjb().unwrap()).unwrap();
+    let transferred = mjb::read(&source.to_hermetic_mjb().unwrap()).unwrap();
+    let topology = |model: &crate::mjcf::Model| {
+        let mut faces = model.mesh_frames[0]
+            .polygons
+            .iter()
+            .map(|polygon| {
+                let mut vertices = polygon.vertices.clone();
+                vertices.sort_unstable();
+                vertices
+            })
+            .collect::<Vec<_>>();
+        faces.sort();
+        faces
+    };
+    assert!(
+        topology(&native)
+            .iter()
+            .any(|face| face == &[4, 5, 6, 7, 8, 9])
+    );
+    assert_eq!(topology(&transferred), topology(&native));
+}

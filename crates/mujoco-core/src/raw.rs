@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     path::Path,
     ptr::NonNull,
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::{
@@ -43,7 +43,7 @@ impl RawLibrary {
     ///
     /// # Safety
     /// The path must be a trusted shared library with the official MuJoCo ABI.
-    pub unsafe fn open(path: &Path) -> Result<Rc<Self>, String> {
+    pub unsafe fn open(path: &Path) -> Result<Arc<Self>, String> {
         let library = unsafe { libloading::Library::new(path) }
             .map_err(|error| format!("{}: {error}", path.display()))?;
         unsafe fn load<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
@@ -59,7 +59,7 @@ impl RawLibrary {
                     "Expected MuJoCo 4.0.1 ABI ({VERSION}), found {abi}"
                 ));
             }
-            Ok(Rc::new(Self {
+            Ok(Arc::new(Self {
                 forward: load(&library, b"mj_forward")?,
                 step: load(&library, b"mj_step")?,
                 normalize: load(&library, b"mj_normalizeQuat")?,
@@ -75,13 +75,13 @@ impl RawLibrary {
 /// A borrowed `mjModel`.
 #[derive(Clone)]
 pub struct RawModel {
-    library: Rc<RawLibrary>,
+    library: Arc<RawLibrary>,
     ptr: NonNull<mjModel>,
 }
 
 /// A borrowed or owned `mjData` for a [`RawModel`].
 pub struct RawData {
-    library: Rc<RawLibrary>,
+    library: Arc<RawLibrary>,
     model: NonNull<mjModel>,
     ptr: NonNull<mjData>,
     owned: bool,
@@ -113,7 +113,7 @@ impl RawModel {
     /// # Safety
     /// `ptr` must be a valid `mjModel*` from this library that outlives the view
     /// and every [`RawData`] created from it, and must not be resized meanwhile.
-    pub unsafe fn from_raw(library: Rc<RawLibrary>, ptr: *const c_void) -> Result<Self, String> {
+    pub unsafe fn from_raw(library: Arc<RawLibrary>, ptr: *const c_void) -> Result<Self, String> {
         let ptr = NonNull::new(ptr.cast_mut().cast()).ok_or("Null MuJoCo model pointer")?;
         Ok(Self { library, ptr })
     }
@@ -156,7 +156,9 @@ impl ModelView for RawModel {
 
     fn object_id(&self, kind: ObjectKind, name: &str) -> Option<usize> {
         let name = CString::new(name).ok()?;
-        let id = unsafe { (self.library.name_to_id)(self.ptr.as_ptr(), object_code(kind), name.as_ptr()) };
+        let id = unsafe {
+            (self.library.name_to_id)(self.ptr.as_ptr(), object_code(kind), name.as_ptr())
+        };
         usize::try_from(id).ok()
     }
     fn nq(&self) -> usize {
@@ -213,8 +215,10 @@ impl ModelView for RawModel {
             let start = *m.mesh_vertadr.add(mesh) as usize;
             let count = *m.mesh_vertnum.add(mesh) as usize;
             view(m.mesh_vert.add(3 * start), 3 * count)
-                .chunks_exact(3)
-                .map(|v| [v[0], v[1], v[2]].map(f64::from))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|v| v.map(f64::from))
                 .collect()
         }
     }

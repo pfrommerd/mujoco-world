@@ -152,6 +152,17 @@ name, expression, and optional coordinate index or index list.
 `task.observe(name, expression)` declares a named observation.
 `task.observe(expression)` declares one unnamed observation array.
 `task.controls(names, initial)` declares the action order and reset commands.
+`task.state(name, initial, update)` declares a value carried across steps and
+returns `e.state(name)`; every update reads the previous step's values.
+`task.reward`, `task.success`, and `task.terminate` define the outcome, and
+`task.separate(moving, fixed, distance, attempts)` redraws the initial positions
+of `moving` joints until they are `distance` from `fixed`.
+
+Each call adds to a typed task program held by the compiler, and expressions are
+opaque values that only `e`, `dist`, and `task.state` create. The program's JSON
+form travels in the model's `mujoco_world.task` custom text. One Rust evaluator
+reads it in the browser viewer and in Python, so both support the same
+operators and report the same results.
 
 ### Expressions, sub-goals and metadata
 
@@ -161,7 +172,16 @@ and logic (`lt le gt ge and or not all any`), reductions (`sum amax amin norm do
 reads (`qpos qvel pos quat state index`) and random draws (`uniform normal choice`).
 `e.contact(a, b)` is true while a geom of `a` touches a geom of `b`; list geoms by name
 or as `{body: name}` for every geom in a body's subtree, and leave `b` empty for any
-other geom.
+other geom. `e.sampled_contact(a, b, slack)` instead tests sampled surface points
+against box geoms. `e.bottom(body, quat)` is the depth of a body's collision geometry
+below its frame after rotating it by `quat`, and `e.coverage(goal, pose, a, b)` is the
+fraction of planar triangles `a` at `goal` covered by triangles `b` at `pose`.
+
+Random draws use the reset seed. `dist.uniform`, `dist.normal`, and `dist.choice`
+match `e.uniform`, `e.normal`, and `e.choice`, and `dist.constant(value)` wraps a
+literal. Each draw reproduces NumPy's `default_rng([seed, draw])`, so a seed gives
+the same episode everywhere. Arrays mixing literals and expressions concatenate;
+literals are numbers, booleans, or flat arrays of them.
 
 `task.subgoal(name, expression)` declares a named sub-goal; `step`, `record_tick` and
 `evaluate` report them in `info["subgoals"]`. `task.instruction(...texts)` attaches

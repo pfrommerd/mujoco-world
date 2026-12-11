@@ -1,0 +1,11 @@
+<mujoco model="interpolated flex with folded CG equality rows">
+  <option integrator="discrete" solver="CG" iterations="4" tolerance="1e-10" gravity=".3 -.6 -9.81"/>
+  <worldbody>
+    <flexcomp name="surface" type="grid" dim="3" count="2 2 2" spacing=".1 .08 .07"
+              dof="trilinear" cellcount="1 1 1" radius=".001" mass=".05">
+      <elasticity young="1000" poisson=".1" damping=".01"/>
+      <contact contype="0" conaffinity="0"/>
+    </flexcomp>
+  </worldbody>
+  <equality><connect body1="surface_0_0_0" anchor="0 0 0"/></equality>
+</mujoco>

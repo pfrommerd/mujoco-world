@@ -426,6 +426,7 @@ fn tree(image: &mut Image, model: &Model, inertia: &ReferenceInertia) -> Vec<i32
                 .fold(0, |mask, (_, geom)| mask | geom.conaffinity) as i32,
         );
         image.pose("body_pos", "body_quat", &body.pose);
+        image.bytes("body_sameframe", &[body.inertia_frame as u8]);
         image.doubles("body_ipos", body.inertia.center.as_slice());
         let rotation = body.inertia.rotation.to_rotation_matrix();
         let principal = rotation.matrix().transpose() * body.inertia.tensor * rotation.matrix();
@@ -754,6 +755,7 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
         image.doubles("geom_rbound", &[radius]);
         image.doubles("geom_aabb", &geom_aabb(model, geom));
         image.pose("geom_pos", "geom_quat", &geom.pose);
+        image.bytes("geom_sameframe", &[geom.same_frame as u8]);
         image.doubles("geom_friction", &geom.friction);
         let Softness {
             reference,
@@ -773,7 +775,7 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
         );
         image.floats("geom_rgba", &geom.rgba);
     }
-    for site in &model.sites {
+    for (id, site) in model.sites.iter().enumerate() {
         image.int("site_type", site.shape.mujoco_type());
         image.int(
             "site_dataid",
@@ -786,6 +788,7 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
         image.int("site_matid", site.material.map_or(-1, |id| id as i32));
         image.int("site_group", site.group as i32);
         image.pose("site_pos", "site_quat", &site.pose);
+        image.bytes("site_sameframe", &[model.site_frames[id] as u8]);
         image.doubles("site_size", site.size.as_slice());
         image.floats("site_rgba", &site.rgba);
     }

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod callbacks;
+mod plugin_slots;
 
 const VERSION: c_int = 4_000_001;
 const LIMIT_TENDON_CONSTRAINT: c_int = 4;
@@ -39,6 +40,8 @@ type EmbedAssets = unsafe extern "C" fn(*const mjModel, *mut c_char, c_int) -> *
 type ModelSize = unsafe extern "C" fn(*const mjModel) -> i64;
 type SaveModel = unsafe extern "C" fn(*const mjModel, *const c_char, *mut c_void, i64);
 type LoadPluginLibrary = unsafe extern "C" fn(*const c_char);
+type FindPlugin = unsafe extern "C" fn(*const c_char, *mut c_int) -> *const c_void;
+type PluginCount = unsafe extern "C" fn() -> c_int;
 type PluginConfig = unsafe extern "C" fn(*const mjModel, c_int, *const c_char) -> *const c_char;
 type DefaultVfs = unsafe extern "C" fn(*mut MjVfs);
 type AddBuffer = unsafe extern "C" fn(*mut MjVfs, *const c_char, *const c_void, c_int) -> c_int;
@@ -85,6 +88,8 @@ pub struct Library {
     model_size: ModelSize,
     save_model: SaveModel,
     load_plugin: LoadPluginLibrary,
+    find_plugin: FindPlugin,
+    plugin_count: PluginCount,
     plugin_config: PluginConfig,
     default_vfs: DefaultVfs,
     add_buffer: AddBuffer,
@@ -182,6 +187,8 @@ impl Library {
                 model_size: load(&library, b"mj_sizeModel")?,
                 save_model: load(&library, b"mj_saveModel")?,
                 load_plugin: load(&library, b"mj_loadPluginLibrary")?,
+                find_plugin: load(&library, b"mjp_getPlugin")?,
+                plugin_count: load(&library, b"mjp_pluginCount")?,
                 plugin_config: load(&library, b"mj_getPluginConfig")?,
                 default_vfs: load(&library, b"mj_defaultVFS")?,
                 add_buffer: load(&library, b"mj_addBufferVFS")?,
@@ -221,6 +228,7 @@ impl Library {
     }
 
     pub fn load_mjb(self: &Rc<Self>, bytes: &[u8]) -> Result<Rc<Model>, String> {
+        let bytes = self.remap_plugin_slots(bytes)?;
         let size = i64::try_from(bytes.len()).map_err(|_| "MJB buffer is too large")?;
         let ptr = callbacks::shared(|| unsafe { (self.load_buffer)(bytes.as_ptr().cast(), size) });
         let ptr = NonNull::new(ptr).ok_or("Could not load MuJoCo 4.0.1 MJB")?;
@@ -1415,6 +1423,12 @@ impl Data {
     #[cfg(all(test, feature = "rust-engine"))]
     pub(crate) fn contact_count(&self) -> usize {
         self.raw().ncon as usize
+    }
+    #[cfg(all(test, feature = "rust-engine"))]
+    pub(crate) fn contact_positions(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
+        unsafe { view(self.raw().contact, self.contact_count()) }
+            .iter()
+            .map(|contact| contact.pos)
     }
     #[cfg(all(test, feature = "rust-engine"))]
     pub(crate) fn awake_tree_count(&self) -> usize {

@@ -44,12 +44,10 @@ impl Viewer {
         let camera = world
             .task
             .as_ref()
-            .map(|(task, _)| task.camera(&world.model))
-            .transpose()
-            .map_err(js_error)?
-            .flatten();
+            .and_then(|(task, _)| task.camera())
+            .map(|(_, id)| id);
         let controls = if let Some((task, _)) = &world.task {
-            task.action_controls(&world.model).map_err(js_error)?
+            task.actions().to_vec()
         } else {
             world
                 .model
@@ -61,7 +59,7 @@ impl Viewer {
         let output = world
             .task
             .as_ref()
-            .map(|(task, run)| task.inspect(&world.model, &world.data, run))
+            .map(|(task, run)| task.evaluate(&world.data, run))
             .transpose()
             .map_err(js_error)?;
         Ok(Self {
@@ -173,10 +171,12 @@ impl Viewer {
                 .tick(world.data.ctrl_mut(), world.model.timestep());
             world.data.step().map_err(js_error)?;
             if let Some((task, run)) = &mut world.task {
-                self.output = Some(
-                    task.record_tick(&world.model, &world.data, run)
-                        .map_err(js_error)?,
-                );
+                // Contacts come from the collision pass at the start of a step; refresh
+                // them for the new positions when the task reads them.
+                if task.uses_contacts() {
+                    world.data.forward().map_err(js_error)?;
+                }
+                self.output = Some(task.record_tick(&world.data, run).map_err(js_error)?);
             }
             completed += 1;
         }
@@ -190,7 +190,7 @@ impl Viewer {
             .world
             .task
             .as_ref()
-            .map(|(task, run)| task.inspect(&self.world.model, &self.world.data, run))
+            .map(|(task, run)| task.evaluate(&self.world.data, run))
             .transpose()
             .map_err(js_error)?;
         Ok(())
@@ -305,7 +305,7 @@ impl Viewer {
             .render(&world.model, &world.data, view, None, self.orbit.scale)
             .map_err(js_error)?;
         if let (Some(renderer), Some((task, _))) = (&mut self.observation, &world.task) {
-            let camera = task.camera(&world.model).map_err(js_error)?;
+            let camera = task.camera().map(|(_, id)| id);
             let view = View::make(
                 &world.model,
                 &world.data,

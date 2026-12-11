@@ -106,7 +106,7 @@ impl PythonBundle {
             assets,
             serde_json::Value::Object(world.parameters).to_string(),
             world.exports,
-            world.task.map(|task| task.to_string()),
+            world.task.map(|task| task.to_json()),
         ))
     }
 
@@ -135,6 +135,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonRepository>()?;
     module.add_class::<PythonBundle>()?;
     module.add_function(wrap_pyfunction!(pack_mjz, module)?)?;
+    module.add_class::<crate::python_task::PythonTask>()?;
 
     let store = PyModule::new(py, "_obstore")?;
     obstore::register(py, &store)?;

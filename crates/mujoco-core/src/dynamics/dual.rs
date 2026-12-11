@@ -74,7 +74,7 @@ impl Data {
             // With discrete integration, the dual pass uses the backbone
             // Delassus operator even when the primal metric includes couplings.
             let dofs: Vec<_> = (0..self.qvel.len()).collect();
-            self.factor_cg_mass(&dofs, Some(bare_mass))?;
+            self.factor_cg_mass(&dofs, Some(bare_mass), false)?;
         } else {
             self.factor.copy_from(&self.mass);
             factor(&mut self.factor)?;
@@ -86,7 +86,7 @@ impl Data {
         if let Some(bare_mass) = bare_mass
             && self.has_discrete_cg_couplings(model)
         {
-            self.solve_effective_pcg(model, bare_mass, self.candidate.clone())?;
+            self.solve_effective_pcg(model, bare_mass, self.candidate.clone(), false)?;
             for (acceleration, &unconstrained) in self.acceleration.iter_mut().zip(smooth) {
                 *acceleration += unconstrained;
             }

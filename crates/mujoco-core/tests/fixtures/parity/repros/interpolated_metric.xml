@@ -1,0 +1,14 @@
+<mujoco model="interpolated flex with one effective-metric iteration">
+  <option integrator="discrete" iterations="1"/>
+  <worldbody>
+    <body pos="0 0 2">
+      <joint type="slide" axis="0 0 1" damping="500"/>
+      <geom type="box" size=".02 .2 .2" contype="0" conaffinity="0"/>
+    </body>
+    <flexcomp name="surface" type="mesh" file="assets/tetra.obj" dim="2" dof="trilinear"
+              radius=".001" mass=".05">
+      <elasticity young="1000" poisson=".1" elastic2d="none"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>

@@ -25,7 +25,7 @@ from typing import Any, Literal
 import mujoco
 import numpy as np
 
-from .task import Task
+from . import ObservationMode, Task
 
 try:  # pragma: no cover - exercised when gymnasium is installed
     import gymnasium as _gym
@@ -38,7 +38,6 @@ except ImportError:  # pragma: no cover
     _Base = object
 
 ActionMode = Literal["absolute", "delta", "joint"]
-ObservationMode = Literal["state", "image", "both"]
 
 
 class Box:
@@ -156,19 +155,11 @@ class TaskEnv(_Base):
     def _find_arms(self) -> list[dict]:
         """Per OSC control group: action slice, joints and grip site."""
         arms = []
-        start = 0
-        for group in self.task._spec.get("controls", ()):
-            n = len(group["names"])
-            osc = group.get("osc")
-            if osc and n == 8:
-                plugin = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_PLUGIN, self.task._exports.get(osc["instance"], osc["instance"]))
-                site_name = None
-                # The OSC site is the plugin's `site` config; recover it from the initial control expression.
-                for node in group["initial"][:1]:
-                    site_name = node["args"][0]["name"] if node.get("op") == "index" else None
-                joints = [self.task._joint_slots(j)[0] for j in osc["joints"]]
-                arms.append({"slice": slice(start, start + n), "joints": joints, "site": site_name, "plugin": plugin})
-            start += n
+        for group in self.task.controls:
+            actions, osc = group["actions"], group["osc"]
+            if osc and actions.stop - actions.start == 8:
+                # `site` is the grip site the first initial control reads (the plugin's `site`).
+                arms.append({"slice": actions, "joints": osc["qpos"], "site": osc["site"], "plugin": osc["plugin"]})
         return arms
 
     def _action_space(self):
@@ -230,7 +221,7 @@ class TaskEnv(_Base):
         scratch.qpos[:] = self.data.qpos
         scratch.qpos[arm["joints"]] = q
         mujoco.mj_kinematics(self.model, scratch)
-        site = scratch.site(self.task._exports.get(arm["site"], arm["site"]))
+        site = scratch.site(arm["site"])
         quat = np.empty(4)
         mujoco.mju_mat2Quat(quat, site.xmat)
         return np.concatenate([site.xpos, quat])
@@ -250,7 +241,7 @@ class TaskEnv(_Base):
             self._seed += 1
         self.data = self.task.reset(seed=self._seed)
         self._scratch = mujoco.MjData(self.model)
-        self._command = self.data.ctrl[self.task._action_indices].copy()
+        self._command = self.data.ctrl[self.task.action_indices].copy()
         self._steps = 0
         observation = self._observe()
         if self.observation_space is None:

@@ -97,6 +97,7 @@ function refresh() {
       ["Status", task.terminated ? "Terminated" : task.truncated ? "Horizon reached" : "Active"],
     ];
     if (!task.reset_valid) fields.push(["Reset", "Separation not reached"]);
+    for (const [name, holds] of task.subgoals) fields.push([name, holds ? "Done" : "Pending"]);
     element("outcome").replaceChildren(...fields.flatMap(([name, value]) => {
       const label = document.createElement("dt");
       label.textContent = name;

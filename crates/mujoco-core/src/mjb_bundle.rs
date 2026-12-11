@@ -11,6 +11,7 @@ use crate::{
 };
 
 const HEADER: [i32; 5] = [54321, 8, SIZES.len() as i32, 4_000_001, ARRAYS.len() as i32];
+pub(crate) const PLUGIN_TEXT: &str = "mujoco_world.plugins";
 
 pub(crate) fn invalid(field: &str) -> String {
     format!("Invalid MuJoCo 4.0.1 MJB field {field}")
@@ -85,7 +86,6 @@ impl<'a> File<'a> {
         })
     }
 
-    #[cfg(feature = "rust-engine")]
     pub(crate) fn count(&self, field: &str) -> usize {
         self.sizes[field].max(0) as usize
     }

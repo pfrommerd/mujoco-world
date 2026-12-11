@@ -87,8 +87,8 @@ impl Data {
                         },
                     ));
                 }
-                if contacts.len() > MAX_CONTACTS_PER_PAIR && flex.is_rigid() {
-                    reduce_rigid_contacts(&mut contacts);
+                if contacts.len() > MAX_CONTACTS_PER_PAIR && contact_reducible(flex) {
+                    reduce_contacts(&mut contacts);
                 }
                 for &((vertex, rod), contact) in &contacts {
                     let side = flex_body_weights(flex, &[vertex], &[1.]);
@@ -156,14 +156,18 @@ fn box_plane_contacts(
 
 const MAX_CONTACTS_PER_PAIR: usize = 50;
 
-fn reduce_rigid_contacts<T>(contacts: &mut Vec<(T, Contact)>) {
+fn contact_reducible(flex: &crate::mjb::EdgeFlex) -> bool {
+    flex.is_rigid() || flex.grid.is_some()
+}
+
+fn reduce_contacts<T>(contacts: &mut Vec<(T, Contact)>) {
     // Mirror MuJoCo's farthest-point reduction, including initial seed and
     // tie order, then keep the selected contacts in their original order.
     let mut nearest = vec![f64::INFINITY; contacts.len()];
     let mut selected = vec![false; contacts.len()];
     let mut best = 0;
     for i in 1..contacts.len() {
-        if contacts[i].1.distance > contacts[best].1.distance {
+        if contacts[i].1.distance < contacts[best].1.distance {
             best = i;
         }
     }
@@ -381,8 +385,8 @@ impl Data {
                         }
                     }
                 }
-                if contacts.len() > MAX_CONTACTS_PER_PAIR && flex.is_rigid() {
-                    reduce_rigid_contacts(&mut contacts);
+                if contacts.len() > MAX_CONTACTS_PER_PAIR && contact_reducible(flex) {
+                    reduce_contacts(&mut contacts);
                 }
                 for &(element, contact) in &contacts {
                     let vertices = &flex.elements[element * stride..(element + 1) * stride];

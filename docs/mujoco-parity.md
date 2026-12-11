@@ -7,7 +7,9 @@ Each row identifies the first failed stage and records independent outcomes
 for both MJB paths. A dash means that stage did not run.
 [Fixture manifest](../crates/mujoco-core/tests/fixtures/parity/manifest.tsv) ·
 [Phase 1 results](mujoco-parity-results.tsv) ·
-[Phase 2 results](mujoco-parity-phase2-results.tsv)
+[Phase 2 results](mujoco-parity-phase2-results.tsv) ·
+[Latest full audit](mujoco-parity-followup-results.tsv) ·
+[Repository parity results](mujoco-repository-parity-results.tsv)
 
 ## Phase 1 baseline
 
@@ -71,6 +73,51 @@ The extra trajectory failures include models that Phase 1 stopped at source
 compilation. Both MJB directions passed every attempted load in this run, with
 95 successful loads each. The deadline left some stages unmeasured.
 
+## Follow-up audit
+
+| First outcome | Upstream models | Repository worlds | Reduced fixtures |
+| --- | ---: | ---: | ---: |
+| Passed all stages | 50 | 6 | 10 |
+| Trajectory mismatch | 22 | 8 | 0 |
+| Runner deadline reached before a discrepancy was recorded | 17 | 0 | 0 |
+| External plugin excluded | 12 | 0 | 0 |
+
+The follow-up audit passes all five `flex/bunny*.xml` fixtures through
+step 100 in all three trajectory paths. The discrete smooth solve for
+interpolated flexes uses the flex stiffness diagonal on standalone
+translation triples, matching the native Newton preconditioner. Contact
+reduction includes interpolated flexes and starts from the deepest contact.
+The regular core unit suite also checks the folded CG constraint
+preconditioner at a fixed iteration budget. The audit covers
+`bunny_multicell.xml`, `bunny_quadratic.xml` and
+`bunny_shell.xml` along with `bunny.xml` and `bunny_with_uv.xml`.
+
+The capsule-to-mesh narrowphase now queries the capsule segment first.
+For shallow penetration it uses the mesh vertices from the distance
+simplex to find a clipping face, then expands by the capsule radius.
+The paired contact test covers a tilted capsule that crosses a mesh face
+near its corner. In `welcome/welcome.xml` this restores six missing
+contacts at reset. Both backends report 28 contacts. The native-MJB
+trajectory still differs at reset, including deep capsule-to-mesh
+witnesses around the feet.
+
+The mesh narrowphase recovers opposing clipping faces when the penetration
+direction is oblique. It chooses the most opposed eligible pair of faces
+incident to the witnesses. At a vertex it visits incident edges in compiled
+polygon order. It compares vertex positions so duplicated render vertices
+do not hide the corresponding hull edge. A witness inside an edge identifies
+that edge for the face-angle check. If the edge fails the check, the manifold
+retains the single penetration contact. This resolved the second-step
+disagreement on Panda's link 5/hand contact and recovered the second
+milk-carton contact on step 55 of Robomimic Can.
+
+Rust now computes compiled frame selectors for MJCF geoms and sites,
+preserves them in MJBs, and uses them to resolve world poses. Robomimic
+Can's compiled geom uses its body's inertial frame. Resolving that frame
+recovers the floor contact points and reset acceleration on the native
+MJB path. The face-pair change also resolves the step 6 difference between
+the robot's link 5 and link 7 in Robomimic Can and Lift.
+
 ## Repository world playback
 
 The live compiler emitted hermetic MJBs for the three example worlds, PushT,
@@ -80,6 +127,35 @@ and advanced two finite steps. RoboCasa and all four Robomimic MJBs use
 elliptic cones. This is a playback smoke check for the repository worlds.
 The pinned corpus above measures numerical parity against native MuJoCo.
 
+The repository parity audit registers `libmujoco_world_plugins` in
+the native worker. All 14 repository worlds compile on both engines and load
+each other's hermetic MJB. Controllers, PushT, Stock, Indoor Catalog, Indoor
+Robot Smoke, and Indoor Smoke also match native simulation through step 100.
+
+The table gives the first failing checkpoint for the remaining worlds.
+
+| World | Rust from source | Rust from native MJB | Native from Rust MJB |
+| --- | ---: | ---: | ---: |
+| Panda | 0 | Pass through 100 | 0 |
+| Franka Kitchen | 0 | Pass through 100 | 0 |
+| RoboCasa | 0 | 100 | 0 |
+| Indoor | 100 | 100 | 100 |
+| Robomimic Can | 0 | Pass through 100 | 0 |
+| Robomimic Lift | 0 | Pass through 100 | 0 |
+| Robomimic Tool Hang | 0 | 0 | 0 |
+| Robomimic Transport | 0 | 0 | 0 |
+
+In Panda and Robomimic, native contact accelerations
+differ between the native source and the Rust-exported MJB. The actuator
+forces agree at reset, and disabling contacts in the native comparison
+makes their accelerations agree. Rust matches the polygon vertex sets of
+the Panda link 5, link 7, and gripper collision meshes using upstream's
+rounded normal-angle bins. Substituting the native polygon order and the
+starting vertex of each polygon in the Rust-exported MJB recovered native
+Panda's reset acceleration in the C runtime. Matching the hull compiler's
+polygon order and starting vertices remains open.
+[Repository parity results](mujoco-repository-parity-results.tsv)
+
 To repeat the core unit check with a directory of response payloads, run
 `repository_mjbs_load_and_step` with both backend features enabled and
 `MUJOCO_PARITY_WORLD_BUNDLES` set to that directory. The test uses the same
@@ -88,18 +164,17 @@ Rust MJB entry point as the viewer.
 ## Run the audit
 
 Use an official MuJoCo 4.0.1 shared library, a clean checkout of the pinned
-source, and the project Python environment. Generate the three release worlds
-from the current checkout with seed 7. Generating the two plugin-dependent
-worlds requires the repository plugin library. The audit processes then run
-with plugin registration disabled. See the [native controller build](controllers.md)
-for the plugin library used to prepare those fixtures.
+source, and the project Python environment. Generate the repository worlds from
+the live compiler with default inputs. Native workers for the repository
+worlds register the repository plugin library. The upstream workers run with
+plugin registration disabled. [Native controller build](controllers.md)
 
 ```sh
 export MUJOCO_PARITY_UPSTREAM=/tmp/mujoco-4.0.1
 export MUJOCO_PARITY_RELEASE=/tmp/mujoco-parity-release
 export MUJOCO_PARITY_RESULTS=/tmp/mujoco-parity-results.tsv
 export MUJOCO_CORE_LIBRARY="$PWD/.venv/lib/python3.14/site-packages/mujoco/libmujoco.so.4.0.1"
-unset MUJOCO_CORE_PLUGINS
+export MUJOCO_CORE_PLUGINS="$PWD/build/plugins/libmujoco_world_plugins.so"
 
 git clone --branch 4.0.1 --depth 1 --filter=blob:none --sparse \
   https://github.com/google-deepmind/mujoco.git "$MUJOCO_PARITY_UPSTREAM"
@@ -109,20 +184,35 @@ git -C "$MUJOCO_PARITY_UPSTREAM" sparse-checkout set model
 import os
 from pathlib import Path
 
-import mujoco
-from mujoco_world import AssetRepository
+from mujoco_world_web import _native
 
-assert mujoco.__version__ == "4.0.1"
 root = Path(os.environ["MUJOCO_PARITY_RELEASE"])
 root.mkdir(parents=True, exist_ok=True)
-mujoco.mj_loadPluginLibrary(str(Path("build/plugins/libmujoco_world_plugins.so").resolve()))
-repo = AssetRepository.discover()
+repo = _native.SourceRepository(Path.cwd())
 for name, entry in (
     ("stock", "@examples/world"),
     ("controllers", "@examples/controllers"),
     ("pusht", "@pusht/pusht"),
+    ("panda", "@examples/panda"),
+    ("indoor-catalog", "@indoor/catalog"),
+    ("indoor-robot-smoke", "@indoor/robot_smoke"),
+    ("indoor-smoke", "@indoor/smoke"),
+    ("indoor", "@indoor/indoor"),
+    ("kitchen", "@frankakitchen/kitchen"),
+    ("robocasa", "@robocasa/robocasa"),
+    ("robomimic-can", "@robomimic/can"),
+    ("robomimic-lift", "@robomimic/lift"),
+    ("robomimic-tool-hang", "@robomimic/tool_hang"),
+    ("robomimic-transport", "@robomimic/transport"),
 ):
-    repo.load(entry).compile(seed=7).write(root / name)
+    xml, assets, _ = repo.compile(entry)
+    world = root / name
+    world.mkdir(exist_ok=True)
+    (world / "model.xml").write_text(xml)
+    for relative, data in assets.items():
+        path = world / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
 PY
 
 cargo test --locked --release -p mujoco-core --features native-bindings \
@@ -131,6 +221,7 @@ cargo test --locked --release -p mujoco-core --features native-bindings \
 
 Set `MUJOCO_PARITY_FILTER` to a case path substring (for example,
 `repro/box_margin.xml` or `upstream/flex/bag.xml`) to reproduce one row.
+`release/` runs all repository worlds.
 `MUJOCO_PARITY_STRICT=1` makes the unit test fail after writing a report
 containing any failure. It is opt-in while this report is a baseline.
 
@@ -175,25 +266,31 @@ model data before changing the Rust solver.
 - [x] Match the native trajectories of the Rust exports for
   `humanoid/22_humanoids.xml` and `plastic/foil.xml`, and eliminate the
   native narrowphase arena failure in `flex/bunny_shell.xml`.
-- [ ] Match MuJoCo's discrete effective-metric solve on
-  `flex/bunny_multicell.xml` and `flex/bunny_quadratic.xml`. Both native
-  trajectories pass when given the Rust-exported MJB. Rust still diverges at
-  reset even with the native MJB. Compare the preconditioner and iteration
-  trace at checkpoint 0, then require both Rust paths to pass through step 100.
-- [ ] Resolve the remaining contact and constraint differences. Use
-  `welcome/welcome.xml` for the reset acceleration discrepancy and
-  `flex/bunny_shell.xml` for the step-100 trajectory difference. Compare
-  constraint rows, contact manifolds, and forces at the first divergent
-  checkpoint before changing the solver.
-- [ ] Compare the compiled flex state for `plastic/roller.xml` and
-  `plastic/torsion.xml`. In both models the native runtime also diverges
-  after loading Rust's MJB, so validate exported constitutive parameters and
-  plastic state alongside the Rust stepping path.
+- [x] Match the effective-metric preconditioner and plane contact reduction
+  on the bunny fixtures through step 100 in both backends and MJB directions.
+- [ ] Match deep foot-to-mesh contact witnesses and constraint forces in
+  `welcome/welcome.xml`.
+- [ ] Match hull polygon order and polygon starting vertices emitted by the
+  Rust compiler for Panda, Franka Kitchen, RoboCasa, and the Robomimic tasks.
+  Compare native trajectories from each compiler's MJB before changing the
+  Rust runtime.
+- [ ] Match the remaining native-MJB trajectories. Trace the first RoboCasa
+  divergence after step 10. Compare Tool Hang's object constraint rows and
+  Transport's opposing bin wall contacts at reset.
+- [ ] Trace the full Indoor scene from its last matching checkpoint to the
+  first divergent contact or constraint force. The audit first reports
+  a difference at step 100.
+- [ ] Match the exported principal inertias, inertial orientations, and
+  reference body and DOF inverse weights for `plastic/roller.xml` and
+  `plastic/torsion.xml`. The exported flex stiffness, damping, and yield
+  arrays match exactly. Substituting the four native inertia and
+  inverse-weight arrays in the Rust MJB made both native replays match
+  through their previously failing checkpoints. Rust stepping still
+  needs to match the constraint iterations.
 - [ ] Finish cases that exceed the runner deadline. Identify the stalled stage,
   then profile or reduce the corresponding fixture. Capture a result at each
   checkpoint. The deadline is an audit limit, so a timeout alone leaves parity
   undetermined.
 - [ ] Run the full corpus again after each stage is repaired. Use strict mode
   once the in-scope rows are resolved. Continue checking the crate-root API with
-  both feature configurations, and keep the native and Rust unit suites and
-  static WASM build green.
+  both feature configurations and keep the native and Rust unit suites green.

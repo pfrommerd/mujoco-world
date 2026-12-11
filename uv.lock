@@ -219,7 +219,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "gymnasium", marker = "extra == 'gym'", specifier = ">=1.0" },
-    { name = "mujoco", specifier = ">=4.0.1,<4.1" },
+    { name = "mujoco", specifier = "==4.0.1" },
     { name = "numpy" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]

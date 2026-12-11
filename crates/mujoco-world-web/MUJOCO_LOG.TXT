@@ -106,3 +106,5 @@ WARNING Thu Dec 10 18:05:44 2026: Truncated model file - ran out of data while r
 
 WARNING Thu Dec 10 18:05:44 2026: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
 
+WARNING Fri Dec 11 10:42:33 2026: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+

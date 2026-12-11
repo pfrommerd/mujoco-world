@@ -214,6 +214,7 @@ pub struct Data {
     discrete_metric: Option<DMatrix<f64>>,
     ipc: Option<ipc::IpcState>,
     discrete_diagonal: Vec<f64>,
+    discrete_backbone_diagonal: Vec<f64>,
     discrete_coupled_dofs: Vec<bool>,
     actuator_kinematics: Vec<ActuatorKinematics>,
     dof_parents: Vec<Option<usize>>,
@@ -438,6 +439,11 @@ impl Data {
                 .map(|_| ActuatorKinematics::default())
                 .collect(),
             discrete_diagonal: if model.integrator == Integrator::Discrete {
+                vec![0.; n]
+            } else {
+                Vec::new()
+            },
+            discrete_backbone_diagonal: if model.integrator == Integrator::Discrete {
                 vec![0.; n]
             } else {
                 Vec::new()
@@ -696,10 +702,15 @@ impl Data {
             self.motion[id] = motion;
         }
         for (id, geom) in model.geoms.iter().enumerate() {
-            self.geom_poses[id] = self.body_poses[geom.body] * geom.pose;
+            let local = geom
+                .same_frame
+                .local_pose(geom.pose, model.bodies[geom.body].inertial_pose());
+            self.geom_poses[id] = self.body_poses[geom.body] * local;
         }
         for (id, site) in model.sites.iter().enumerate() {
-            self.site_poses[id] = self.body_poses[site.body] * site.pose;
+            let same_frame = model.site_frames.get(id).copied().unwrap_or_default();
+            let local = same_frame.local_pose(site.pose, model.bodies[site.body].inertial_pose());
+            self.site_poses[id] = self.body_poses[site.body] * local;
         }
         if !self.view_centers.is_empty() {
             model.subtree_centers(&self.body_poses, &self.view_masses, &mut self.view_centers);
@@ -2277,11 +2288,20 @@ impl Data {
     ) -> Result<(), String> {
         let n = self.qvel.len();
         if let Some(physical_mass) = bare_mass {
+            // Interpolated flex uses the backbone preconditioner even with Newton.
+            // Its smooth acceleration is the iterate at the requested tolerance.
+            let interpolated_stretch = model.uses_interpolated_stretch();
             if model.solver != Solver::ProjectedGaussSeidel
-                && (model.solver == Solver::ConjugateGradient || model.noslip_iterations > 0)
-                && self.has_discrete_cg_couplings(model)
+                && (interpolated_stretch
+                    || ((model.solver == Solver::ConjugateGradient || model.noslip_iterations > 0)
+                        && self.has_discrete_cg_couplings(model)))
             {
-                self.solve_effective_pcg(model, physical_mass, self.smooth_force.clone())?;
+                self.solve_effective_pcg(
+                    model,
+                    physical_mass,
+                    self.smooth_force.clone(),
+                    interpolated_stretch,
+                )?;
             } else {
                 self.factor.copy_from(&self.mass);
                 factor(&mut self.factor)?;

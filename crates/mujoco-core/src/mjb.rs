@@ -11,7 +11,7 @@ use crate::{
     Camera, HeightField, JointKind, Light, LightKind, Material, Mesh, MeshAttributes, Shape, Site,
     Texture, TextureColorSpace, TextureKind,
     controllers::{Controller, PluginDefinition},
-    mjb_bundle::{File, entry, invalid},
+    mjb_bundle::{File, PLUGIN_TEXT, entry, invalid},
     mjb_layout::*,
     mjcf::view::{CameraPlacement, LightPlacement, Placement, ViewMode},
     mjcf::{
@@ -24,8 +24,8 @@ use crate::{
         ENABLE_FWDINV, ENABLE_INVDISCRETE, ENABLE_IPC, ENABLE_OVERRIDE, ENABLE_SLEEP,
         ENABLE_SPECULATIVE, Equality, EqualityKind, EqualityTargets, ExplicitPair, FluidOptions,
         GainKind, Geom, GeomFluid, Inertia, Integrator, JacobianMode, Joint, Keyframe, MeshFrame,
-        Model, Pose, SleepPolicy, Softness, Solver, SpatialWrap, Tendon, TendonPath, Transmission,
-        Vec3, Weld, body_signature, mesh_bounds, valid_dimension,
+        Model, Pose, SameFrame, SleepPolicy, Softness, Solver, SpatialWrap, Tendon, TendonPath,
+        Transmission, Vec3, Weld, body_signature, mesh_bounds, valid_dimension,
     },
     sampling::Sampling,
     scene::is_ktx_file,
@@ -43,7 +43,6 @@ pub(crate) use flex::{
 mod write;
 pub(crate) use write::write;
 
-const PLUGIN_TEXT: &str = "mujoco_world.plugins";
 const DISABLE_GRAVITY: i32 = 1 << 7;
 
 type Image<'a> = File<'a>;
@@ -159,6 +158,11 @@ impl Image<'_> {
             Translation3::from(self.doubles(pos, index)?),
             orientation,
         ))
+    }
+
+    fn same_frame(&self, field: &str, index: usize) -> Result<SameFrame, String> {
+        let [value] = entry(self.arrays[field], index, field)?;
+        SameFrame::from_code(value).ok_or_else(|| invalid(field))
     }
 
     fn option_double(&self, offset: usize) -> f64 {
@@ -536,6 +540,9 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
             }
         },
         sites,
+        site_frames: (0..image.count("nsite"))
+            .map(|id| image.same_frame("site_sameframe", id))
+            .collect::<Result<_, _>>()?,
         actuators,
         tendons,
         controllers: vec![],
@@ -1088,6 +1095,7 @@ fn read_bodies(image: &Image<'_>, joints: &[Joint]) -> Result<Vec<Body>, String>
             name: image.name("name_bodyadr", i)?,
             parent,
             pose,
+            inertia_frame: image.same_frame("body_sameframe", i)?,
             joints: body_joints,
             ancestors,
             weld,
@@ -1432,6 +1440,7 @@ fn read_geoms(
                 name: image.name("name_geomadr", i)?,
                 body,
                 pose: image.pose("geom_pos", "geom_quat", i)?,
+                same_frame: image.same_frame("geom_sameframe", i)?,
                 shape,
                 size,
                 rgba: image.floats("geom_rgba", i)?,

@@ -8,7 +8,7 @@ license = "Apache-2.0"
 [features]
 default = ["rust-engine"]
 rust-engine = ["dep:nalgebra", "dep:parry3d-f64", "dep:png", "dep:quick-xml", "dep:serde", "dep:serde_json", "dep:zip"]
-native-bindings = ["dep:libloading", "dep:nalgebra", "dep:png", "dep:quick-xml", "dep:zip"]
+native-bindings = ["dep:libloading", "dep:nalgebra", "dep:png", "dep:quick-xml", "dep:serde_json", "dep:zip"]
 
 [dependencies]
 nalgebra = { version = "0.34", optional = true, default-features = false, features = ["std"] }

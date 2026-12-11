@@ -322,7 +322,7 @@ pub(crate) fn geom_witness_at(
     })
 }
 
-struct CoreShape<'a, 'b>(&'a QueryShape<'b>);
+pub(super) struct CoreShape<'a, 'b>(pub(super) &'a QueryShape<'b>);
 
 impl SupportMap for CoreShape<'_, '_> {
     fn local_support_point(&self, direction: &Vec3) -> Point3<f64> {

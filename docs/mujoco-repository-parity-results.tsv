@@ -1,0 +1,15 @@
+group	entry	first outcome	native source	Rust source	metadata	native MJB to Rust	Rust MJB to native	Rust source trajectory	native MJB trajectory	Rust MJB trajectory	runner
+release	controllers/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	pusht/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	stock/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	panda/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[0]: native 1.039355009023e1, candidate 1.083010809774e1	pass	fail: checkpoint 0: qacc[0]: native 1.039355009023e1, candidate 1.083010809774e1	-
+release	indoor-catalog/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor-robot-smoke/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor-smoke/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[108]: native 3.549076976675e-1, candidate 3.549067936539e-1	fail: checkpoint 100: qpos[108]: native 3.549076976675e-1, candidate 3.549067936539e-1	fail: checkpoint 100: qacc[116]: native -3.085734195260e-11, candidate 1.407552864596e-7	-
+release	kitchen/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[15]: native 1.045221935981e1, candidate 1.086386802939e1	pass	fail: checkpoint 0: qacc[15]: native 1.045221935981e1, candidate 1.086386802939e1	-
+release	robocasa/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[111]: native -1.671765896468e0, candidate -1.642473901736e0	fail: checkpoint 100: qpos[107]: native 1.619993320381e0, candidate 1.619996623409e0	fail: checkpoint 0: qacc[111]: native -1.671765896468e0, candidate -1.642473901736e0	-
+release	robomimic-can/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[0]: native 2.182144900171e1, candidate 2.255946305600e1	fail: checkpoint 10: qpos[0]: native 2.024619670412e-3, candidate 1.985877203491e-3	fail: checkpoint 0: qacc[0]: native 2.182144900171e1, candidate 2.255946305600e1	-
+release	robomimic-lift/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[0]: native 1.244597043585e1, candidate 1.318353885987e1	fail: checkpoint 10: qpos[0]: native 1.142637905310e-3, candidate 1.101639242835e-3	fail: checkpoint 0: qacc[0]: native 1.244597043585e1, candidate 1.318353885987e1	-
+release	robomimic-tool-hang/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[0]: native 1.244603680434e1, candidate 1.318353884037e1	fail: checkpoint 0: qacc[9]: native -6.528272493436e1, candidate -6.593068825957e1	fail: checkpoint 0: qacc[0]: native 1.244603680434e1, candidate 1.318353884037e1	-
+release	robomimic-transport/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 0: qacc[0]: native 1.244603680434e1, candidate 1.318353884037e1	fail: checkpoint 0: qacc[18]: native -3.414732309969e1, candidate -3.414629509743e1	fail: checkpoint 0: qacc[0]: native 1.244603680434e1, candidate 1.318353884037e1	-

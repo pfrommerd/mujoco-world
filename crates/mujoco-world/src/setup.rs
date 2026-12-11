@@ -183,8 +183,6 @@ fn random(_: &JsValue, arguments: &[JsValue], context: &mut Context) -> JsResult
 const PRELUDE: &str = concat!(
     "(function () { const createScopes = ",
     include_str!("scopes.js"),
-    "; const createTask = ",
-    include_str!("task.js"),
     "; return (",
     include_str!("setup.js"),
     "); })()",
@@ -391,7 +389,8 @@ fn message(error: JsError, context: &mut Context) -> String {
 pub(crate) struct RenderedWorld {
     pub document: Node,
     pub exports: BTreeMap<String, String>,
-    pub task: Option<Value>,
+    #[serde(skip)]
+    pub task: Option<crate::task::Spec>,
 }
 
 pub(crate) fn evaluate(
@@ -443,6 +442,7 @@ pub(crate) fn evaluate(
             1,
             NativeFunction::from_copy_closure(random),
         )?;
+        crate::task::js::install(context)?;
         context.register_global_builtin_callable(
             js_string!("__model_name"),
             2,
@@ -479,8 +479,9 @@ pub(crate) fn evaluate(
             )?
             .to_json(context)?
             .ok_or_else(|| js_error("model() produced no document"))?;
-        let world = serde_json::from_value(rendered)
+        let mut world: RenderedWorld = serde_json::from_value(rendered)
             .map_err(|e| js_error(format!("Invalid MJCF tree: {e}")))?;
+        world.task = crate::task::js::take(context);
         Ok((world, parameters))
     })();
     result.map_err(|error| format!("{location}: {}", message(error, &mut context)))

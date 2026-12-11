@@ -103,6 +103,17 @@ upstream	welcome/welcome.xml	audit
 release	controllers/model.xml	audit
 release	pusht/model.xml	audit
 release	stock/model.xml	audit
+release	panda/model.xml	audit
+release	indoor-catalog/model.xml	audit
+release	indoor-robot-smoke/model.xml	audit
+release	indoor-smoke/model.xml	audit
+release	indoor/model.xml	audit
+release	kitchen/model.xml	audit
+release	robocasa/model.xml	audit
+release	robomimic-can/model.xml	audit
+release	robomimic-lift/model.xml	audit
+release	robomimic-tool-hang/model.xml	audit
+release	robomimic-transport/model.xml	audit
 repro	arm.urdf	audit
 repro	attached.xml	audit
 repro	box_margin.xml	audit

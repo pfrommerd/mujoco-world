@@ -1,7 +1,7 @@
 use super::{
     Contact, ContactInput, ContactParameters, Data, MAX_CONTACTS_PER_PAIR, Model, RodContact, Vec3,
-    capsule::capsule_capsule, convex::rounded_element_contact, flex_body_weights,
-    reduce_rigid_contacts, simplex_vertices, simplex_weights,
+    capsule::capsule_capsule, contact_reducible, convex::rounded_element_contact,
+    flex_body_weights, reduce_contacts, simplex_vertices, simplex_weights,
 };
 use crate::{
     FlexBox, Shape,
@@ -75,8 +75,11 @@ impl Data {
                         });
                     }
                 }
-                if contacts.len() > MAX_CONTACTS_PER_PAIR && first.is_rigid() && second.is_rigid() {
-                    reduce_rigid_contacts(&mut contacts);
+                if contacts.len() > MAX_CONTACTS_PER_PAIR
+                    && contact_reducible(first)
+                    && contact_reducible(second)
+                {
+                    reduce_contacts(&mut contacts);
                 }
                 let passive =
                     !model.ipc && (first.uses_passive_contact() || second.uses_passive_contact());

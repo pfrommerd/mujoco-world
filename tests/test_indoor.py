@@ -56,7 +56,7 @@ def goal_state(task):
     data.qpos[:] = task.target_qpos(data.qpos)
     data.qvel[:] = 0
     mujoco.mj_forward(task.model, data)
-    action = data.ctrl[task._action_indices].copy()
+    action = data.ctrl[task.action_indices].copy()
     info = None
     for _ in range(250):
         info = task.step(data, action)[4]
@@ -119,7 +119,7 @@ def test_robot_holds_its_pose(bundle, robot):
     data = task.reset(seed=1)
     site = task.metadata["robot"] and [s for s in (task.model.site(i).name for i in range(task.model.nsite)) if s.endswith("grip_site")][0]
     start = data.site(site).xpos.copy()
-    action = data.ctrl[task._action_indices].copy()
+    action = data.ctrl[task.action_indices].copy()
     for _ in range(300):
         task.step(data, action)
     assert np.linalg.norm(data.site(site).xpos - start) < 0.02

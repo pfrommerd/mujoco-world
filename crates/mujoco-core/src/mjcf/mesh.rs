@@ -14,6 +14,7 @@ use super::{
 use crate::{Mesh, MeshAttributes, Shape};
 
 pub(super) mod builtin;
+mod hull_polygons;
 mod limited_hull;
 
 #[cfg(all(test, feature = "native-bindings"))]
@@ -197,6 +198,10 @@ impl Compiler<'_> {
         let (center, tensor, measure) = inertia_mode
             .properties(&mesh, hull_faces.as_deref())
             .map_err(|error| format!("Mesh {name:?}: {error}"))?;
+        let collision_faces = hull_faces.or_else(|| hull_triangles(&mesh.vertices));
+        let boundaries = collision_faces
+            .as_ref()
+            .map(|faces| hull_polygons::boundaries(&mesh.vertices, faces));
         // The upstream mesh compiler resolves principal axes at float32 vertex precision.
         let axes = principal_rotation_with_tolerance(tensor, 1e-7);
         let rotation = principal_basis(axes);
@@ -210,6 +215,8 @@ impl Compiler<'_> {
             *vertex = bounds_rotation * (*vertex - center);
         }
         let (min, max) = mesh_bounds(&mesh);
+        let compiled_polygons =
+            boundaries.map(|paths| hull_polygons::with_normals(paths, &mesh.vertices));
         for vertex in &mut mesh.vertices {
             *vertex = vertex.cast::<f32>().cast();
         }
@@ -223,13 +230,11 @@ impl Compiler<'_> {
             moments_per_mass: moments / measure,
             shell: inertia_mode == MeshInertiaMode::Shell,
         });
-        let (polygons, support) = if let Some(faces) = hull_faces {
-            let support = MeshSupport::from_faces(&mesh.vertices, &faces)
-                .ok_or_else(|| format!("Invalid convex hull for mesh {name:?}"))?;
-            let polygons = support
-                .polyhedron(&mesh.vertices)
-                .map(|hull| polygons_from_hull(&hull, |id| support.vertex_ids()[id] as usize))
-                .ok_or_else(|| format!("Cannot construct convex hull for mesh {name:?}"))?;
+        let (polygons, support) = if let Some((polygons, support)) = compiled_polygons.zip(
+            collision_faces
+                .as_ref()
+                .and_then(|faces| MeshSupport::from_faces(&mesh.vertices, faces)),
+        ) {
             (polygons, Some(support))
         } else {
             let polygons = mesh_polygons(&mesh);
@@ -551,21 +556,40 @@ pub(crate) struct MeshPolygon {
     pub vertices: Vec<usize>,
 }
 
+fn vertex_key(point: &nalgebra::Point3<f64>) -> [u64; 3] {
+    [point.x, point.y, point.z].map(|value| if value == 0. { 0 } else { value.to_bits() })
+}
+
+fn hull_triangles(vertices: &[Vec3]) -> Option<Vec<[u32; 3]>> {
+    let points: Vec<_> = vertices.iter().map(|&point| point.into()).collect();
+    let ids: BTreeMap<_, _> = points
+        .iter()
+        .enumerate()
+        .map(|(id, point)| (vertex_key(point), id as u32))
+        .collect();
+    let (points, mut faces) = try_convex_hull(&points).ok()?;
+    let remap = points
+        .iter()
+        .map(|point| ids.get(&vertex_key(point)).copied())
+        .collect::<Option<Vec<_>>>()?;
+    for face in &mut faces {
+        *face = face.map(|id| remap[id as usize]);
+    }
+    Some(faces)
+}
+
 pub(crate) fn mesh_polygons(mesh: &Mesh) -> Vec<MeshPolygon> {
-    let key = |point: &nalgebra::Point3<f64>| {
-        [point.x, point.y, point.z].map(|value| if value == 0. { 0 } else { value.to_bits() })
-    };
     let mut points = Vec::new();
     let mut indices = BTreeMap::new();
     for (id, vertex) in mesh.vertices.iter().enumerate() {
         let point = vertex.cast::<f32>().cast::<f64>().into();
-        indices.insert(key(&point), id);
+        indices.insert(vertex_key(&point), id);
         points.push(point);
     }
     let Some(hull) = ConvexPolyhedron::from_convex_hull(&points) else {
         return Vec::new();
     };
-    polygons_from_hull(&hull, |id| indices[&key(&hull.points()[id])])
+    polygons_from_hull(&hull, |id| indices[&vertex_key(&hull.points()[id])])
 }
 
 fn polygons_from_hull(

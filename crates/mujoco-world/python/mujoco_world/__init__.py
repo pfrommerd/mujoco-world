@@ -10,20 +10,35 @@ from os import PathLike, fspath
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import Literal, TypeAlias, TypedDict
+from typing import Literal, Protocol, TypeAlias, TypedDict
 
 import mujoco
 import numpy as np
 
 from . import _native, obstore
 from .obstore.store import ObjectStore
-from .task import Rendering, Task
+
+Task = _native.Task
+"""A compiled task bound to a shared MuJoCo model, evaluated in Rust."""
+
+ObservationMode: TypeAlias = Literal["state", "image", "both"]
+
+
+class Rendering(Protocol):
+    """Produce an image observation from the current MuJoCo state."""
+
+    def __call__(
+        self, model: mujoco.MjModel, data: mujoco.MjData, *,
+        camera: str | None, width: int, height: int, groups: tuple[int, ...] | None,
+    ) -> np.ndarray: ...
+
 
 __all__ = [
     "AssetRepository",
     "Bundle",
     "CompiledWorld",
     "Parameter",
+    "ObservationMode",
     "Task",
     "Rendering",
     "obstore",
@@ -87,8 +102,8 @@ class CompiledWorld:
         object.__setattr__(world, "_task_model", model)
         if task is not None:
             try:
-                object.__setattr__(world, "_bound_task", Task(model, task, world.exports))
-            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                object.__setattr__(world, "_bound_task", Task(model, world._task_json, dict(world.exports)))
+            except ValueError as error:
                 raise ValueError(f"Invalid {name} task: {error}") from error
         return world
 
@@ -100,7 +115,7 @@ class CompiledWorld:
         model = self.model
         with self._task_lock:
             if self._bound_task is None:
-                task = Task(model, json.loads(self._task_json), self.exports)
+                task = Task(model, self._task_json, dict(self.exports))
                 object.__setattr__(self, "_bound_task", task)
             return self._bound_task
 

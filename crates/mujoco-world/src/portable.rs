@@ -3,21 +3,15 @@ use std::{
     io::{Cursor, Write},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::xml::Node;
+use crate::{
+    task::{Metadata, Spec, TASK_TEXT},
+    xml::Node,
+};
 
-const TASK_TEXT: &str = "mujoco_world.task";
 const PLUGIN_TEXT: &str = "mujoco_world.plugins";
-
-#[derive(Deserialize, Serialize)]
-struct Metadata {
-    version: u32,
-    task: Option<Value>,
-    parameters: Map<String, Value>,
-    exports: BTreeMap<String, String>,
-}
 
 #[derive(Serialize)]
 struct Plugin<'a> {
@@ -30,7 +24,7 @@ pub(crate) fn embed_metadata(
     module: bool,
     parameters: &mut Map<String, Value>,
     exports: &mut BTreeMap<String, String>,
-    task: &mut Option<Value>,
+    task: &mut Option<Spec>,
 ) -> Result<(), String> {
     let existing = |name| {
         root.children
@@ -60,28 +54,18 @@ pub(crate) fn embed_metadata(
     let mut additions = Vec::new();
     if let Some(data) = task_fields.first() {
         let data = data.ok_or("Missing data on mujoco_world.task custom text")?;
-        let metadata: Metadata = serde_json::from_str(data)
-            .map_err(|error| format!("Invalid mujoco_world.task metadata: {error}"))?;
-        if metadata.version != 1 {
-            return Err(format!(
-                "Unsupported mujoco_world.task version {}",
-                metadata.version
-            ));
-        }
+        let metadata = Metadata::parse(data)?;
         *parameters = metadata.parameters;
         *exports = metadata.exports;
         *task = metadata.task;
     } else {
         let metadata = Metadata {
-            version: 1,
+            version: Metadata::VERSION,
             task: task.clone(),
             parameters: parameters.clone(),
             exports: exports.clone(),
         };
-        additions.push((
-            TASK_TEXT,
-            serde_json::to_string(&metadata).map_err(|e| e.to_string())?,
-        ));
+        additions.push((TASK_TEXT, metadata.to_json()));
     }
     if plugin_fields.is_empty() {
         let mut plugins = BTreeMap::new();

@@ -1,6 +1,6 @@
 use crate::{Assets, Model, State, mjb_bundle::File, native};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::CStr,
     fs,
@@ -98,6 +98,8 @@ fn metadata(reference: &[u8], candidate: &[u8]) -> Result<(), String> {
         "nuserdata",
         "nhistory",
         "nplastic",
+        "nplugin",
+        "npluginstate",
         "nflexnode",
         "nflexvert",
         "nflexelem",
@@ -138,6 +140,23 @@ fn metadata(reference: &[u8], candidate: &[u8]) -> Result<(), String> {
                 return Err(format!("{object}[{index}] name: native {a:?}, Rust {b:?}"));
             }
         }
+    }
+    let plugin_states = |file: &File<'_>| {
+        (0..file.count("nplugin"))
+            .map(|index| {
+                Ok((
+                    name_at(file, "name_pluginadr", index)?,
+                    file.int("plugin_statenum", index)?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()
+    };
+    let expected = plugin_states(&native)?;
+    let actual = plugin_states(&rust)?;
+    if expected != actual {
+        return Err(format!(
+            "plugin states: native {expected:?}, Rust {actual:?}"
+        ));
     }
     Ok(())
 }
@@ -286,6 +305,8 @@ fn reduced_regressions_match_native() {
         "statistic_include.xml",
         "position_dampratio.xml",
         "interpolated_mesh.xml",
+        "interpolated_metric.xml",
+        "interpolated_cg.xml",
         "option_include.xml",
         "default_sections.xml",
     ] {
@@ -327,6 +348,38 @@ fn reduced_regressions_match_native() {
         };
         check().unwrap_or_else(|error| panic!("{entry}: {error}"));
     }
+}
+
+#[test]
+fn repository_plugin_binary_uses_the_native_registry() {
+    if env::var_os("MUJOCO_CORE_PLUGINS").is_none() {
+        return;
+    }
+    let library = native::Library::open_installed().unwrap();
+    let xml = br#"<mujoco>
+      <extension>
+        <plugin plugin="mujoco_world.kinematic_position">
+          <instance name="drive">
+            <config key="joints" value="slide"/>
+            <config key="outputs" value="servo"/>
+            <config key="kp" value="30"/>
+            <config key="kv" value="5"/>
+          </instance>
+        </plugin>
+      </extension>
+      <worldbody><body><joint name="slide" type="slide"/><geom size=".1"/></body></worldbody>
+      <actuator><plugin name="servo" instance="drive" joint="slide"/></actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let reference = library.load_bundle("drive.xml", xml, &assets).unwrap();
+    let rust = Model::from_bytes("drive.xml", xml, &assets).unwrap();
+    let mut binary = rust.to_hermetic_mjb().unwrap();
+    let field = File::read(&binary).unwrap().arrays["plugin"];
+    let offset = field.as_ptr() as usize - binary.as_ptr() as usize;
+    // A valid repository payload can come from a registry with a different slot layout.
+    binary[offset..offset + 4].copy_from_slice(&1000_i32.to_le_bytes());
+    let transferred = library.load_mjb(&binary).unwrap();
+    trajectory(&reference, transferred.make_data().unwrap()).unwrap();
 }
 
 #[test]
@@ -400,10 +453,11 @@ fn audit_case() {
     };
     let native = match native {
         Err(error)
-            if error.lines().any(|line| {
-                line.split_once("plugin ")
-                    .is_some_and(|(_, tail)| tail.contains("not found"))
-            }) =>
+            if group == "upstream"
+                && error.lines().any(|line| {
+                    line.split_once("plugin ")
+                        .is_some_and(|(_, tail)| tail.contains("not found"))
+                }) =>
         {
             event(0, &format!("plugin excluded: {error}"));
             return;
@@ -411,7 +465,8 @@ fn audit_case() {
         result => record(0, result),
     };
     let native_mjb = native.as_ref().map(|model| model.to_hermetic_mjb());
-    if let Some(Ok(mjb)) = &native_mjb
+    if group == "upstream"
+        && let Some(Ok(mjb)) = &native_mjb
         && File::read(mjb).is_ok_and(|file| file.count("nplugin") > 0)
     {
         event(
@@ -460,7 +515,8 @@ fn run_case(
     // Files allow the controller to enforce the deadline even if native warnings fill a pipe.
     let stdout = directory.join("stdout");
     let stderr = directory.join("stderr");
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args([
             "--ignored",
             "--exact",
@@ -469,12 +525,13 @@ fn run_case(
         ])
         .env("MUJOCO_PARITY_CASE", format!("{group}/{entry}"))
         .env("MUJOCO_PARITY_CASE_ROOT", fixture_root)
-        .env_remove("MUJOCO_CORE_PLUGINS")
         .current_dir(directory)
         .stdout(fs::File::create(&stdout).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(fs::File::create(&stderr).unwrap());
+    if group != "release" {
+        command.env_remove("MUJOCO_CORE_PLUGINS");
+    }
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let timed_out = loop {
         if child.try_wait().unwrap().is_some() {
@@ -515,10 +572,6 @@ fn run_case(
 #[test]
 #[ignore = "requires the pinned MuJoCo model checkout and generated release fixtures"]
 fn audit_corpus() {
-    assert!(
-        env::var_os("MUJOCO_CORE_PLUGINS").is_none(),
-        "unset MUJOCO_CORE_PLUGINS"
-    );
     assert!(
         env::var_os("MUJOCO_CORE_LIBRARY").is_some_and(|path| Path::new(&path).is_absolute()),
         "set MUJOCO_CORE_LIBRARY to the absolute path to MuJoCo 4.0.1"
@@ -595,6 +648,12 @@ fn audit_corpus() {
         .filter(|(group, entry, _)| format!("{group}/{entry}").contains(&selection))
         .collect();
     assert!(!entries.is_empty(), "no matching fixture");
+    if entries.iter().any(|(group, _, _)| *group == "release") {
+        assert!(
+            env::var_os("MUJOCO_CORE_PLUGINS").is_some_and(|path| Path::new(&path).is_absolute()),
+            "set MUJOCO_CORE_PLUGINS to the absolute path to the repository plugin library"
+        );
+    }
     let timestamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let work = env::temp_dir().join(format!("mujoco-parity-{}-{timestamp}", std::process::id()));
     fs::create_dir(&work).unwrap();

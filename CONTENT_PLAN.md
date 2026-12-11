@@ -342,7 +342,7 @@ Implemented in `content/indoor/` (usage in [content/indoor/README.md](content/in
 
 | Plan item | Where |
 | --- | --- |
-| Runtime prerequisites (§3.12): `or`/`any`/`maximum`/`sqrt`/`exp`/reductions, `e.contact`, `task.instruction`/`subgoal`/`meta`, typed `mjcf` declarations, bundles that transform once at load and cache files across compiles | `crates/mujoco-world/src/{task.js,setup.rs,lib.rs,mirror.rs}`, `python/mujoco_world/task.py` |
+| Runtime prerequisites (§3.12): `or`/`any`/`maximum`/`sqrt`/`exp`/reductions, `e.contact`, `task.instruction`/`subgoal`/`meta`, typed `mjcf` declarations, bundles that transform once at load and cache files across compiles | `crates/mujoco-world/src/task/` (one Rust task model and evaluator for Python and the browser), `crates/mujoco-world/src/{setup.rs,mirror.rs}` |
 | Gymnasium-style wrapper (absolute, delta-EEF and joint action modes, action repeat, default renderer) and compiled-world cache (MJB) | `python/mujoco_world/{env.py,cache.py}` |
 | Generation stages and SceneSpec (§3), affordance interface (§3.2) | `scene.tsx`, `lib/fixture.ts`, `lib/part.tsx` (summary in the model's `indoor.scene` text) |
 | Floorplans (§3.3), furnishing (§3.4) | `plan/`, `arch/`, `place/` |
@@ -377,3 +377,8 @@ Departures from the plan, decided during implementation:
 * Fixed bases are incompatible with room- and house-scale tasks (§3.11), and a fixed arm
   that cannot reach a station task in a particular home gets an explicit "out of reach"
   error instead of a world.
+* The task DSL is one Rust model (`mujoco_world::task`) rather than a JavaScript builder
+  with separate Python and browser interpreters (§3.12 item 1). TSX builds the typed
+  program through native `task`/`e`/`dist` bindings, its serde JSON is the custom-text
+  format, and the same evaluator runs in the browser and, over borrowed `MjData`, in
+  Python, so the browser supports every op, sub-goals, instructions and metadata.
