@@ -53,18 +53,9 @@ impl Viewer {
         } else {
             world
                 .model
-                .actuator_names()
+                .control_names()
                 .enumerate()
-                .map(|(i, name)| {
-                    (
-                        if name.is_empty() {
-                            format!("Actuator {}", i + 1)
-                        } else {
-                            name.into()
-                        },
-                        i,
-                    )
-                })
+                .map(|(i, name)| (name, i))
                 .collect()
         };
         let output = world
@@ -256,23 +247,28 @@ impl Viewer {
         true
     }
 
-    pub fn move_drag(&mut self, x: f64, y: f64) {
+    pub fn move_drag(&mut self, x: f64, y: f64) -> Result<bool, JsValue> {
         let Some((point, normal)) = self.drag_plane else {
-            return;
+            return Ok(false);
         };
         let Some((origin, direction)) = self.view().ray(x, y) else {
-            return;
+            return Ok(false);
         };
         let denominator = normal.dot(&direction);
         if denominator.abs() < 1e-9 {
-            return;
+            return Ok(false);
         }
         let distance = normal.dot(&(point - origin)) / denominator;
         if distance > 0.
             && let Some(drag) = &mut self.world.data.drag
         {
             drag.target = origin + direction * distance;
+            if self.world.model.body_mocap_id(drag.body).is_some() {
+                self.world.data.forward().map_err(js_error)?;
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
 
     pub fn end_drag(&mut self) {

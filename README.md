@@ -55,7 +55,11 @@ Rust port of MuJoCo 4.0.1 in WASM and renders through WebGPU. See the
 ## Benchmark content
 
 The [content guide](content/README.md) covers PushT, Robomimic, RoboCasa,
-Franka Kitchen, and the shared Panda model.
+Franka Kitchen, and the shared Panda model. The
+[indoor benchmark](content/indoor/README.md) generates homes and offices
+procedurally, with 300 manipulation tasks and 18 pluggable robot embodiments;
+`mujoco_world.env` wraps any task as a Gymnasium-style environment, and
+`mujoco_world.cache` keeps compiled worlds on disk.
 
 ## Optional controller plugins
 

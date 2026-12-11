@@ -1,0 +1,9 @@
+<mujoco model="position servo damping ratio">
+  <worldbody>
+    <body>
+      <joint name="axis" type="slide" axis="1 0 0"/>
+      <geom size=".1" mass="2"/>
+    </body>
+  </worldbody>
+  <actuator><position joint="axis" kp="600" dampratio="1"/></actuator>
+</mujoco>

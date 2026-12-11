@@ -1,0 +1,29 @@
+<robot name="reference arm">
+  <mujoco><compiler strippath="false" discardvisual="false"/><option gravity="0 0 -3"/></mujoco>
+  <material name="red"><color rgba=".9 .1 .2 1"/></material>
+  <link name="base"/>
+  <link name="driver">
+    <inertial><origin xyz=".1 0 0" rpy=".05 .14 -.2"/><mass value="1.4"/>
+      <inertia ixx=".20" iyy=".22" izz=".30" ixy=".02" ixz="0" iyz=".01"/></inertial>
+    <visual name="skin"><geometry><mesh filename="assets/tetra.obj" scale="1 1 2"/></geometry><material name="red"/></visual>
+    <collision name="arm"><geometry><box size=".15 .3 .12"/></geometry></collision>
+  </link>
+  <link name="tip">
+    <collision name="tip collider"><origin xyz=".02 .01 0"/><geometry><capsule radius=".05" length=".15"/></geometry></collision>
+  </link>
+  <link name="follower">
+    <inertial><mass value=".8"/><inertia ixx=".07" iyy=".08" izz=".09" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision name="lead screw"><geometry><cylinder radius=".08" length=".24"/></geometry></collision>
+  </link>
+  <joint name="sweep" type="revolute">
+    <parent link="base"/><child link="driver"/><origin xyz="0 0 1" rpy=".12 -.2 .25"/>
+    <axis xyz="0 1 0"/><dynamics damping=".04"/><limit lower="-1" upper="1" effort="3" velocity="4"/>
+  </joint>
+  <joint name="weld tip" type="fixed">
+    <parent link="driver"/><child link="tip"/><origin xyz=".3 0 0" rpy=".2 .1 .05"/>
+  </joint>
+  <joint name="follow" type="prismatic">
+    <parent link="base"/><child link="follower"/><origin xyz="1 0 1"/><axis xyz="0 1 0"/>
+    <mimic joint="sweep" multiplier="1.4" offset=".025"/>
+  </joint>
+</robot>

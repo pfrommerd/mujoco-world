@@ -1,0 +1,10 @@
+<mujoco model="compiler options across an include">
+  <include file="compiler_section.inc"/>
+  <compiler autolimits="true"/>
+  <worldbody>
+    <body>
+      <joint name="hinge" range="-1 1"/>
+      <geom size=".1"/>
+    </body>
+  </worldbody>
+</mujoco>

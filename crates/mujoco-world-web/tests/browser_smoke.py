@@ -264,7 +264,436 @@ def run(fixtures, temporary):
     export(binary, temporary / "mixed-joints-mjb")
     export(urdf / "arm.urdf", temporary / "urdf-mjb")
     export(urdf / "arm.urdf", temporary / "urdf-mjz", format="mjz")
+    for strip_path in ("true", "false"):
+        source = fixtures / "urdf-meshes" / f"strip-{strip_path}.urdf"
+        target = temporary / f"urdf-meshes-{strip_path}"
+        export(source, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(source.with_suffix(".mjb")))
+        assert [compiled.mesh(i).name for i in range(compiled.nmesh)] == [
+            upstream.mesh(i).name for i in range(upstream.nmesh)
+        ]
+        assert compiled.geom_dataid.tolist() == upstream.geom_dataid.tolist()
+    for integrator in ("Euler", "RK4", "implicitfast"):
+        source = fixtures / "mocap" / f"{integrator}.xml"
+        bundle = temporary / f"mocap-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(source, bundle / "model.xml")
+        target = temporary / f"mocap-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(source.with_suffix(".mjb")))
+        assert compiled.nmocap == upstream.nmocap == 2
+        for field in ("body_mocapid", "body_parentid", "body_weldid"):
+            assert getattr(compiled, field).tolist() == getattr(upstream, field).tolist(), (integrator, field)
+        for field in ("key_mpos", "key_mquat"):
+            assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-12, (integrator, field)
+        data = mujoco.MjData(compiled)
+        mujoco.mj_resetDataKeyframe(compiled, data, 1)
+        for _ in range(9):
+            mujoco.mj_step(compiled, data)
+        samples = json.loads(source.with_suffix(".json").read_text())["samples"]
+        checkpoint = next(item for item in samples if item["tick"] == 9)
+        assert max(abs(data.qpos - checkpoint["qpos"])) < 1e-8
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-8
+    for case in ("degrees", "radians", "scaled"):
+        source = fixtures / "rigid-frames" / f"{case}.xml"
+        bundle = temporary / f"rigid-frames-source-{case}"
+        bundle.mkdir()
+        shutil.copyfile(source, bundle / "model.xml")
+        target = temporary / f"rigid-frames-{case}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(source.with_suffix(".mjb")))
+        for field in (
+            "qpos0", "body_pos", "body_quat", "body_ipos", "body_iquat", "body_mass", "body_inertia",
+            "jnt_pos", "jnt_axis", "dof_damping", "geom_pos", "geom_quat", "geom_size",
+            "site_pos", "site_quat", "site_size", "cam_pos", "cam_quat", "light_pos", "light_dir",
+            "actuator_gainprm", "actuator_biasprm", "actuator_ctrlrange", "light_range",
+        ):
+            actual, expected = getattr(compiled, field), getattr(upstream, field)
+            if field.endswith("quat"):
+                error = max(min(max(abs(a - b)), max(abs(a + b))) for a, b in zip(actual, expected))
+            else:
+                error = max(abs(actual - expected).ravel())
+            assert error < 1e-9, (case, field, error)
+        data = mujoco.MjData(compiled)
+        reference = json.loads(source.with_suffix(".json").read_text())
+        data.qpos[:] = reference["state"]["qpos"]
+        data.qvel[:] = reference["state"]["qvel"]
+        data.ctrl[:] = reference["state"]["ctrl"]
+        for _ in range(30):
+            mujoco.mj_step(compiled, data)
+        sample = reference["samples"][-1]
+        assert max(abs(data.qpos - sample["qpos"])) < 1e-8
+        assert max(abs(data.qvel - sample["qvel"])) < 1e-8
+
+    source = fixtures / "rigid-frames" / "anisotropic.xml"
+    bundle = temporary / "anisotropic-source"
+    bundle.mkdir()
+    shutil.copyfile(source, bundle / "model.xml")
+    target = temporary / "anisotropic"
+    export(bundle, target)
+    compiled = mujoco.MjModel.from_binary_path(str(target / "world/model.mjb"))
+    upstream = mujoco.MjModel.from_binary_path(str(source.with_suffix(".mjb")))
+    for field in ("geom_size", "site_size", "body_ipos", "body_mass", "body_inertia", "key_qpos", "key_ctrl"):
+        assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-9, field
+
+    references = fixtures / "frame-references"
+    export(references, temporary / "frame-references")
+    compiled = mujoco.MjModel.from_binary_path(str(temporary / "frame-references/world/model.mjb"))
+    upstream = mujoco.MjModel.from_binary_path(str(references / "upstream.mjb"))
+    for field in (
+        "wrap_prm", "tendon_range", "tendon_actfrcrange", "tendon_lengthspring", "tendon_stiffness",
+        "tendon_stiffnesspoly", "tendon_damping", "tendon_dampingpoly", "tendon_armature",
+        "tendon_frictionloss", "tendon_margin", "tendon_solimp_lim",
+        "tendon_solimp_fri", "tendon_width", "actuator_gainprm", "actuator_biasprm", "actuator_ctrlrange",
+        "actuator_gear", "eq_data", "eq_solimp", "pair_friction", "pair_margin", "pair_gap", "pair_solimp",
+    ):
+        assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-8, field
+
+    for fuse in ("false", "true"):
+        source = fixtures / "view-tracking" / f"fuse-{fuse}.xml"
+        bundle = temporary / f"view-tracking-source-{fuse}"
+        bundle.mkdir()
+        shutil.copyfile(source, bundle / "model.xml")
+        target = temporary / f"view-tracking-{fuse}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(source.with_suffix(".mjb")))
+        for field in ("cam_mode", "cam_bodyid", "cam_targetbodyid", "light_mode", "light_bodyid",
+                      "light_targetbodyid", "light_type", "light_active", "light_castshadow"):
+            assert getattr(compiled, field).tolist() == getattr(upstream, field).tolist(), (fuse, field)
+        for field in ("cam_pos0", "cam_poscom0", "cam_mat0", "light_pos0", "light_poscom0", "light_dir0"):
+            assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-10, (fuse, field)
+        data = mujoco.MjData(compiled)
+        mujoco.mj_resetDataKeyframe(compiled, data, 0)
+        mujoco.mj_forward(compiled, data)
+        sample = json.loads(source.with_suffix(".json").read_text())[1]
+        for field, values in (
+            ("camera_positions", data.cam_xpos),
+            ("camera_rotations", data.cam_xmat),
+            ("light_positions", data.light_xpos[compiled.light_active]),
+            ("light_directions", data.light_xdir[compiled.light_active]),
+        ):
+            assert max(abs(values - sample[field]).ravel()) < 1e-10, (fuse, field)
+
+    aiming = temporary / "aiming-source"
+    aiming.mkdir()
+    (aiming / "model.xml").write_text("""<mujoco model="aiming camera and light">
+      <worldbody>
+        <camera name="Tracking camera" mode="targetbody" target="subject" pos="0 -2 .5" fovy="30"/>
+        <light type="directional" mode="targetbody" target="subject"
+          pos="0 -1 1.2" dir="0 -1 1" diffuse="1 1 1"/>
+        <body name="subject" pos=".34 0 .18">
+          <geom type="sphere" size=".19" rgba=".9 .04 .035 1"/>
+        </body>
+      </worldbody>
+    </mujoco>""")
+    export(aiming, temporary / "aiming")
+    spatial_equalities = fixtures / "spatial-equalities"
+    for case in ("body-connect", "site-connect", "body-weld", "relative-weld", "site-weld", "disabled", "inactive"):
+        bundle = temporary / f"equality-source-{case}"
+        bundle.mkdir()
+        shutil.copyfile(spatial_equalities / f"{case}.xml", bundle / "model.xml")
+        target = temporary / f"equality-{case}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(spatial_equalities / f"{case}.mjb"))
+        for field in ("eq_type", "eq_objtype", "eq_obj1id", "eq_obj2id", "eq_active0"):
+            assert getattr(compiled, field).tolist() == getattr(upstream, field).tolist(), (case, field)
+        assert compiled.opt.disableflags == upstream.opt.disableflags
+        assert compiled.nemax == upstream.nemax
+        for field in ("eq_data", "eq_solref", "eq_solimp"):
+            assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-12, (case, field)
+        data = mujoco.MjData(compiled)
+        mujoco.mj_resetDataKeyframe(compiled, data, 0)
+        for _ in range(16):
+            mujoco.mj_step(compiled, data)
+        samples = json.loads((spatial_equalities / f"{case}.json").read_text())
+        checkpoint = next(item for item in samples if item["tick"] == 16)
+        assert max(abs(data.qpos - checkpoint["qpos"])) < 1e-8
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-8
+    orientation_actuators = fixtures / "orientation-actuators"
+    for integrator in ("Euler", "RK4", "implicitfast"):
+        bundle = temporary / f"orientation-actuators-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(orientation_actuators / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"orientation-actuators-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(orientation_actuators / f"{integrator}.mjb"))
+        for field in (
+            "actuator_trntype", "actuator_trnid", "actuator_ctrladr", "actuator_ctrlnum",
+            "actuator_ctrlspec", "actuator_outadr", "actuator_outnum", "actuator_gear",
+            "actuator_lengthrange", "sensor_dim", "sensor_adr",
+        ):
+            assert getattr(compiled, field).tolist() == getattr(upstream, field).tolist(), field
+        assert compiled.nJmom == upstream.nJmom
+        for field in ("actuator_acc0", "actuator_length0", "actuator_biasprm"):
+            assert max(abs(getattr(compiled, field) - getattr(upstream, field)).ravel()) < 1e-10, field
+        data = mujoco.MjData(compiled)
+        mujoco.mj_resetDataKeyframe(compiled, data, 0)
+        for _ in range(15):
+            mujoco.mj_step(compiled, data)
+        reference = json.loads((orientation_actuators / f"{integrator}.json").read_text())
+        checkpoint = next(point for point in reference if point["tick"] == 15)
+        assert max(abs(data.qpos - checkpoint["qpos"])) < 1e-8
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-8
+    site_actuators = fixtures / "site-actuators"
+    for integrator in ("Euler", "RK4", "implicitfast"):
+        bundle = temporary / f"site-actuators-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(site_actuators / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"site-actuators-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(site_actuators / f"{integrator}.mjb"))
+        for field in ("actuator_trntype", "actuator_trnid", "actuator_cranklength", "actuator_gear"):
+            assert getattr(model, field).tolist() == getattr(upstream, field).tolist(), field
+        assert model.nJmom == upstream.nJmom
+        assert max(abs(model.actuator_acc0 - upstream.actuator_acc0)) < 1e-10
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        for _ in range(13):
+            mujoco.mj_step(model, data)
+        reference = json.loads((site_actuators / f"{integrator}.json").read_text())
+        checkpoint = next(point for point in reference if point["tick"] == 13)
+        assert max(abs(data.qpos - checkpoint["qpos"])) < 1e-8
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-8
+    joint_actuators = fixtures / "joint-actuators"
+    for integrator in ("Euler", "RK4", "implicitfast"):
+        bundle = temporary / f"joint-actuators-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(joint_actuators / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"joint-actuators-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        upstream = mujoco.MjModel.from_binary_path(str(joint_actuators / f"{integrator}.mjb"))
+        for field in ("actuator_trntype", "actuator_gear", "body_simple", "dof_simplenum", "M_colind"):
+            assert getattr(model, field).tolist() == getattr(upstream, field).tolist(), field
+        assert max(abs(model.dof_M0 - upstream.dof_M0)) < 1e-10
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        for _ in range(15):
+            mujoco.mj_step(model, data)
+        reference = json.loads((joint_actuators / f"{integrator}.json").read_text())
+        checkpoint = next(point for point in reference if point["tick"] == 15)
+        assert max(abs(data.qpos - checkpoint["qpos"])) < 1e-8
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-8
+    actuator_cases = ("Euler", "RK4", "implicitfast", "Euler-scaled", "RK4-scaled", "implicitfast-scaled", "anisotropic")
+
+    def check_actuator_export(model, path):
+        upstream = mujoco.MjModel.from_binary_path(str(path))
+        for field in (
+            "actuator_gainprm", "actuator_biasprm", "actuator_dynprm", "actuator_ctrlrange",
+            "actuator_actrange", "actuator_forcerange", "actuator_damping", "actuator_dampingpoly",
+            "actuator_armature", "key_act", "key_ctrl",
+        ):
+            assert max(abs(getattr(model, field) - getattr(upstream, field)).ravel()) < 1e-9, (path, field)
+
+    dc = fixtures / "dcmotor"
+    for integrator in actuator_cases:
+        bundle = temporary / f"dcmotor-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(dc / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"dcmotor-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        check_actuator_export(model, dc / f"{integrator}.mjb")
+        assert model.actuator_ctrlnum.tolist() == [4, 0, 1, 1, 1]
+        assert model.actuator_actnum.tolist() == [5, 0, 1, 0, 0]
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        for _ in range(16):
+            mujoco.mj_step(model, data)
+        reference = json.loads((dc / f"{integrator}.json").read_text())
+        checkpoint = next(point for point in reference if point["tick"] == 16)
+        assert max(abs(data.act - checkpoint["act"])) < 1e-9
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-9
+    pid = fixtures / "pid"
+    for integrator in actuator_cases:
+        bundle = temporary / f"pid-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(pid / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"pid-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        check_actuator_export(model, pid / f"{integrator}.mjb")
+        assert model.actuator_ctrlnum.tolist() == [3, 2, 2, 1, 1]
+        assert model.actuator_actnum.tolist() == [2, 0, 1, 0, 0]
+        expected = json.loads((pid / f"{integrator}.json").read_text())
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        for _ in range(19):
+            mujoco.mj_step(model, data)
+        checkpoint = next(point for point in expected if point["tick"] == 19)
+        assert max(abs(data.act - checkpoint["act"])) < 1e-10
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-9
+    muscles = fixtures / "muscles"
+    for name in ("explicit", "limited", "automatic"):
+        bundle = temporary / f"muscles-source-{name}"
+        bundle.mkdir()
+        shutil.copyfile(muscles / f"{name}.xml", bundle / "model.xml")
+        target = temporary / f"muscles-{name}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        expected = json.loads((muscles / f"{name}.json").read_text())
+        for actual, wanted in zip(model.actuator_lengthrange, expected["ranges"], strict=True):
+            assert max(abs(a - b) for a, b in zip(actual, wanted, strict=True)) < 1e-8
+        assert max(abs(model.actuator_acc0 - expected["acceleration"])) < 1e-10
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        mujoco.mj_forward(model, data)
+        checkpoint = expected["checkpoints"][0]
+        assert max(abs(data.qacc - checkpoint["qacc"])) < 1e-8
+        assert max(abs(data.sensordata - checkpoint["sensors"])) < 1e-8
+    activation = fixtures / "activation"
+    for integrator in ("Euler", "RK4", "implicitfast"):
+        bundle = temporary / f"activation-source-{integrator}"
+        bundle.mkdir()
+        shutil.copyfile(activation / f"{integrator}.xml", bundle / "model.xml")
+        target = temporary / f"activation-{integrator}"
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        expected = json.loads((activation / f"{integrator}.json").read_text())
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, 0)
+        for _ in range(20):
+            mujoco.mj_step(model, data)
+        checkpoint = next(point for point in expected if point["tick"] == 20)
+        assert max(abs(data.act - checkpoint["act"])) < 1e-10
+        assert max(abs(data.qvel - checkpoint["qvel"])) < 1e-9
+    gravity = fixtures / "gravity"
+    for entry in ("compensation.xml", "unpowered.xml", "negative.xml", "disabled.urdf"):
+        source = gravity / entry
+        target = temporary / f"gravity-{source.stem}"
+        bundle = source
+        if source.suffix == ".xml":
+            bundle = temporary / f"gravity-source-{source.stem}"
+            bundle.mkdir()
+            shutil.copyfile(source, bundle / "model.xml")
+        export(bundle, target)
+        world = target / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        model = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        expected = json.loads(source.with_suffix(".json").read_text())
+        assert model.opt.gravity.tolist() == expected["gravity"]
+        assert model.opt.disableflags == expected["disableflags"]
+        assert model.body_gravcomp.tolist() == expected["body_gravcomp"]
+        assert model.jnt_actgravcomp.tolist() == expected["jnt_actgravcomp"]
+        assert model.ngravcomp == expected["ngravcomp"]
+        assert model.flg_gravcomp == expected["flg_gravcomp"]
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        for a, b in zip(data.qacc, expected["checkpoints"][0]["qacc"], strict=True):
+            assert abs(a - b) < 1e-7, (entry, a, b)
+    urdf_inertia = fixtures / "urdf-inertia"
+    for name in ("bounded", "welded", "balanced"):
+        export(urdf_inertia / f"{name}.urdf", temporary / name)
+        binaries = temporary / name / "world"
+        assert {file.name for file in binaries.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(binaries / "model.mjb"))
+        reference = json.loads((urdf_inertia / f"{name}.json").read_text())
+        assert [compiled.body(i).name for i in range(compiled.nbody)] == reference["names"]
+        rotation = mujoco.MjData(compiled).xmat[0].copy()
+        for i, (mass, center, expected_tensor) in enumerate(zip(
+            reference["masses"], reference["centers"], reference["tensors"], strict=True
+        )):
+            assert abs(compiled.body_mass[i] - mass) < 1e-10
+            assert max(abs(compiled.body_ipos[i] - center)) < 1e-10
+            mujoco.mju_quat2Mat(rotation, compiled.body_iquat[i])
+            matrix = rotation.reshape(3, 3)
+            tensor = ((matrix * compiled.body_inertia[i]) @ matrix.T).ravel()
+            assert max(abs(tensor - expected_tensor)) < 1e-10
+    free_alignment = fixtures / "free-alignment"
+    aligned_source = temporary / "aligned-source"
+    aligned_source.mkdir()
+    shutil.copyfile(free_alignment / "aligned.xml", aligned_source / "model.xml")
+    for name, source in (("aligned", aligned_source), ("floating", free_alignment / "floating.urdf")):
+        export(source, temporary / name)
+        world = temporary / name / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        reference = json.loads((free_alignment / f"{name}.json").read_text())
+        assert max(abs(compiled.qpos0 - reference["default"])) < 1e-9
+        assert compiled.jnt_group.tolist() == reference["joint_groups"]
+        data = mujoco.MjData(compiled)
+        mujoco.mj_forward(compiled, data)
+        for (name, positions, orientations) in (
+            ("geom", data.geom_xpos, data.geom_xmat),
+            ("site", data.site_xpos, data.site_xmat),
+            ("camera", data.cam_xpos, data.cam_xmat),
+            ("light", data.light_xpos, data.light_xdir),
+        ):
+            for actual, expected in zip((positions, orientations), reference["frames"][name], strict=True):
+                assert all(abs(a - b) < 1e-8 for a, b in zip(actual.ravel(), expected, strict=True)), name
+        assert compiled.nkey == len(reference["keys"])
+        for index, key in enumerate(reference["keys"]):
+            assert compiled.key(index).name == key["name"]
+            mujoco.mj_resetDataKeyframe(compiled, data, index)
+            assert abs(data.time - key["time"]) < 1e-9
+            assert max(abs(data.qpos - key["qpos"])) < 1e-9
+            assert max(abs(data.qvel - key["qvel"])) < 1e-9
+    for name in ("limited", "full", "small"):
+        export(fixtures / "mesh-hulls" / f"{name}.mjb", temporary / f"{name}-hull")
+    mesh_inertia = fixtures / "mesh-inertia"
+    fitted_source = temporary / "fitted-source"
+    fitted_source.mkdir()
+    shutil.copyfile(mesh_inertia / "fits.xml", fitted_source / "model.xml")
+    shutil.copytree(mesh_inertia / "assets", fitted_source / "assets")
+    for name, source, entry in (
+        ("mesh-inertia", mesh_inertia, "model"),
+        ("mesh-fitting", fitted_source, "fits"),
+        ("concave-urdf", mesh_inertia / "concave.urdf", "concave"),
+    ):
+        export(source, temporary / name)
+        world = temporary / name / "world"
+        assert {file.name for file in world.iterdir()} == {"model.mjb"}
+        compiled = mujoco.MjModel.from_binary_path(str(world / "model.mjb"))
+        reference = json.loads((mesh_inertia / f"{entry}.json").read_text())
+        for array, expected in (
+            (compiled.body_mass, reference["mass"]),
+            (compiled.body_inertia, reference["inertia"]),
+            (compiled.mesh_pos, reference["geometry"]["offset"]),
+            (compiled.mesh_scale, reference["geometry"]["scale"]),
+            (compiled.geom_aabb, reference["geometry"]["aabb"]),
+            (compiled.geom_rbound, reference["geometry"]["rbound"]),
+        ):
+            assert all(abs(a - b) < 1e-8 for a, b in zip(array.ravel(), expected, strict=True)), name
     export(fixtures / "sensors", temporary / "sensors")
+    textures = fixtures / "textures"
+    export(textures, temporary / "textures")
+    texture_world = temporary / "textures/world"
+    assert {path.name for path in texture_world.iterdir()} == {"model.mjb"}
+    compiled = mujoco.MjModel.from_binary_path(str(texture_world / "model.mjb"))
+    reference = json.loads((textures / "reference.json").read_text())
+    assert compiled.mat_texid.tolist() == reference["material_textures"]
+    assert compiled.tex_data.tolist() == [byte for texture in reference["textures"] for byte in texture["pixels"]]
     mesh_assets = fixtures / "mesh-assets"
     export(mesh_assets, temporary / "mesh-assets")
     mesh_world = temporary / "mesh-assets/world"
@@ -334,6 +763,21 @@ def run(fixtures, temporary):
     export(tendon_source, temporary / "tendons")
     export(fixtures / "spatial-tendons", temporary / "spatial-tendons")
     terrain = fixtures / "terrain"
+    scaled = fixtures / "scaled-assets"
+    export(scaled, temporary / "scaled-assets")
+    scaled_world = temporary / "scaled-assets/world"
+    assert {file.name for file in scaled_world.iterdir()} == {"model.mjb"}
+    compiled = mujoco.MjModel.from_binary_path(str(scaled_world / "model.mjb"))
+    reference = json.loads((scaled / "reference.json").read_text())
+    assert [compiled.mesh(i).name for i in range(compiled.nmesh)] == reference["mesh_names"]
+    assert compiled.geom_dataid.tolist() == reference["geom_dataid"]
+    assert compiled.site_dataid.tolist() == reference["site_dataid"]
+    assert [compiled.hfield(i).name for i in range(compiled.nhfield)] == [
+        field["name"] for field in reference["hfields"]
+    ]
+    for i, field in enumerate(reference["hfields"]):
+        assert max(abs(compiled.hfield_size[i] - field["size"])) < 1e-10
+        assert compiled.hfield(i).data.ravel().tolist() == field["samples"]
     export(terrain, temporary / "terrain")
     terrain_world = temporary / "terrain/world"
     assert {file.name for file in terrain_world.iterdir()} == {"model.mjb"}
@@ -370,7 +814,9 @@ def run(fixtures, temporary):
                     for value, target in zip(data.sensordata, checkpoint["sensors"], strict=True)
                 )
         mujoco.mj_step(compiled, data)
-    assert model_name((temporary / "urdf-mjb/world/model.mjb").read_bytes()) == "reference arm"
+    urdf_binary = temporary / "urdf-mjb/world/model.mjb"
+    assert model_name(urdf_binary.read_bytes()) == "reference arm"
+    assert mujoco.MjModel.from_binary_path(str(urdf_binary)).nuserdata == 3
     assert {file.name for file in (temporary / "urdf-mjz/world").iterdir()} == {"model.mjz"}
     short = temporary / "short"
     shutil.copytree(fixtures / "pusht", short)
@@ -422,13 +868,140 @@ def run(fixtures, temporary):
                         ("ellipsoid", "ellipsoid geometry"), ("planar", "downward planar joint"),
                         ("contact", "contact configuration"), ("urdf-parent", "urdf parent contact"),
                         ("mesh-assets", "mesh assets"),
+                        ("bounded", "bounded URDF inertia"), ("welded", "massless URDF link"),
+                        ("balanced", "balanced URDF inertia"),
+                        ("aligned", "free joint alignment"), ("floating", "aligned floating URDF"),
+                        ("mesh-inertia", "mesh inertia modes"), ("mesh-fitting", "fitted mesh primitives"),
+                        ("concave-urdf", "concave URDF inertia"),
                     ):
                         browser.load(f"{base}/{name}/", title)
                         browser.click("step")
                         browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
+                    for name in ("limited", "full", "small"):
+                        browser.load(f"{base}/{name}-hull/", f"{name} collision hull")
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
+                        velocity = browser.eval("""(async () => {
+                            const runtime = await import("./mujoco_world_web.js");
+                            const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
+                            const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
+                            try {
+                                viewer.advance(2);
+                                return viewer.sensor(0)[0];
+                            } finally {
+                                viewer.free();
+                            }
+                        })()""")
+                        if name == "limited":
+                            assert velocity == 0, velocity
+                        else:
+                            assert velocity > 0.1, (name, velocity)
+                    browser.load(f"{base}/gravity-disabled/", "disabled gravity")
+                    browser.click("step")
+                    browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
+                    browser.load(f"{base}/gravity-compensation/", "gravity compensation")
+                    check_sensors(browser, fixtures / "gravity" / "compensation.mjb")
+                    for integrator in ("Euler", "RK4", "implicitfast"):
+                        browser.load(f"{base}/activation-{integrator}/", f"actuator activation {integrator}")
+                        check_sensors(
+                            browser,
+                            fixtures / "activation" / f"{integrator}.mjb",
+                            controls=[-.4, .54, 1.1, -.35, .17],
+                        )
+                    for name in ("explicit", "limited", "automatic"):
+                        browser.load(f"{base}/muscles-{name}/", f"muscles {name}")
+                        check_sensors(browser, fixtures / "muscles" / f"{name}.mjb", controls=[.35, .72])
+                    for integrator in actuator_cases:
+                        browser.load(f"{base}/pid-{integrator}/", f"PID {integrator}")
+                        names = browser.eval('Array.from(document.querySelectorAll("#inputs label span"), label => label.textContent)')
+                        assert names == [
+                            "servo position", "servo velocity", "servo feedforward",
+                            "velocity velocity", "velocity feedforward", "early position",
+                            "early feedforward", "inherit", "motor",
+                        ], names
+                        check_sensors(
+                            browser, fixtures / "pid" / f"{integrator}.mjb",
+                            controls=[.5, -.6, .5, .4, -.3, .5, -.13, .8, .23],
+                        )
+                    for integrator in actuator_cases:
+                        browser.load(f"{base}/dcmotor-{integrator}/", f"DC motor {integrator}")
+                        names = browser.eval('Array.from(document.querySelectorAll("#inputs label span"), label => label.textContent)')
+                        assert names == [
+                            "closed loop position", "closed loop velocity", "closed loop feedforward",
+                            "closed loop voltage", "terminal", "raw", "direct",
+                        ], names
+                        check_sensors(
+                            browser, fixtures / "dcmotor" / f"{integrator}.mjb",
+                            controls=[.6, .3, .45, .3, 1.4, -.7, .23],
+                        )
+                    for integrator in ("Euler", "RK4", "implicitfast"):
+                        browser.load(f"{base}/joint-actuators-{integrator}/", f"joint actuators {integrator}")
+                        check_sensors(
+                            browser, fixtures / "joint-actuators" / f"{integrator}.mjb",
+                            controls=[.28, -.25, -2.91, -3.58, .23, -.17, .61],
+                        )
+                    for integrator in ("Euler", "RK4", "implicitfast"):
+                        browser.load(f"{base}/site-actuators-{integrator}/", f"site actuators {integrator}")
+                        check_sensors(
+                            browser, fixtures / "site-actuators" / f"{integrator}.mjb",
+                            controls=[.51, .31, -.15, -2.81, .24, -.18, .3],
+                        )
+                    for integrator in ("Euler", "RK4", "implicitfast"):
+                        browser.load(
+                            f"{base}/orientation-actuators-{integrator}/",
+                            f"orientation actuators {integrator}",
+                        )
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.004')
+                        check_sensors(
+                            browser, fixtures / "orientation-actuators" / f"{integrator}.mjb",
+                            controls=[.55, -.31, .28, .21, -.34, .72, .51, 2.7, .23, -.7, .17],
+                        )
+                    for case in ("body-connect", "site-connect", "body-weld", "relative-weld", "site-weld"):
+                        browser.load(f"{base}/equality-{case}/", f"spatial equality {case}")
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.003')
+                        check_sensors(browser, fixtures / "spatial-equalities" / f"{case}.mjb", controls=())
+                    for integrator in ("Euler", "RK4", "implicitfast"):
+                        browser.load(f"{base}/mocap-{integrator}/", f"mocap weld {integrator}")
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.003')
+                        check_sensors(browser, fixtures / "mocap" / f"{integrator}.mjb", controls=())
+                        check_mocap_drag(browser, fixtures / "mocap" / f"{integrator}.mjb")
+                    for case in ("degrees", "radians", "scaled"):
+                        browser.load(f"{base}/rigid-frames-{case}/", f"rigid frames {case}")
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.003')
+                        check_sensors(browser, fixtures / "rigid-frames" / f"{case}.mjb", controls=[.41, -.13])
+                    browser.load(f"{base}/anisotropic/", "anisotropic frames")
+                    check_sensors(browser, fixtures / "rigid-frames" / "anisotropic.mjb", controls=[.14])
+                    browser.load(f"{base}/scaled-assets/", "scaled mesh and terrain instances")
+                    browser.click("step")
+                    browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
+                    check_sensors(browser, fixtures / "scaled-assets" / "upstream.mjb", controls=())
+                    browser.load(f"{base}/frame-references/", "scaled tendon and equality references")
+                    check_sensors(browser, fixtures / "frame-references" / "upstream.mjb", controls=[.23, -.02])
+                    for fuse in ("false", "true"):
+                        browser.load(f"{base}/view-tracking-{fuse}/", f"camera and light tracking {fuse}")
+                        check_sensors(browser, fixtures / "view-tracking" / f"fuse-{fuse}.mjb", controls=())
+                    browser.load(f"{base}/aiming/", "aiming camera and light")
+                    browser.eval("""(async () => {
+                        const camera = document.getElementById("camera");
+                        camera.value = "0";
+                        camera.dispatchEvent(new Event("change"));
+                        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    })()""")
+                    assert colored_pixels(browser, "r > 150 && g < 65 && b < 65") > 500
                     browser.load(f"{base}/mesh-shading/", "mesh shading")
                     assert colored_pixels(browser, "r > 195 && g < 10 && b < 10") > 200
                     assert colored_pixels(browser, "g > 7 && g < 85 && r < 8 && b < 8") > 200
+                    browser.load(f"{base}/textures/", "textured assets")
+                    browser.click("step")
+                    browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
+                    assert colored_pixels(browser, "r > 190 && g < 55 && b < 65") > 200
+                    assert colored_pixels(browser, "g > 190 && r < 55 && b < 65") > 200
+                    assert colored_pixels(browser, "b > 170 && r > 150 && g < 70") > 100
+                    assert colored_pixels(browser, "r < 50 && g > 115 && b > 115 && Math.abs(g - b) < 45") > 4000
                     browser.load(f"{base}/sensors/", "sensor frames")
                     check_sensors(browser, temporary / "sensors/world/model.mjb")
                     browser.load(f"{base}/tendons/", "fixed tendon")
@@ -444,6 +1017,10 @@ def run(fixtures, temporary):
                     browser.click("step")
                     browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
                     assert colored_pixels(browser, "g > 90 && g > r * 1.8 && g > b * 1.5") > 200
+                    for strip_path in ("true", "false"):
+                        browser.load(f"{base}/urdf-meshes-{strip_path}/", f"URDF meshes strip {strip_path}")
+                        browser.click("step")
+                        browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
                     browser.load(f"{base}/urdf-mjz/", "reference arm")
                     browser.click("step")
                     browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
@@ -454,7 +1031,7 @@ def run(fixtures, temporary):
                     assert browser.time() == 0
                     with source_server(temporary / "project" / "inner") as binary_source:
                         browser.call("Page.navigate", url=binary_source)
-                        browser.wait('!document.getElementById("world-picker").hidden')
+                        browser.wait('document.getElementById("world-picker")?.hidden === false')
                         browser.submit_path("demo.mjb")
                         browser.wait('document.getElementById("title").textContent === "mixed joints"')
                         browser.click("step")
@@ -573,24 +1150,64 @@ def colored_pixels(browser, predicate):
     }})()""")
 
 
-def check_sensors(browser, binary):
-    model = mujoco.MjModel.from_binary_path(str(binary))
-    data = mujoco.MjData(model)
-    data.ctrl[0] = .41
-    for _ in range(3):
-        mujoco.mj_step(model, data)
-    samples = browser.eval("""(async () => {
+def check_mocap_drag(browser, binary):
+    result = browser.eval("""(async () => {
         const runtime = await import("./mujoco_world_web.js");
         const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
         const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
         try {
-            viewer.set_control(0, .41);
+            viewer.select_camera(0);
+            viewer.render(320, 240);
+            const pos = () => Array.from(viewer.sensor(0));
+            const picked = viewer.begin_drag(0, 0);
+            const moved = viewer.move_drag(.15, .05);
+            const paused = pos();
+            const afterRotation = Array.from(viewer.sensor(2));
+            const pauseTime = viewer.time();
+            viewer.end_drag();
+            viewer.advance(12);
+            const after = pos();
+            const afterPayload = Array.from(viewer.sensor(4));
+            viewer.reset();
+            viewer.advance(1);
+            return { picked, moved, paused, afterRotation, pauseTime, after, afterPayload, reset: pos() };
+        } finally {
+            viewer.free();
+        }
+    })()""")
+    assert result["picked"] and result["moved"], result
+    assert result["pauseTime"] == 0
+    model = mujoco.MjModel.from_binary_path(str(binary))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    assert max(abs(data.sensor(0).data - result["reset"])) < 1e-12, result
+    assert max(abs(data.sensor(2).data - result["afterRotation"])) < 1e-12, result
+    data.mocap_pos[0] += [.2, .05, 0.]
+    assert max(abs(data.mocap_pos[0] - result["paused"])) < 1e-10, result
+    assert result["after"] == result["paused"], result
+    for _ in range(12):
+        mujoco.mj_step(model, data)
+    assert max(abs(data.sensor(4).data - result["afterPayload"])) < 1e-8, result
+
+
+def check_sensors(browser, binary, controls=(.41,)):
+    model = mujoco.MjModel.from_binary_path(str(binary))
+    data = mujoco.MjData(model)
+    data.ctrl[:len(controls)] = controls
+    for _ in range(3):
+        mujoco.mj_step(model, data)
+    samples = browser.eval("""(async controls => {
+        const runtime = await import("./mujoco_world_web.js");
+        const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
+        const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
+        try {
+            controls.forEach((control, index) => viewer.set_control(index, control));
             viewer.advance(3);
             return viewer.sensor_names().map((name, id) => [name, Array.from(viewer.sensor(id))]);
         } finally {
             viewer.free();
         }
-    })()""")
+    })(""" + json.dumps(controls) + ")")
     assert len(samples) == model.nsensor
     for id, (name, values) in enumerate(samples):
         assert name == model.sensor(id).name and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, name) == id

@@ -44,6 +44,11 @@ imported from `mjcf` is seeded separately from
 the distribution stream and provides `float`, `integer`, `normal`, `bool`,
 `vector`, `choice`, and `fork`. `integer(low, high)` excludes `high`.
 
+Worlds run in Boa 0.21, which can panic ("Object already borrowed") when its
+collector finalizes a `Map` or `Set` iterator while that collection is in use. In
+long-lived collections, list entries with `forEach` rather than `for…of`, spreads or
+`new Map(otherMap)`; iterating a temporary collection once is safe.
+
 ## Component names and references
 
 Each component instance has its own namespace. Give it a stable path with
@@ -123,9 +128,15 @@ from `object_store` 0.14.
 local path or a repository alias such as `@robots/arm`. Omitted extensions in
 repository entry points and module imports mean `.tsx`. Use exact keys for
 MJCF and `load()` or `exists()` data references.
-`bundle.compile()` reuses the loaded entry and reads each dependency once per
-build. Dependency updates in the captured stores are visible on subsequent
-builds. Use immutable object keys or a versioned prefix for reproducible builds.
+`repo.load()` transforms the entry and its static module graph to JavaScript and
+reads those files once. `bundle.compile()` only evaluates the cached modules:
+modules imported dynamically, `load()` and `exists()` data, and asset files are
+read on first use and cached in the bundle, so repeated compiles with new seeds or
+parameters do no source transformation and little file I/O. Files up to 256 KiB are
+always kept; larger asset files are kept up to `MUJOCO_WORLD_FILE_CACHE_MB`
+(default 1024) and read again beyond it. A bundle is a snapshot; call
+`repo.load()` again to pick up changed sources. Use immutable object keys or a
+versioned prefix for reproducible builds.
 
 To migrate a BCRL reference such as `content://robots/arm/robot.xml`, publish
 the unpacked files at object keys under one prefix, mount that prefix as
@@ -141,6 +152,21 @@ name, expression, and optional coordinate index or index list.
 `task.observe(name, expression)` declares a named observation.
 `task.observe(expression)` declares one unnamed observation array.
 `task.controls(names, initial)` declares the action order and reset commands.
+
+### Expressions, sub-goals and metadata
+
+The `e` operators cover arithmetic (`add sub mul div neg abs sqrt exp`), comparison
+and logic (`lt le gt ge and or not all any`), reductions (`sum amax amin norm dot`),
+`minimum`/`maximum`, `clip`, `select`, geometry (`cross qmul qinv rotate unit`), state
+reads (`qpos qvel pos quat state index`) and random draws (`uniform normal choice`).
+`e.contact(a, b)` is true while a geom of `a` touches a geom of `b`; list geoms by name
+or as `{body: name}` for every geom in a body's subtree, and leave `b` empty for any
+other geom.
+
+`task.subgoal(name, expression)` declares a named sub-goal; `step`, `record_tick` and
+`evaluate` report them in `info["subgoals"]`. `task.instruction(...texts)` attaches
+natural-language instructions (Python `task.instructions`), and `task.meta(object)`
+merges free-form JSON metadata (Python `task.metadata`).
 
 ### Keyboard bindings
 

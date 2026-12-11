@@ -1,0 +1,10 @@
+<mujoco model="simulation options across an include">
+  <include file="option_section.inc"/>
+  <option timestep=".005"/>
+  <worldbody>
+    <body pos="0 0 1">
+      <freejoint/>
+      <geom size=".1"/>
+    </body>
+  </worldbody>
+</mujoco>

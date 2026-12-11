@@ -39,6 +39,17 @@ jobs:
           python -m pytest -q
           python examples/run.py
           python examples/run.py --plugins "$MUJOCO_WORLD_PLUGIN_LIBRARY"
+      - name: Indoor benchmark smoke validation (procedural assets and robots)
+        run: |
+          export MUJOCO_WORLD_PLUGIN_LIBRARY="$PWD/build/plugins/libmujoco_world_plugins.so"
+          python content/indoor/tools/benchmark.py validate --tasks K005,K055,K081,O153,L203,B239,H249,U266,W292 \
+            --robots procedural_arm,procedural_mobile --seeds 0:2 --params '{"assets": "procedural"}' \
+            --workers 2 --out build/indoor/ci.jsonl --min-valid 0.5
+          python content/indoor/tools/benchmark.py report --results build/indoor/ci.jsonl
+      - name: Type-check TSX content
+        run: |
+          mujoco-world mirror @indoor/indoor @indoor/catalog @pusht/pusht
+          npx -y -p typescript@5.6.3 tsc -p .mujoco-types --noEmit
       - run: |
           tar -czf mujoco-world-plugins-linux-x86_64.tar.gz LICENSE NOTICE -C build/plugins libmujoco_world_plugins.so
       - uses: actions/upload-artifact@v4

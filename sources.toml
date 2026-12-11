@@ -15,3 +15,6 @@ path = "content/frankakitchen"
 
 [sources.examples]
 path = "examples"
+
+[sources.indoor]
+path = "content/indoor"

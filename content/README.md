@@ -1,7 +1,9 @@
 # Benchmark content
 
-These worlds port the BCRL content at revision `e32e6bc`. The shared Panda
-MJCF and controllers live in `@robots/panda`. All four environments use
+These worlds port the BCRL content at revision `e32e6bc`, plus the procedurally
+generated [indoor benchmark](indoor/README.md). The shared Panda MJCF and
+controllers live in `@robots/panda`; every robosuite arm, gripper and hand is
+wrapped as a pluggable embodiment in `@robots/embodiment`. All environments use
 upstream MuJoCo and the [controller plugins](../docs/controllers.md).
 
 | Entry point | Parameters |
@@ -10,6 +12,7 @@ upstream MuJoCo and the [controller plugins](../docs/controllers.md).
 | `@robomimic/lift`, `@robomimic/can`, `@robomimic/transport`, `@robomimic/tool_hang` | Each entry point selects its named task |
 | `@robomimic/robomimic` | `task` is `lift`, `can`, `square`, `tool_hang`, or `transport` |
 | `@robocasa/robocasa` | `task` is `OpenDrawer` or `CloseDrawer`. `layout` and `style` are integers from 1 to 60 and default to 20 and 1 |
+| `@indoor/indoor` | The [indoor benchmark](indoor/README.md): `task` (`K001`–`W300`), `robot` (15 embodiments plus asset-free procedural ones), `house`, `style`, `clutter`, `assets`. Procedurally generated homes and offices |
 | `@frankakitchen/kitchen` | Boolean switches for `microwave`, `kettle`, `light_switch`, `slide_cabinet`, `hinge_cabinet`, `top_burner`, and `bottom_burner`. The first four default to true. Set exactly one switch to true for a single-appliance task |
 
 Run the root script from the checkout to install all assets, or run the

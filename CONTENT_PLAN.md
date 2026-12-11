@@ -335,3 +335,45 @@ None outstanding. Two items are settled by measurement during M0 rather than by 
 
 - **SimReady coverage**: which categories it actually covers, from the scrape's coverage report.
 - **Task provenance**: which of the 300 tasks survive the DROID / Bridge / BEHAVIOR-1K tally; replacements stay within the fixed per-room counts.
+
+## 9. Implementation status
+
+Implemented in `content/indoor/` (usage in [content/indoor/README.md](content/indoor/README.md)):
+
+| Plan item | Where |
+| --- | --- |
+| Runtime prerequisites (§3.12): `or`/`any`/`maximum`/`sqrt`/`exp`/reductions, `e.contact`, `task.instruction`/`subgoal`/`meta`, typed `mjcf` declarations, bundles that transform once at load and cache files across compiles | `crates/mujoco-world/src/{task.js,setup.rs,lib.rs,mirror.rs}`, `python/mujoco_world/task.py` |
+| Gymnasium-style wrapper (absolute, delta-EEF and joint action modes, action repeat, default renderer) and compiled-world cache (MJB) | `python/mujoco_world/{env.py,cache.py}` |
+| Generation stages and SceneSpec (§3), affordance interface (§3.2) | `scene.tsx`, `lib/fixture.ts`, `lib/part.tsx` (summary in the model's `indoor.scene` text) |
+| Floorplans (§3.3), furnishing (§3.4) | `plan/`, `arch/`, `place/` |
+| Fixture catalog (§3.5), about 80 kinds | `fixtures/` |
+| Objects (§3.6): procedural, RoboCasa meshes, SimReady | `objects/`, `tools/simready.py` |
+| Appearance (§3.7) | `look/materials.tsx` |
+| Predicates and goals (§3.8), task DSL (§3.9) | `tasks/dsl.ts`, `tasks/compile.ts`, `tasks/bind.ts` |
+| 300 tasks (§4) | `tasks/*.ts` |
+| Robots (§3.11): 7 fixed arms, 3 mobile, Tiago, 2 bimanual benches, Baxter, GR1, plus asset-free procedural arms | `content/robots/embodiment.tsx` |
+| Validation (§6), manifest and splits (§5), diversity report | `tools/benchmark.py` |
+| Metrics (§5): success, sub-goal completion, steps to success per tier, family, split | `tools/evaluate.py` |
+| Provenance tally (§2) | `tools/provenance.py` |
+| CI sweep (procedural assets and robots) and type check | `.github/workflows/ci.yml`, `tests/test_indoor.py` |
+
+Departures from the plan, decided during implementation:
+
+* Fixture roots are static bodies welded to the world, so contacts between a fixture
+  and its own moving parts are excluded explicitly (MuJoCo's parent filter does not
+  apply to world-welded parents).
+* The robot station is chosen per scene: outside the floor area swept by the task's
+  doors and drawers (base and arm height bands), with the pedestal height (fixed arms)
+  or initial torso height (mobile bases) that best reaches the task.
+* Robot self-collision is disabled (robot geoms collide with the world only), which
+  avoids per-model contact exclusion lists for the robosuite models.
+* Every stage's random stream is salted with the task id, so tasks that share a seed
+  get different homes.
+* Validity is built into generation rather than obtained by rejecting worlds (§3, stage
+  8): robot-aware station and role choices, clearance and support checks for every
+  object pose, instances fitted to their roles (lids, nesting, hollow containers), and a
+  staging table beside fixed arms when nothing in reach has room. Binding still retries
+  a scene when a home lacks a required room or fixture (a few percent of worlds).
+* Fixed bases are incompatible with room- and house-scale tasks (§3.11), and a fixed arm
+  that cannot reach a station task in a particular home gets an explicit "out of reach"
+  error instead of a world.

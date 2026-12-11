@@ -27,14 +27,17 @@ class Rendering(Protocol):
 _UNARY = {
     "abs": np.abs, "all": np.all, "arccos": np.arccos, "cos": np.cos,
     "neg": np.negative, "norm": np.linalg.norm, "not": np.logical_not,
-    "sin": np.sin, "tanh": np.tanh, "float": np.float64,
+    "sin": np.sin, "tanh": np.tanh, "float": np.float64, "any": np.any,
+    "sqrt": lambda v: np.sqrt(np.maximum(v, 0)), "exp": np.exp, "sum": np.sum,
+    "amax": np.max, "amin": np.min,
     "unit": lambda v: v / max(np.linalg.norm(v), 1e-12),
     "qinv": lambda q: q * np.array([1, -1, -1, -1]) / np.dot(q, q),
 }
 _BINARY = {
     "add": np.add, "and": np.logical_and, "cross": np.cross, "div": np.divide,
     "dot": np.dot, "ge": np.greater_equal, "gt": np.greater, "le": np.less_equal,
-    "lt": np.less, "minimum": np.minimum, "mul": np.multiply, "qmul": qmul,
+    "lt": np.less, "minimum": np.minimum, "maximum": np.maximum, "or": np.logical_or,
+    "mul": np.multiply, "qmul": qmul,
     "rotate": rotate, "sub": np.subtract,
 }
 _OBJECTS = {
@@ -76,11 +79,18 @@ class Task:
         self.groups = tuple(spec["groups"]) if "groups" in spec else None
         self.image_size = tuple(spec.get("image", (128, 128)))
         self.controller = spec.get("controller")
-        self.horizon = spec.get("horizon")
         for key, default, minimum in (("settle", 0, 0), ("horizon", 1, 1)):
             value = spec.get(key, default)
+            # JavaScript numbers computed at build time arrive as integral floats.
+            if type(value) is float and value.is_integer():
+                value = spec[key] = int(value)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"Task {key} must be an integer greater than or equal to {minimum}")
+        self.horizon = spec.get("horizon")
+        self.instructions = tuple(spec.get("instructions", ()))
+        self.metadata = deepcopy(spec.get("meta", {}))
+        self.subgoal_names = tuple(name for name, _ in spec.get("subgoals", ()))
+        self._contacts = {}
         self._controls = spec.get("controls", ())
         self.action_names = tuple(exports.get(name, name) for group in self._controls for name in group["names"])
         self._action_indices = [self._actuator(name) for name in self.action_names]
@@ -140,8 +150,42 @@ class Task:
             elif op == "sampled_contact":
                 for name in [*value["a"], *value["b"]]:
                     self._id("geom", name)
+            elif op == "contact":
+                self._contact_sets(value)
             for child in value.values():
                 self._bind(child)
+
+    def _geoms(self, entries):
+        """Geom ids named directly or through a body (`{"body": name}`, its subtree)."""
+        ids = set()
+        for entry in entries:
+            if isinstance(entry, dict):
+                root = self._id("body", entry["body"])
+                for geom in range(self.model.ngeom):
+                    body = int(self.model.geom_bodyid[geom])
+                    while body > 0 and body != root:
+                        body = int(self.model.body_parentid[body])
+                    if body == root:
+                        ids.add(geom)
+            else:
+                ids.add(self._id("geom", entry))
+        return frozenset(ids)
+
+    def _contact_sets(self, node):
+        key = id(node)
+        if key not in self._contacts:
+            self._contacts[key] = (self._geoms(node["a"]), self._geoms(node["b"]))
+        return self._contacts[key]
+
+    def _contact(self, node, data):
+        a, b = self._contact_sets(node)
+        for i in range(data.ncon):
+            g1, g2 = int(data.contact.geom1[i]), int(data.contact.geom2[i])
+            if data.contact.exclude[i] or data.contact.dist[i] > 0:
+                continue
+            if (g1 in a and (g2 in b or not b)) or (g2 in a and (g1 in b or not b)):
+                return np.bool_(True)
+        return np.bool_(False)
 
     def _joint_slots(self, name, velocity=False):
         joint = self._id("joint", name)
@@ -209,6 +253,8 @@ class Task:
             return coverage(*args, node["a"], node["b"])
         if op == "bottom":
             return bottom(self.model, self._id("body", node["name"]), node["quat"], self._geometry)
+        if op == "contact":
+            return self._contact(node, data)
         if op == "sampled_contact":
             a, b = ([self._id("geom", name) for name in node[key]] for key in ("a", "b"))
             return sampled_contact(self.model, data, a, b, node["slack"], self._geometry)
@@ -330,10 +376,14 @@ class Task:
         reward = self._spec.get("reward")
         terminated = any(bool(self._evaluate(node, data, run.values)) for node in self._spec.get("terminate", ()))
         truncated = self.horizon is not None and run.steps >= self.horizon
+        info = {"success": success, "reset_valid": run.reset_valid}
+        if self.subgoal_names:
+            info["subgoals"] = {name: bool(self._evaluate(node, data, run.values))
+                                for name, node in self._spec["subgoals"]}
         return (
             self.observe(data, mode=mode, renderer=renderer),
             float(success if reward is None else self._evaluate(reward, data, run.values)),
-            terminated, truncated, {"success": success, "reset_valid": run.reset_valid},
+            terminated, truncated, info,
         )
 
     def target_qpos(self, current_qpos) -> np.ndarray:

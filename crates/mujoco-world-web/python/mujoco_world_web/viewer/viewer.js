@@ -295,7 +295,10 @@ function bindView() {
   view.addEventListener("pointermove", (event) => {
     if (previousPointer?.id !== event.pointerId || busy) return;
     const pointer = previousPointer;
-    if (pointer.mode === "drag") viewer.move_drag(...coordinates(event));
+    if (pointer.mode === "drag") {
+      try { dirty = viewer.move_drag(...coordinates(event)) || dirty; }
+      catch (error) { fail(error); }
+    }
     if (pointer.mode === "orbit") {
       viewer.orbit(event.clientX-pointer.x, event.clientY-pointer.y);
       camera.value = -1;

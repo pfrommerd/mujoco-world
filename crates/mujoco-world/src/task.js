@@ -14,12 +14,13 @@
         if (expressions.has(value)) return value;
         if (literal(value)) return expression("const", {value});
         if (Array.isArray(value)) return expression("cat", {args: value.map(operand)});
-        throw new TypeError("Expected a task expression or a numeric or boolean literal");
+        throw new TypeError("Expected a task expression or a numeric or boolean literal, got " +
+            (value === undefined ? "undefined" : JSON.stringify(value)));
     }
     const e = {};
     const operators = [
-        ["abs cos sin arccos neg norm unit not all float qinv tanh", 1],
-        ["add sub mul div minimum lt le gt ge and dot cross qmul rotate", 2],
+        ["abs cos sin arccos neg norm unit not all any float qinv tanh sqrt exp sum amax amin", 1],
+        ["add sub mul div minimum maximum lt le gt ge and or dot cross qmul rotate", 2],
         ["clip select", 3],
     ];
     for (const [names, arity] of operators) {
@@ -39,6 +40,9 @@
     e.coverage = (goal, pose, a, b) => expression("coverage", {args: [operand(goal), operand(pose)], a, b});
     e.bottom = (name, quat = [1, 0, 0, 0]) => expression("bottom", {name, quat});
     e.sampled_contact = (a, b, slack = 0.0005) => expression("sampled_contact", {a, b, slack});
+    // Whether any active MuJoCo contact touches a geom of `a` and a geom of `b` (`b`
+    // empty: any other geom). Geoms are listed by name, or by body with `{body: name}`.
+    e.contact = (a, b = []) => expression("contact", {a, b});
     Object.freeze(e);
     const dist = Object.freeze({constant: operand, uniform: e.uniform, normal: e.normal, choice: e.choice});
 
@@ -72,6 +76,9 @@
         camera: value => save("camera", value),
         groups: value => save("groups", value),
         image: (width, height) => save("image", [width, height]),
+        instruction: (...texts) => { for (const text of texts.flat()) push("instructions", String(text)); },
+        subgoal: (name, value) => push("subgoals", [name, operand(value)]),
+        meta: value => save("meta", {...(program.meta || {}), ...JSON.parse(JSON.stringify(value))}),
     });
     return {task, e, dist, program: () => Object.keys(program).length ? program : null};
 })

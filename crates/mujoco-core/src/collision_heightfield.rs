@@ -9,7 +9,7 @@ use parry3d_f64::{
 
 use crate::{
     HeightField, Shape,
-    collision::{Ellipsoid, collider_pose},
+    collision::{Contact, Ellipsoid, collider_pose},
     mjcf::{Geom, Pose, Vec3},
 };
 
@@ -33,7 +33,6 @@ pub(crate) fn collide(
     } else {
         return;
     };
-    let [x, y, top, base] = field.size;
     let relative = terrain_pose.inv_mul(&collider_pose(obj, *object_pose));
     let (min, max) = (
         Vec3::from_fn(|axis, _| {
@@ -43,6 +42,49 @@ pub(crate) fn collide(
             support.support_point(&relative, &Vec3::ith(axis, 1.))[axis] + margin
         }),
     );
+    collide_prisms(
+        field,
+        terrain_pose,
+        min,
+        max,
+        |prism| {
+            if obj.shape == Shape::Sphere {
+                let (point, normal, distance) =
+                    prism.sphere_contact(relative.translation.vector, obj.size.x)?;
+                Some(Contact {
+                    point,
+                    normal,
+                    distance,
+                })
+            } else {
+                let hit = query::details::contact_support_map_support_map(
+                    &relative,
+                    prism,
+                    support,
+                    margin.max(0.),
+                )?;
+                let second = relative.transform_point(&hit.point2).coords;
+                Some(Contact {
+                    point: 0.5 * (hit.point1.coords + second),
+                    normal: *hit.normal1,
+                    distance: hit.dist,
+                })
+            }
+            .filter(|contact| contact.distance < margin)
+        },
+        |contact| emit(contact.point, contact.normal, contact.distance),
+    );
+}
+
+pub(crate) fn collide_prisms(
+    field: &HeightField,
+    terrain_pose: &Pose,
+    min: Vec3,
+    max: Vec3,
+    mut test: impl FnMut(&Prism) -> Option<Contact>,
+    mut emit: impl FnMut(Contact),
+) {
+    let [x, y, top, base] = field.size;
     if min.x > x || max.x < -x || min.y > y || max.y < -y || min.z > top || max.z < -base {
         return;
     }
@@ -57,37 +99,19 @@ pub(crate) fn collide(
     let mut count = 0;
     for row in rows {
         for col in columns.clone() {
-            for surface in field.cell_triangles(row, col) {
+            for (triangle, surface) in field.cell_triangles(row, col).into_iter().enumerate() {
                 if surface.iter().all(|point| point.z < min.z) {
                     continue;
                 }
-                let prism = Prism { surface, base };
-                let contact = if obj.shape == Shape::Sphere {
-                    prism.sphere_contact(relative.translation.vector, obj.size.x)
-                } else {
-                    query::details::contact_support_map_support_map(
-                        &relative,
-                        &prism,
-                        support,
-                        margin.max(0.),
-                    )
-                    .map(|contact| {
-                        let second = relative.transform_point(&contact.point2).coords;
-                        (
-                            (contact.point1.coords + second) * 0.5,
-                            *contact.normal1,
-                            contact.dist,
-                        )
-                    })
+                let prism = Prism {
+                    surface,
+                    base,
+                    triangle,
                 };
-                if let Some((point, normal, distance)) = contact
-                    && distance < margin
-                {
-                    emit(
-                        terrain_pose.transform_point(&point.into()).coords,
-                        terrain_pose.rotation * normal,
-                        distance,
-                    );
+                if let Some(mut contact) = test(&prism) {
+                    contact.point = terrain_pose.transform_point(&contact.point.into()).coords;
+                    contact.normal = terrain_pose.rotation * contact.normal;
+                    emit(contact);
                     count += 1;
                     if count == 50 {
                         return;
@@ -98,12 +122,23 @@ pub(crate) fn collide(
     }
 }
 
-struct Prism {
+pub(crate) struct Prism {
     surface: [Vec3; 3],
     base: f64,
+    triangle: usize,
 }
 
 impl Prism {
+    pub(crate) fn legacy_vertices(&self) -> [Vec3; 6] {
+        let ids = if self.triangle == 0 {
+            [2, 0, 1]
+        } else {
+            [0, 2, 1]
+        };
+        let points = self.vertices();
+        std::array::from_fn(|i| points[ids[i % 3] + if i < 3 { 3 } else { 0 }])
+    }
+
     fn vertices(&self) -> [Vec3; 6] {
         let [a, b, c] = self.surface;
         let lower = |p: Vec3| Vec3::new(p.x, p.y, -self.base);

@@ -19,7 +19,22 @@ use rand_chacha::ChaCha20Rng;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+/// Executable JavaScript for one module location, and its parameter header.
+pub(crate) struct ModuleCode {
+    pub code: String,
+    pub header: Header,
+}
+
+/// Transformed modules shared by every compile of a bundle.
+pub(crate) type ModuleCache = Arc<Mutex<BTreeMap<String, Arc<ModuleCode>>>>;
 
 #[derive(Debug, Trace, Finalize)]
 struct Random {
@@ -195,59 +210,134 @@ fn js_error(message: impl Into<String>) -> JsError {
 struct Loader {
     sources: Rc<Sources>,
     modules: RefCell<BTreeMap<String, Module>>,
+    compiled: ModuleCache,
+}
+
+fn resolve_specifier(
+    sources: &Sources,
+    specifier: &str,
+    referrer: Option<&str>,
+) -> Result<String, String> {
+    if specifier == "mjcf" {
+        return Ok(HOST_LOCATION.into());
+    }
+    if specifier.starts_with('@') {
+        return sources.resolve_module(specifier, "");
+    }
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        let referrer = referrer
+            .filter(|path| *path != HOST_LOCATION)
+            .ok_or_else(|| format!("Relative import {specifier:?} requires a source"))?;
+        return sources.resolve_module(specifier, referrer);
+    }
+    Err(format!("Unsupported import {specifier:?}"))
+}
+
+/// Transform one module location into executable JavaScript.
+fn transform(location: &str, sources: &Sources) -> Result<ModuleCode, String> {
+    let (code, header) = if location == HOST_LOCATION {
+        (HOST.into(), Header::new())
+    } else if location.ends_with(".xml") {
+        let mut node = xml::read(location, sources)?;
+        xml::expand_import(&mut node, sources)?;
+        let data = serde_json::to_string(&node).map_err(|e| e.to_string())?;
+        (
+            format!("export default __mjcf_import({data});\n"),
+            Header::new(),
+        )
+    } else if !is_module(location) {
+        let value = read_data(location, sources)?;
+        let data = serde_json::to_string(&value.to_string()).map_err(|e| e.to_string())?;
+        (
+            format!("export default JSON.parse({data});\n"),
+            Header::new(),
+        )
+    } else {
+        let bytes = sources.read(location)?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{location}: {e}"))?;
+        let compiled = jsx::compile(location, text)?;
+        (compiled.code, compiled.header)
+    };
+    Ok(ModuleCode { code, header })
+}
+
+/// Transform the static module graph from `entry` ahead of evaluation. Imports that
+/// fail to resolve are left for evaluation, which reports them where they are used.
+pub(crate) fn prepare(entry: &str, sources: &Sources, cache: &ModuleCache) {
+    let mut queue = VecDeque::from([entry.to_owned()]);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(location) = queue.pop_front() {
+        if !seen.insert(location.clone()) || seen.len() > MAX_MODULES {
+            continue;
+        }
+        let cached = cache.lock().expect("module cache").get(&location).cloned();
+        let code = match cached {
+            Some(code) => code,
+            None => match transform(&location, sources) {
+                Ok(code) => {
+                    let code = Arc::new(code);
+                    cache
+                        .lock()
+                        .expect("module cache")
+                        .insert(location.clone(), code.clone());
+                    code
+                }
+                Err(_) => continue,
+            },
+        };
+        if !is_module(&location) {
+            continue;
+        }
+        // Scan the emitted JavaScript, so erased type-only imports are not followed.
+        let Ok(imports) = jsx::dependencies(&format!("{location}.js"), &code.code) else {
+            continue;
+        };
+        for specifier in imports {
+            if let Ok(dependency) = resolve_specifier(sources, &specifier, Some(&location))
+                && dependency != HOST_LOCATION
+            {
+                queue.push_back(dependency);
+            }
+        }
+    }
 }
 
 impl Loader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
-        if specifier == "mjcf" {
-            return Ok(HOST_LOCATION.into());
-        }
-        if specifier.starts_with('@') {
-            return self.sources.resolve_module(specifier, "");
-        }
-        if specifier.starts_with("./") || specifier.starts_with("../") {
-            let referrer = referrer
-                .filter(|path| *path != HOST_LOCATION)
-                .ok_or_else(|| format!("Relative import {specifier:?} requires a source"))?;
-            return self.sources.resolve_module(specifier, referrer);
-        }
-        Err(format!("Unsupported import {specifier:?}"))
+        resolve_specifier(&self.sources, specifier, referrer)
     }
 
-    fn compile(&self, location: &str) -> Result<(String, Header), String> {
+    fn code(&self, location: &str) -> Result<Arc<ModuleCode>, String> {
         if location == HOST_LOCATION {
-            return Ok((HOST.into(), Header::new()));
+            return Ok(Arc::new(ModuleCode {
+                code: HOST.into(),
+                header: Header::new(),
+            }));
         }
-        if location.ends_with(".xml") {
-            let mut node = xml::read(location, &self.sources)?;
-            xml::expand_import(&mut node, &self.sources)?;
-            let data = serde_json::to_string(&node).map_err(|e| e.to_string())?;
-            return Ok((
-                format!("export default __mjcf_import({data});\n"),
-                Header::new(),
-            ));
+        let cached = self
+            .compiled
+            .lock()
+            .expect("module cache")
+            .get(location)
+            .cloned();
+        if let Some(code) = cached {
+            return Ok(code);
         }
-        if !is_module(location) {
-            let value = read_data(location, &self.sources)?;
-            let data = serde_json::to_string(&value.to_string()).map_err(|e| e.to_string())?;
-            return Ok((
-                format!("export default JSON.parse({data});\n"),
-                Header::new(),
-            ));
-        }
-        let bytes = self.sources.read(location)?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{location}: {e}"))?;
-        let compiled = jsx::compile(location, text)?;
-        Ok((compiled.code, compiled.header))
+        let code = Arc::new(transform(location, &self.sources)?);
+        self.compiled
+            .lock()
+            .expect("module cache")
+            .insert(location.to_owned(), code.clone());
+        Ok(code)
     }
 
     fn load(&self, location: &str, context: &mut Context) -> JsResult<(Module, Header)> {
         if self.modules.borrow().len() >= MAX_MODULES {
             return Err(js_error("Too many environment modules"));
         }
-        let (code, header) = self.compile(location).map_err(js_error)?;
+        let code = self.code(location).map_err(js_error)?;
         let module = Module::parse(
-            Source::from_bytes(code.as_bytes()).with_path(Path::new(location)),
+            Source::from_bytes(code.code.as_bytes()).with_path(Path::new(location)),
             None,
             context,
         )
@@ -255,7 +345,7 @@ impl Loader {
         self.modules
             .borrow_mut()
             .insert(location.to_owned(), module.clone());
-        Ok((module, header))
+        Ok((module, code.header.clone()))
     }
 }
 
@@ -309,10 +399,12 @@ pub(crate) fn evaluate(
     sources: Rc<Sources>,
     seed: u64,
     supplied: &Map<String, Value>,
+    compiled: &ModuleCache,
 ) -> Result<(RenderedWorld, Map<String, Value>), String> {
     let loader = Rc::new(Loader {
         sources: sources.clone(),
         modules: RefCell::new(BTreeMap::new()),
+        compiled: compiled.clone(),
     });
     let mut context = Context::builder()
         .module_loader(loader.clone())

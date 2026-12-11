@@ -315,6 +315,9 @@ impl Metadata {
                 let emitted = self.name(name);
                 let index = model
                     .actuator_id(emitted)
+                    .and_then(|id| model.actuator_controls(id))
+                    .filter(|slots| slots.len() == 1)
+                    .map(|slots| slots.start)
                     .ok_or_else(|| format!("Unknown task actuator {name:?}"))?;
                 if !used.insert(index) {
                     return Err(format!("Duplicate task actuator {name:?}"));

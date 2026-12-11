@@ -1,38 +1,67 @@
 //! Browser WebGPU rendering. Assets are uploaded once per canvas.
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use mujoco_core::{Data, Mesh, MeshAttributes, Model, Shape, TendonPoint};
-use nalgebra::{
-    Isometry3, Matrix4, Orthographic3, Perspective3, Translation3, UnitQuaternion, Vector3,
+use mujoco_core::{
+    Data, HeadlightMode, LightKind, Mesh, MeshAttributes, Model, Shape, SkinVertex, TendonPoint,
+    capsule_vertices,
 };
+use nalgebra::{Isometry3, Matrix4, Perspective3, Translation3, UnitQuaternion, Vector3};
 use web_sys::HtmlCanvasElement;
 use wgpu::{self as gpu, util::DeviceExt};
+
+mod shadow;
+mod texturing;
 
 type V3 = Vector3<f64>;
 type M4 = Matrix4<f64>;
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
+const FIRST_MODEL_MESH: usize = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Instance {
     transform: [[f32; 4]; 4],
+    // The unused W component of the first column holds the capsule half-length.
     rotation: [[f32; 4]; 3],
     rgba: [f32; 4],
 }
+
+const GEOMETRY_LAYOUTS: [gpu::VertexBufferLayout<'static>; 2] = [
+    gpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attributes: &gpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 10 => Float32x2],
+    },
+    gpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Instance>() as u64,
+        step_mode: gpu::VertexStepMode::Instance,
+        attributes: &gpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
+            5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4],
+    },
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Light {
     vector: [f32; 4],
+    direction_cutoff: [f32; 4],
+    attenuation_exponent: [f32; 4],
     ambient: [f32; 4],
     diffuse: [f32; 4],
+    specular: [f32; 4],
+    shadow_transform: [[f32; 4]; 4],
+}
+
+fn vec4([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
+    [x, y, z, w]
 }
 
 #[repr(C)]
@@ -40,6 +69,8 @@ struct Light {
 struct Scene {
     transform: [[f32; 4]; 4],
     lights: [Light; 8],
+    unproject: [[f32; 4]; 4],
+    eye_ambient: [f32; 4],
 }
 
 struct Geometry {
@@ -57,9 +88,16 @@ pub struct Renderer {
     depth: gpu::TextureView,
     camera: gpu::Buffer,
     bind_group: gpu::BindGroup,
+    shadows: shadow::ShadowMaps,
     instance_buffer: gpu::Buffer,
     instances: Vec<Instance>,
     geometry: Vec<Geometry>,
+    flex_geometry: Vec<Option<usize>>,
+    skin_geometry: Vec<usize>,
+    skin_vertices: Vec<SkinVertex>,
+    surface_vertices: Vec<Vertex>,
+    appearances: Vec<texturing::Appearance>,
+    skybox: Option<(gpu::RenderPipeline, texturing::Appearance)>,
     lost: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -83,26 +121,19 @@ impl View {
         orbit: &Orbit,
         aspect: f64,
     ) -> Self {
-        let near = (orbit.scale * 0.001).clamp(0.0001, 0.05);
-        let far = orbit.scale.max(1.) * 1000.;
         let (projection, pose) = if let Some(camera) = camera {
             let authored = &model.cameras()[camera];
-            let projection = if authored.orthographic {
-                let height = authored.fovy * 0.5;
-                Orthographic3::new(
-                    -height * aspect,
-                    height * aspect,
-                    -height,
-                    height,
-                    near,
-                    far,
-                )
-                .to_homogeneous()
-            } else {
-                Perspective3::new(aspect, authored.fovy.to_radians(), near, far).to_homogeneous()
-            };
+            let extent = model.statistics().extent;
+            let map = &model.visual().map;
+            let projection = authored.projection(
+                aspect,
+                f64::from(map.znear) * extent,
+                f64::from(map.zfar) * extent,
+            );
             (projection, data.camera_pose(camera))
         } else {
+            let near = (orbit.scale * 0.001).clamp(0.0001, 0.05);
+            let far = orbit.scale.max(1.) * 1000.;
             let (yaw_sin, yaw_cos) = orbit.yaw.sin_cos();
             let (pitch_sin, pitch_cos) = orbit.pitch.sin_cos();
             let position = orbit.focus
@@ -170,6 +201,18 @@ impl Orbit {
             low = low.inf(&(center - V3::repeat(radius)));
             high = high.sup(&(center + V3::repeat(radius)));
         }
+        for (id, flex) in model.flexes().iter().enumerate() {
+            let radius = data
+                .flex_boxes(id)
+                .iter()
+                .flatten()
+                .map(|cuboid| cuboid.half_size.xy().norm())
+                .fold(flex.radius, f64::max);
+            for &point in &data.flex_positions()[flex.vertices.clone()] {
+                low = low.inf(&(point - V3::repeat(radius)));
+                high = high.sup(&(point + V3::repeat(radius)));
+            }
+        }
         let (focus, scale) = if low.x.is_finite() {
             ((low + high) * 0.5, (high - low).amax().max(0.1))
         } else {
@@ -225,6 +268,15 @@ impl Renderer {
             label: Some("MuJoCo geometry"),
             source: gpu::ShaderSource::Wgsl(include_str!("viewer.wgsl").into()),
         });
+        let shadow_size = model.visual().quality.shadowsize.max(0) as u32;
+        let shadow_count = if shadow_size == 0 {
+            0
+        } else {
+            scene_lights(model)
+                .filter(|(_, light)| light.cast_shadow)
+                .count() as u32
+        };
+        let shadows = shadow::ShadowMaps::new(&device, &shader, shadow_size, shadow_count);
         let camera = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("Camera uniform"),
             size: std::mem::size_of::<Scene>() as u64,
@@ -233,33 +285,67 @@ impl Renderer {
         });
         let uniform_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("Camera layout"),
-            entries: &[gpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: gpu::BindingType::Buffer {
-                    ty: gpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                gpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: gpu::BindingType::Buffer {
+                        ty: gpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                shadow::TEXTURE_LAYOUT,
+                shadow::SAMPLER_LAYOUT,
+            ],
         });
+        let material_layout = texturing::layout(&device);
+        let (appearances, skybox) = texturing::upload(&device, &queue, &material_layout, model);
         let layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&uniform_layout)],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&material_layout)],
             immediate_size: 0,
         });
         let bind_group = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("Camera binding"),
             layout: &uniform_layout,
-            entries: &[gpu::BindGroupEntry {
-                binding: 0,
-                resource: camera.as_entire_binding(),
-            }],
+            entries: &[
+                gpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                gpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gpu::BindingResource::TextureView(&shadows.texture),
+                },
+                gpu::BindGroupEntry {
+                    binding: 2,
+                    resource: gpu::BindingResource::Sampler(&shadows.sampler),
+                },
+            ],
         });
         let pipeline = make_pipeline(&device, &layout, &shader, config.format, false);
         let alpha_pipeline = make_pipeline(&device, &layout, &shader, config.format, true);
-        let geometry = [plane(), cube(), sphere(), cylinder()]
+        let skybox = skybox.map(|appearance| {
+            (
+                skybox_pipeline(&device, &layout, &shader, config.format),
+                appearance,
+            )
+        });
+        let quality = &model.visual().quality;
+        let capsule = capsule_vertices(
+            quality.numslices.clamp(3, 128) as u8,
+            (quality.numstacks / 2).clamp(1, 64) as u8,
+        )
+        .into_iter()
+        .map(|vertex| Vertex {
+            position: vertex.position,
+            normal: vertex.normal,
+            uv: vertex.uv,
+        })
+        .collect();
+        let mut geometry: Vec<_> = [plane(), cube(), sphere(), cylinder(), capsule]
             .into_iter()
             .chain(
                 model
@@ -286,6 +372,40 @@ impl Renderer {
                 }
             })
             .collect();
+        let flex_geometry = model
+            .flexes()
+            .iter()
+            .map(|flex| {
+                if flex.triangles.is_empty() {
+                    return None;
+                }
+                let count = flex.triangles.len() * if flex.dimension == 2 { 6 } else { 3 };
+                let buffer = device.create_buffer(&gpu::BufferDescriptor {
+                    label: Some("Deforming MuJoCo surface"),
+                    size: (count * std::mem::size_of::<Vertex>()) as u64,
+                    usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let index = geometry.len();
+                geometry.push(Geometry { buffer, count: 0 });
+                Some(index)
+            })
+            .collect();
+        let skin_geometry = model
+            .skins()
+            .iter()
+            .map(|skin| {
+                let buffer = device.create_buffer(&gpu::BufferDescriptor {
+                    label: Some("Deforming MuJoCo skin"),
+                    size: (3 * skin.triangles.len() * std::mem::size_of::<Vertex>()) as u64,
+                    usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let index = geometry.len();
+                geometry.push(Geometry { buffer, count: 0 });
+                index
+            })
+            .collect();
         let count = model.geoms().len() + model.sites().len();
         let instance_buffer = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("World transforms"),
@@ -303,9 +423,16 @@ impl Renderer {
             depth,
             camera,
             bind_group,
+            shadows,
             instance_buffer,
             instances: vec![Instance::zeroed(); count],
             geometry,
+            flex_geometry,
+            skin_geometry,
+            skin_vertices: Vec::new(),
+            surface_vertices: Vec::new(),
+            appearances,
+            skybox,
             lost,
         })
     }
@@ -360,31 +487,75 @@ impl Renderer {
         let scene = frame
             .texture
             .create_view(&gpu::TextureViewDescriptor::default());
+        let view_projection = view.matrix();
+        let [x, y, z]: [f32; 3] = view.pose.translation.vector.cast().into();
         let mut uniforms = Scene {
-            transform: view.matrix().cast::<f32>().into(),
+            transform: view_projection.cast::<f32>().into(),
             lights: [Light::zeroed(); 8],
-        };
-        if model.lights().is_empty() {
-            uniforms.lights[0] = Light {
-                vector: [-0.45, -0.35, 1., 0.],
-                ambient: [0.55, 0.55, 0.55, 0.],
-                diffuse: [0.45, 0.45, 0.45, 0.],
-            };
-        }
-        for (uniform, light) in uniforms.lights.iter_mut().zip(model.lights()) {
-            let pose = &data.body_poses()[light.body];
-            let (vector, w) = if light.directional {
-                (-pose.transform_vector(&light.direction), 0.)
+            unproject: if self.skybox.is_some() {
+                view_projection
+                    .try_inverse()
+                    .unwrap_or_else(M4::identity)
+                    .cast::<f32>()
+                    .into()
             } else {
-                (pose.transform_point(&light.position.into()).coords, 1.)
+                [[0.; 4]; 4]
+            },
+            eye_ambient: [x, y, z, 0.],
+        };
+        let headlight = model.visual().headlight;
+        // Match the classic renderer, which enables the headlight in Auto mode.
+        let mut count = 0;
+        if headlight.active != HeadlightMode::Off {
+            let toward_eye = view.pose.rotation * V3::z();
+            uniforms.lights[0] = Light {
+                vector: vec4(toward_eye.cast().into(), 0.),
+                ambient: vec4(headlight.ambient, 0.),
+                diffuse: vec4(headlight.diffuse, 0.),
+                specular: vec4(headlight.specular, 0.),
+                ..Light::zeroed()
             };
-            let [r, g, b] = light.ambient;
-            let [x, y, z] = light.diffuse;
+            count = 1;
+        }
+        let mut shadow_count = 0;
+        for (uniform, (id, light)) in uniforms.lights[count..].iter_mut().zip(scene_lights(model)) {
+            let (position, direction) = data.light_pose(id);
+            let (vector, w) = if light.directional {
+                (-direction, 0.)
+            } else {
+                (position, 1.)
+            };
+            let (cutoff, exponent) = if light.cutoff == 180. {
+                (-1., 0.)
+            } else {
+                (
+                    light.cutoff.clamp(0., 90.).to_radians().cos(),
+                    light.exponent.clamp(0., 128.),
+                )
+            };
             *uniform = Light {
-                vector: [vector.x as f32, vector.y as f32, vector.z as f32, w],
-                ambient: [r, g, b, 0.],
-                diffuse: [x, y, z, 0.],
+                vector: vec4(vector.cast().into(), w),
+                direction_cutoff: vec4(direction.cast().into(), cutoff),
+                attenuation_exponent: vec4(light.attenuation, exponent),
+                ambient: vec4(light.ambient, 0.),
+                diffuse: vec4(light.diffuse, 0.),
+                specular: vec4(light.specular, 0.),
+                shadow_transform: [[0.; 4]; 4],
             };
+            if let Some(transform) =
+                light.shadow_transform(position, direction, model.statistics(), model.visual())
+            {
+                uniform.shadow_transform = transform.cast::<f32>().into();
+                self.shadows
+                    .write_transform(&self.queue, shadow_count, &uniform.shadow_transform);
+                shadow_count += 1;
+                // Zero means the light has no map. The shader converts other values to layer indices.
+                uniform.ambient[3] = shadow_count as f32;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            uniforms.eye_ambient[3] = 0.3;
         }
         self.queue
             .write_buffer(&self.camera, 0, bytes_of(&uniforms));
@@ -406,31 +577,187 @@ impl Renderer {
         }
         let camera = view.pose.inverse();
         let mut tendon_draws = Vec::new();
+        // MuJoCo 4.0.1 caps both catenaries and wrapping arcs at 64 points.
+        let curve_points = model
+            .visual()
+            .quality
+            .numslices
+            .saturating_add(1)
+            .clamp(3, 64) as u16;
         for (id, tendon) in model.tendons().iter().enumerate() {
             if !visible(tendon.group) || tendon.rgba[3] <= 0. || tendon.width <= 0. {
                 continue;
             }
-            if let Some(path) = data.tendon_path(id) {
-                tendon_segments(model, data, path, |a, b| {
-                    let delta = b - a;
-                    let length = delta.norm();
-                    if length <= 1e-15 {
-                        return;
-                    }
-                    let center = (a + b) * 0.5;
-                    let rotation = UnitQuaternion::rotation_between(&V3::z(), &(delta / length))
-                        .unwrap_or_else(|| {
-                            UnitQuaternion::from_axis_angle(&V3::x_axis(), std::f64::consts::PI)
-                        });
-                    let pose = Isometry3::from_parts(Translation3::from(center), rotation);
-                    let size = V3::new(tendon.width, tendon.width, length * 0.5);
-                    let index = self.instances.len() as u32;
-                    let depth = camera.transform_point(&center.into()).z;
-                    self.instances
-                        .push(transform(&pose, Shape::Cylinder, size, tendon.rgba));
-                    tendon_draws.push((index, depth, tendon.rgba[3]));
-                });
+            let curve = data.tendon_catenary(id, curve_points);
+            let mut rgba = tendon.rgba;
+            if curve.is_none()
+                && tendon.material.is_none()
+                && rgba == [0.5, 0.5, 0.5, 1.]
+                && let Some(impedance) = data.tendon_limit_impedance(id)
+            {
+                let constraint = model.visual().rgba.constraint;
+                for i in 0..3 {
+                    rgba[i] =
+                        ((1. - impedance) * 0.5 + impedance * f64::from(constraint[i])) as f32;
+                }
             }
+            let mut add_segment = |a, b| {
+                let Some((pose, half_length)) = segment_pose(a, b) else {
+                    return;
+                };
+                let size = V3::new(tendon.width, tendon.width, half_length);
+                let index = self.instances.len() as u32;
+                let depth = camera.transform_point(&pose.translation.vector.into()).z;
+                self.instances
+                    .push(transform(&pose, Shape::Capsule, size, rgba));
+                tendon_draws.push((index, depth, rgba[3], tendon.material));
+            };
+            if let Some(curve) = curve {
+                for pair in curve.windows(2) {
+                    add_segment(pair[0], pair[1]);
+                }
+            } else if let Some(path) = data.tendon_path(id) {
+                tendon_segments(model, data, path, curve_points, add_segment);
+            }
+        }
+        let mut surface_draws = Vec::new();
+        for (id, flex) in model.flexes().iter().enumerate() {
+            if !visible(flex.group) || flex.rgba[3] <= 0. {
+                continue;
+            }
+            let mut add = |mesh, pose: Isometry3<f64>, shape, size, center| {
+                let index = self.instances.len() as u32;
+                self.instances
+                    .push(transform(&pose, shape, size, flex.rgba));
+                let depth = camera.transform_point(&center).z;
+                let material = if flex.dimension > 1 && flex.triangle_texcoords.is_empty() {
+                    None
+                } else {
+                    flex.material
+                };
+                surface_draws.push((mesh, index, depth, flex.rgba[3], material));
+            };
+            let positions = &data.flex_positions()[flex.vertices.clone()];
+            if flex.dimension == 1 {
+                let boxes = data.flex_boxes(id);
+                if boxes.is_empty() {
+                    for &[a, b] in &flex.edges {
+                        if let Some((pose, half_length)) = segment_pose(positions[a], positions[b])
+                        {
+                            add(
+                                3,
+                                pose,
+                                Shape::Cylinder,
+                                V3::new(flex.radius, flex.radius, half_length),
+                                pose.translation.vector.into(),
+                            );
+                        }
+                    }
+                    for &point in positions {
+                        let pose = Isometry3::from_parts(
+                            Translation3::from(point),
+                            UnitQuaternion::identity(),
+                        );
+                        add(
+                            2,
+                            pose,
+                            Shape::Sphere,
+                            V3::repeat(flex.radius),
+                            point.into(),
+                        );
+                    }
+                } else {
+                    for cuboid in boxes.into_iter().flatten() {
+                        add(
+                            1,
+                            cuboid.pose,
+                            Shape::Box,
+                            cuboid.half_size,
+                            cuboid.pose.translation.vector.into(),
+                        );
+                    }
+                }
+            } else if let Some(mesh) = self.flex_geometry[id] {
+                self.surface_vertices.clear();
+                for (id, &indices) in flex.triangles.iter().enumerate() {
+                    let [a, b, c] = indices.map(|vertex| positions[vertex]);
+                    let Some(normal) = (b - a).cross(&(c - a)).try_normalize(1e-15) else {
+                        continue;
+                    };
+                    let offset = normal * flex.radius;
+                    let texcoords = flex.triangle_texcoords.get(id).copied();
+                    let mut front = face_vertices([a + offset, b + offset, c + offset]);
+                    if let Some(texcoords) = texcoords {
+                        for (vertex, uv) in front.iter_mut().zip(texcoords) {
+                            vertex.uv = uv;
+                        }
+                    }
+                    self.surface_vertices.extend(front);
+                    if flex.dimension == 2 {
+                        let mut back = face_vertices([a - offset, c - offset, b - offset]);
+                        if let Some([a, b, c]) = texcoords {
+                            for (vertex, uv) in back.iter_mut().zip([a, c, b]) {
+                                vertex.uv = uv;
+                            }
+                        }
+                        self.surface_vertices.extend(back);
+                    }
+                }
+                if !self.surface_vertices.is_empty() {
+                    let geometry = &mut self.geometry[mesh];
+                    geometry.count = self.surface_vertices.len() as u32;
+                    self.queue.write_buffer(
+                        &geometry.buffer,
+                        0,
+                        cast_slice(&self.surface_vertices),
+                    );
+                    let center = positions.iter().copied().sum::<V3>() / positions.len() as f64;
+                    add(
+                        mesh,
+                        Isometry3::identity(),
+                        Shape::Box,
+                        V3::repeat(1.),
+                        center.into(),
+                    );
+                }
+            }
+        }
+        for (skin, &mesh) in model.skins().iter().zip(&self.skin_geometry) {
+            let rgba = match skin.material {
+                Some(id) if skin.rgba == [0.5, 0.5, 0.5, 1.] => model.materials()[id].rgba,
+                _ => skin.rgba,
+            };
+            if !visible(skin.group) || rgba[3] <= 0. {
+                continue;
+            }
+            skin.deform(data.body_poses(), &mut self.skin_vertices)?;
+            self.surface_vertices.clear();
+            self.surface_vertices
+                .extend(skin.triangles.iter().flatten().map(|&id| {
+                    let SkinVertex { position, normal } = self.skin_vertices[id];
+                    Vertex {
+                        position,
+                        normal,
+                        uv: skin.texcoords.get(id).copied().unwrap_or_default(),
+                    }
+                }));
+            let geometry = &mut self.geometry[mesh];
+            geometry.count = self.surface_vertices.len() as u32;
+            self.queue
+                .write_buffer(&geometry.buffer, 0, cast_slice(&self.surface_vertices));
+            let id = self.instances.len() as u32;
+            self.instances.push(transform(
+                &Isometry3::identity(),
+                Shape::Box,
+                V3::repeat(1.),
+                rgba,
+            ));
+            let center = data.body_poses()[skin.bones[0].body]
+                .translation
+                .vector
+                .into();
+            let depth = camera.transform_point(&center).z;
+            surface_draws.push((mesh, id, depth, rgba[3], skin.material));
         }
         if !self.instances.is_empty() {
             let bytes = (self.instances.len() * std::mem::size_of::<Instance>()) as u64;
@@ -448,6 +775,29 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&gpu::CommandEncoderDescriptor::default());
+        let mesh = |shape| mesh_index(shape, model.meshes().len());
+        if shadow_count > 0 {
+            let geoms = model.geoms().iter().enumerate().filter_map(|(id, geom)| {
+                (geom.cast_shadow && visible(geom.group) && geom.rgba[3] > 0.)
+                    .then_some((mesh(geom.shape), id as u32))
+            });
+            let sites = model.sites().iter().enumerate().filter_map(|(id, site)| {
+                (visible(site.group) && site.rgba[3] > 0.)
+                    .then_some((mesh(site.shape), (model.geoms().len() + id) as u32))
+            });
+            let tendons = tendon_draws
+                .iter()
+                .map(|&(id, _, _, _)| (mesh(Shape::Capsule), id));
+            let surfaces = surface_draws.iter().map(|&(mesh, id, _, _, _)| (mesh, id));
+            let casters: Vec<_> = geoms.chain(sites).chain(tendons).chain(surfaces).collect();
+            self.shadows.render(
+                &mut encoder,
+                shadow_count,
+                &self.instance_buffer,
+                &self.geometry,
+                &casters,
+            );
+        }
         {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("MuJoCo view"),
@@ -476,23 +826,35 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
+            if let Some((pipeline, skybox)) = &self.skybox {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &skybox.binding, &[]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             let mut transparent = Vec::new();
             pass.set_pipeline(&self.pipeline);
-            let mut draw = |mesh, index, depth, alpha| {
-                if alpha >= 1. {
+            let mut draw = |mesh, index, depth, alpha, material: Option<usize>| {
+                let appearance = material.map_or(0, |id| id + 1);
+                if alpha >= 1. && !self.appearances[appearance].transparent {
                     let geometry: &Geometry = &self.geometry[mesh];
+                    pass.set_bind_group(1, &self.appearances[appearance].binding, &[]);
                     pass.set_vertex_buffer(0, geometry.buffer.slice(..));
                     pass.draw(0..geometry.count, index..index + 1);
                 } else if alpha > 0. {
-                    transparent.push((mesh, index, depth));
+                    transparent.push((mesh, index, depth, appearance));
                 }
             };
-            let mesh = |shape| mesh_index(shape, model.meshes().len());
             for (index, (geom, pose)) in model.geoms().iter().zip(data.geom_poses()).enumerate() {
                 if visible(geom.group) {
                     let depth = camera.transform_point(&pose.translation.vector.into()).z;
-                    draw(mesh(geom.shape), index as u32, depth, geom.rgba[3]);
+                    draw(
+                        mesh(geom.shape),
+                        index as u32,
+                        depth,
+                        geom.rgba[3],
+                        geom.material,
+                    );
                 }
             }
             for (index, site) in model.sites().iter().enumerate() {
@@ -505,18 +867,23 @@ impl Renderer {
                         (model.geoms().len() + index) as u32,
                         depth,
                         site.rgba[3],
+                        site.material,
                     );
                 }
             }
-            for (index, depth, alpha) in tendon_draws {
-                draw(mesh(Shape::Cylinder), index, depth, alpha);
+            for (index, depth, alpha, material) in tendon_draws {
+                draw(mesh(Shape::Capsule), index, depth, alpha, material);
+            }
+            for (mesh, index, depth, alpha, material) in surface_draws {
+                draw(mesh, index, depth, alpha, material);
             }
             transparent.sort_by(|a, b| a.2.total_cmp(&b.2));
             if !transparent.is_empty() {
                 pass.set_pipeline(&self.alpha_pipeline);
             }
-            for (mesh, index, _) in transparent {
+            for (mesh, index, _, appearance) in transparent {
                 let geometry = &self.geometry[mesh];
+                pass.set_bind_group(1, &self.appearances[appearance].binding, &[]);
                 pass.set_vertex_buffer(0, geometry.buffer.slice(..));
                 pass.draw(0..geometry.count, index..index + 1);
             }
@@ -527,6 +894,31 @@ impl Renderer {
     }
 }
 
+fn segment_pose(a: V3, b: V3) -> Option<(Isometry3<f64>, f64)> {
+    let delta = b - a;
+    let length = delta.norm();
+    if length <= 1e-15 {
+        return None;
+    }
+    let rotation = UnitQuaternion::rotation_between(&V3::z(), &(delta / length))
+        .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&V3::x_axis(), std::f64::consts::PI));
+    Some((
+        Isometry3::from_parts(Translation3::from((a + b) * 0.5), rotation),
+        length * 0.5,
+    ))
+}
+
+fn scene_lights(model: &Model) -> impl Iterator<Item = (usize, &mujoco_core::Light)> {
+    let headlight = usize::from(model.visual().headlight.active != HeadlightMode::Off);
+    model
+        .lights()
+        .iter()
+        .enumerate()
+        .take(100 - headlight)
+        .filter(|(_, light)| matches!(light.kind, LightKind::Directional | LightKind::Spot))
+        .take(8 - headlight)
+}
+
 fn make_pipeline(
     device: &gpu::Device,
     layout: &gpu::PipelineLayout,
@@ -535,33 +927,42 @@ fn make_pipeline(
     alpha: bool,
 ) -> gpu::RenderPipeline {
     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-        label: Some("MuJoCo meshes"), layout: Some(layout),
+        label: Some("MuJoCo meshes"),
+        layout: Some(layout),
         vertex: gpu::VertexState {
-            module: shader, entry_point: Some("vertex"), compilation_options: Default::default(),
-            buffers: &[
-                gpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: gpu::VertexStepMode::Vertex,
-                    attributes: &gpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                },
-                gpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64, step_mode: gpu::VertexStepMode::Instance,
-                    attributes: &gpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
-                       5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4],
-                },
-            ],
+            module: shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &GEOMETRY_LAYOUTS,
         },
-        primitive: gpu::PrimitiveState { cull_mode: Some(gpu::Face::Back), ..Default::default() },
+        primitive: gpu::PrimitiveState {
+            cull_mode: Some(gpu::Face::Back),
+            ..Default::default()
+        },
         fragment: Some(gpu::FragmentState {
-            module: shader, entry_point: Some("fragment"), compilation_options: Default::default(),
+            module: shader,
+            entry_point: Some(if alpha {
+                "fragment_transparent"
+            } else {
+                "fragment"
+            }),
+            compilation_options: Default::default(),
             targets: &[Some(gpu::ColorTargetState {
-                format, blend: alpha.then_some(gpu::BlendState::ALPHA_BLENDING), write_mask: gpu::ColorWrites::ALL,
+                format,
+                blend: alpha.then_some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
             })],
         }),
         depth_stencil: Some(gpu::DepthStencilState {
-            format: DEPTH, depth_write_enabled: Some(!alpha), depth_compare: Some(gpu::CompareFunction::Less),
-            stencil: gpu::StencilState::default(), bias: gpu::DepthBiasState::default(),
+            format: DEPTH,
+            depth_write_enabled: Some(!alpha),
+            depth_compare: Some(gpu::CompareFunction::Less),
+            stencil: gpu::StencilState::default(),
+            bias: gpu::DepthBiasState::default(),
         }),
-        multisample: gpu::MultisampleState::default(), multiview_mask: None, cache: None,
+        multisample: gpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
     })
 }
 
@@ -584,6 +985,45 @@ fn depth_texture(device: &gpu::Device, width: u32, height: u32) -> gpu::TextureV
         .create_view(&gpu::TextureViewDescriptor::default())
 }
 
+fn skybox_pipeline(
+    device: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    format: gpu::TextureFormat,
+) -> gpu::RenderPipeline {
+    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some("MuJoCo skybox"),
+        layout: Some(layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("sky_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("sky_fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(gpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: gpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(gpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(gpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn dimensions(shape: Shape, size: V3, scale: f64) -> V3 {
     match shape {
         Shape::Plane => V3::new(
@@ -592,17 +1032,19 @@ fn dimensions(shape: Shape, size: V3, scale: f64) -> V3 {
             1.,
         ),
         Shape::Sphere => V3::repeat(size.x),
-        Shape::Capsule => V3::new(size.x, size.x, size.x + size.y),
-        Shape::Cylinder => V3::new(size.x, size.x, size.y),
+        Shape::Capsule | Shape::Cylinder => V3::new(size.x, size.x, size.y),
         Shape::Box | Shape::Ellipsoid => size,
         Shape::Mesh(_) | Shape::HeightField(_) => V3::repeat(1.),
     }
 }
 
 fn transform(pose: &Isometry3<f64>, shape: Shape, dimensions: V3, rgba: [f32; 4]) -> Instance {
-    let matrix = pose
-        .to_homogeneous()
-        .prepend_nonuniform_scaling(&dimensions);
+    let (scale, capsule_half_length) = if shape == Shape::Capsule {
+        (V3::repeat(dimensions.x), dimensions.z as f32)
+    } else {
+        (dimensions, -1.)
+    };
+    let matrix = pose.to_homogeneous().prepend_nonuniform_scaling(&scale);
     let rotation = pose.rotation.to_rotation_matrix();
     let normal_scale = if shape == Shape::Ellipsoid {
         dimensions.map(f64::recip)
@@ -616,7 +1058,7 @@ fn transform(pose: &Isometry3<f64>, shape: Shape, dimensions: V3, rgba: [f32; 4]
                 (rotation[(0, column)] * normal_scale[column]) as f32,
                 (rotation[(1, column)] * normal_scale[column]) as f32,
                 (rotation[(2, column)] * normal_scale[column]) as f32,
-                0.,
+                if column == 0 { capsule_half_length } else { 0. },
             ]
         }),
         rgba,
@@ -627,14 +1069,21 @@ fn mesh_index(shape: Shape, mesh_count: usize) -> usize {
     match shape {
         Shape::Plane => 0,
         Shape::Box => 1,
-        Shape::Sphere | Shape::Capsule | Shape::Ellipsoid => 2,
+        Shape::Sphere | Shape::Ellipsoid => 2,
         Shape::Cylinder => 3,
-        Shape::Mesh(index) => 4 + index,
-        Shape::HeightField(index) => 4 + mesh_count + index,
+        Shape::Capsule => 4,
+        Shape::Mesh(index) => FIRST_MODEL_MESH + index,
+        Shape::HeightField(index) => FIRST_MODEL_MESH + mesh_count + index,
     }
 }
 
-fn tendon_segments(model: &Model, data: &Data, path: &[TendonPoint], mut draw: impl FnMut(V3, V3)) {
+fn tendon_segments(
+    model: &Model,
+    data: &Data,
+    path: &[TendonPoint],
+    curve_points: u16,
+    mut draw: impl FnMut(V3, V3),
+) {
     let position = |point| match point {
         TendonPoint::Site(point)
         | TendonPoint::Wrap {
@@ -684,9 +1133,10 @@ fn tendon_segments(model: &Model, data: &Data, path: &[TendonPoint], mut draw: i
                 if angle < -1e-6 {
                     angle += std::f64::consts::TAU;
                 }
-                let count = (angle.max(0.) / std::f64::consts::PI * 24.)
+                let max_segments = f64::from(curve_points - 1);
+                let count = (angle.max(0.) / std::f64::consts::PI * max_segments)
                     .round()
-                    .clamp(1., 24.) as u32;
+                    .clamp(1., max_segments) as u32;
                 let mut start = a;
                 for segment in 1..count {
                     let fraction = segment as f64 / count as f64;
@@ -709,6 +1159,7 @@ fn vertex(point: V3, normal: V3) -> Vertex {
     Vertex {
         position: point.cast::<f32>().into(),
         normal: normal.cast::<f32>().into(),
+        uv: [(0.5 + 0.5 * point.x) as f32, (0.5 - 0.5 * point.y) as f32],
     }
 }
 
@@ -739,7 +1190,9 @@ fn cube() -> Vec<Vertex> {
             (1., 1.),
             (-1., 1.),
         ] {
-            vertices.push(vertex(normal + x * axis + y * tangent, normal));
+            let mut corner = vertex(normal + x * axis + y * tangent, normal);
+            corner.uv = [(0.5 + 0.5 * x) as f32, (0.5 - 0.5 * y) as f32];
+            vertices.push(corner);
         }
     }
     vertices
@@ -759,11 +1212,16 @@ fn sphere() -> Vec<Vertex> {
     };
     for row in 0..rows {
         for col in 0..cols {
-            let a = point(row, col);
-            let b = point(row + 1, col);
-            let c = point(row + 1, col + 1);
-            let d = point(row, col + 1);
-            vertices.extend([a, b, c, a, c, d].map(|p| vertex(p, p)));
+            let a = (row, col);
+            let b = (row + 1, col);
+            let c = (row + 1, col + 1);
+            let d = (row, col + 1);
+            vertices.extend([a, b, c, a, c, d].map(|(r, c)| {
+                let point = point(r, c);
+                let mut corner = vertex(point, point);
+                corner.uv = [c as f32 / cols as f32, r as f32 / rows as f32];
+                corner
+            }));
         }
     }
     vertices
@@ -782,13 +1240,18 @@ fn cylinder() -> Vec<Vertex> {
         let b = radial(i + 1);
         let (bottom_a, bottom_b) = (a - up, b - up);
         let (top_a, top_b) = (a + up, b + up);
+        let side = |point: V3, normal, col| {
+            let mut corner = vertex(point, normal);
+            corner.uv = [col as f32 / segments as f32, (0.5 - 0.5 * point.z) as f32];
+            corner
+        };
         vertices.extend([
-            vertex(bottom_a, a),
-            vertex(bottom_b, b),
-            vertex(top_b, b),
-            vertex(bottom_a, a),
-            vertex(top_b, b),
-            vertex(top_a, a),
+            side(bottom_a, a, i),
+            side(bottom_b, b, i + 1),
+            side(top_b, b, i + 1),
+            side(bottom_a, a, i),
+            side(top_b, b, i + 1),
+            side(top_a, a, i),
             vertex(up, up),
             vertex(top_a, up),
             vertex(top_b, up),
@@ -803,15 +1266,27 @@ fn cylinder() -> Vec<Vertex> {
 fn triangles(mesh: &Mesh, attributes: &MeshAttributes) -> Vec<Vertex> {
     mesh.faces
         .iter()
-        .zip(&attributes.face_normals)
-        .flat_map(|(face, normal_indices)| {
+        .zip(
+            attributes
+                .face_normals
+                .iter()
+                .zip(&attributes.face_texcoords),
+        )
+        .flat_map(|(face, (normal_indices, texcoord_indices))| {
             let mut vertices = face_vertices(face.map(|i| mesh.vertices[i as usize]));
-            for (vertex, &index) in vertices.iter_mut().zip(normal_indices) {
+            for ((vertex, &index), &texcoord) in vertices
+                .iter_mut()
+                .zip(normal_indices)
+                .zip(texcoord_indices)
+            {
                 if let Some(&normal) = attributes.normals.get(index as usize) {
                     let alignment = Vector3::from(normal).dot(&Vector3::from(vertex.normal));
                     if !attributes.texcoords.is_empty() || alignment >= 0.8 {
                         vertex.normal = normal;
                     }
+                }
+                if let Some(&uv) = attributes.texcoords.get(texcoord as usize) {
+                    vertex.uv = uv;
                 }
             }
             vertices

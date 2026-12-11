@@ -46,7 +46,7 @@ def test_example_exports_and_steps(tmp_path):
         bundle.compile(parameters={"spacing": True})
 
 
-def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
+def test_repositories_precedence_and_snapshot_memory(tmp_path, monkeypatch):
     store = MemoryStore()
     repo = AssetRepository()
     repo.mount("repo", store, prefix="version")
@@ -77,10 +77,14 @@ def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
     model = world.model
     assert model.ngeom == 2
     assert model.geom(world.exports["box/from_import"]).size[0] == pytest.approx(0.5)
+    # A bundle is a snapshot of its sources; loading again picks up store changes.
     obstore.put(store, "version/settings.json", b'{"size":0.8}')
-    obstore.delete(store, "version/root/world.jsx")
     model = bundle.compile().model
+    assert model.geom("from_load").size[0] == pytest.approx(0.5)
+    model = repo.load("@repo/root/world.jsx").compile().model
     assert model.geom("from_load").size[0] == pytest.approx(0.8)
+    obstore.delete(store, "version/root/world.jsx")
+    assert bundle.compile().model.ngeom == 2
 
     with pytest.raises(ValueError, match="unknown asset repository"):
         repo.load("@unmounted/world.jsx")
@@ -95,7 +99,7 @@ def test_repositories_precedence_and_live_memory(tmp_path, monkeypatch):
     repo["repo"] = replacement
     obstore.put(replacement, "root/world.jsx", b'export default () => <mujoco/>;')
     assert repo.load("@repo/root/world.jsx").compile().model.ngeom == 0
-    assert bundle.compile().model.geom("from_load").size[0] == pytest.approx(0.8)
+    assert bundle.compile().model.geom("from_load").size[0] == pytest.approx(0.5)
     source_root = tmp_path / "project"
     source_root.mkdir()
     external = tmp_path / "external.jsx"
@@ -146,17 +150,16 @@ def test_typescript_world_and_schema(tmp_path, mounted):
           </worldbody></mujoco>;
         }
     """)
-    repo = AssetRepository()
-    repo["worlds"] = LocalStore(tmp_path)
-    bundle = repo.load("@worlds/world.tsx" if mounted else entry)
-    assert bundle.schema == {"radius": {"type": "number", "default": 0.2}}
-
     (tmp_path / "dimensions.ts").write_text("""
         export type Size = {radius: number};
         export function twice(value: number): number {
           return value * 2;
         }
     """)
+    repo = AssetRepository()
+    repo["worlds"] = LocalStore(tmp_path)
+    bundle = repo.load("@worlds/world.tsx" if mounted else entry)
+    assert bundle.schema == {"radius": {"type": "number", "default": 0.2}}
     world = bundle.compile(parameters={"radius": 0.3})
     assert world.model.geom(world.exports["ball"]).size[0] == pytest.approx(0.6)
 
@@ -201,15 +204,17 @@ def test_object_store_http_get_once(tmp_path):
             url = f"http://127.0.0.1:{server.server_port}"
             repo = AssetRepository()
             repo["http"] = HTTPStore(url, client_options={"allow_http": True})
+            # Loading reads the entry and its static imports; compiles read the rest
+            # once and reuse it.
             bundle = repo.load("@http/model.jsx")
-            assert reads == ["/model.jsx"]
+            assert reads == ["/model.jsx", "/data.json"]
             model = bundle.compile().model
             bundle.compile()
         finally:
             server.shutdown()
             thread.join()
     assert model.geom_size[0, 0] == pytest.approx(0.2)
-    assert reads == ["/model.jsx", "/data.json", "/data.json"]
+    assert reads == ["/model.jsx", "/data.json"]
 
 
 def test_bundled_obstore_operations():

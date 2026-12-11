@@ -1,21 +1,26 @@
 use nalgebra::DMatrix;
 
+use super::passive::{force_coefficient, force_slope};
 use super::{ConstraintKind, Data, Model, Vec3, dot, solve_factored, tendon_wrap};
 use crate::{
     Shape, TendonPoint,
-    mjcf::{SpatialWrap, TendonPath, Transmission},
+    mjcf::{ActuatorTransmission, SpatialWrap, TendonPath, Transmission},
 };
 
 pub(super) struct TendonState {
     pub actuator_force: f64,
+    pub electrical_actuator_force: f64,
     pub inverse_weight: f64,
     pub limit_row: Option<(usize, f64)>,
+    pub limit_impedance: Option<f64>,
     pub length: f64,
     pub speed: f64,
     pub reference_length: f64,
     pub spring_range: [f64; 2],
-    bias: f64,
-    moment: Vec<f64>,
+    pub(super) damping: [f64; 3],
+    pub(super) effective_armature: f64,
+    pub(super) bias: f64,
+    pub(super) moment: Vec<f64>,
     path: Vec<TendonPoint>,
     mass_entries: Vec<(usize, usize)>,
 }
@@ -31,10 +36,17 @@ impl TendonState {
                 parents[pair[1]] = Some(pair[0]);
             }
         }
+        let mut armatures: Vec<_> = model.tendons.iter().map(|tendon| tendon.armature).collect();
+        for actuator in &model.actuators {
+            if let crate::mjcf::ActuatorTransmission::Tendon(tendon) = actuator.transmission {
+                armatures[tendon] += actuator.armature * actuator.gear[0].powi(2);
+            }
+        }
         model
             .tendons
             .iter()
-            .map(|tendon| {
+            .zip(armatures)
+            .map(|(tendon, effective_armature)| {
                 let columns = tendon.path.columns(model);
                 let mut mass_entries = Vec::new();
                 // MuJoCo projects tendon inertia and damping onto the body tree's sparse matrix.
@@ -50,12 +62,16 @@ impl TendonState {
                 }
                 Self {
                     actuator_force: 0.,
+                    electrical_actuator_force: 0.,
                     inverse_weight: 0.,
                     limit_row: None,
+                    limit_impedance: None,
                     length: 0.,
                     speed: 0.,
                     reference_length: 0.,
                     spring_range: [0.; 2],
+                    damping: tendon.damping,
+                    effective_armature,
                     bias: 0.,
                     moment: vec![0.; model.nv],
                     path: Vec::new(),
@@ -79,6 +95,47 @@ impl Data {
         self.tendons.get(id).map(|state| state.path.as_slice())
     }
 
+    pub(crate) fn tendon_limit_impedance(&self, id: usize) -> Option<f64> {
+        self.tendons.get(id)?.limit_impedance
+    }
+
+    pub(crate) fn tendon_catenary(
+        &self,
+        model: &Model,
+        id: usize,
+        points: u16,
+    ) -> Option<Vec<Vec3>> {
+        let tendon = model.tendons.get(id)?;
+        let TendonPath::Spatial(path) = &tendon.path else {
+            return None;
+        };
+        let [SpatialWrap::Site(_), SpatialWrap::Site(_)] = path.as_slice() else {
+            return None;
+        };
+        let [TendonPoint::Site(start), TendonPoint::Site(end)] = self.tendon_path(id)? else {
+            return None;
+        };
+        let gravity = model.effective_gravity();
+        if points < 3
+            || gravity.norm() <= 1e-15
+            || tendon.damping != [0.; 3]
+            || tendon.friction_loss != 0.
+            || model.actuators.iter().any(|actuator| {
+                matches!(actuator.transmission, ActuatorTransmission::Tendon(target) if id == target)
+            })
+        {
+            return None;
+        }
+        let length = if tendon.stiffness != [0.; 3] {
+            let [lower, upper] = self.tendon_spring_range(id, tendon);
+            (lower == 0. && upper > 0.).then_some(upper)?
+        } else {
+            let [lower, upper] = tendon.range?;
+            (lower == 0. && self.tendons[id].length < upper).then_some(upper)?
+        };
+        Some(catenary(*start, *end, gravity, length, points))
+    }
+
     pub(super) fn initialize_tendon_lengths(&mut self, model: &Model) {
         for (state, tendon) in self.tendons.iter_mut().zip(&model.tendons) {
             state.reference_length = state.length;
@@ -91,21 +148,15 @@ impl Data {
         {
             return;
         }
-        let mut spring = self.qpos.clone();
-        for joint in &model.joints {
-            if joint.dofs().len() == 1 {
-                spring[joint.qpos] = joint.spring_reference;
-            }
-        }
-        if spring != self.qpos {
-            std::mem::swap(&mut self.qpos, &mut spring);
+        if model.qpos_spring != self.qpos {
+            let previous = std::mem::replace(&mut self.qpos, model.qpos_spring.clone());
             self.kinematics(model);
             for (state, tendon) in self.tendons.iter_mut().zip(&model.tendons) {
                 if tendon.spring_range.is_none() {
                     state.spring_range = [state.length; 2];
                 }
             }
-            self.qpos = spring;
+            self.qpos = previous;
             self.kinematics(model);
         }
     }
@@ -126,7 +177,7 @@ impl Data {
                     }
                 }
                 TendonPath::Spatial(path) => {
-                    self.spatial_tendon(model, path, tendon.armature != 0., state)
+                    self.spatial_tendon(model, path, state.effective_armature != 0., state)
                 }
             }
             state.speed = dot(&state.moment, &self.qvel);
@@ -236,30 +287,59 @@ impl Data {
         }
     }
 
-    pub(super) fn transmission_velocity(&self, model: &Model, target: Transmission) -> f64 {
-        match target {
-            Transmission::Joint(id) => self.qvel[model.joints[id].dof],
-            Transmission::Tendon(id) => self.tendons[id].speed,
-        }
-    }
-
     pub(super) fn tendon_passive(&mut self, model: &Model) {
         for (id, tendon) in model.tendons.iter().enumerate() {
             let state = &self.tendons[id];
-            let length = state.length;
-            let velocity = state.speed;
-            let [lower, upper] = state.spring_range;
-            let displacement = length - length.clamp(lower, upper);
-            let [k0, k1, k2] = tendon.stiffness;
-            let [b0, b1, b2] = tendon.damping;
-            let spring = displacement * (k0 + displacement * (k1 + displacement * k2));
-            let damper = velocity * (b0 + velocity.abs() * (b1 + velocity.abs() * b2));
+            let force = self.tendon_passive_force(model, id);
             state.add_matrix(&mut self.mass, tendon.armature);
             for (dof, &coefficient) in state.moment.iter().enumerate() {
-                self.passive[dof] -= coefficient * (spring + damper);
+                self.passive[dof] += coefficient * force;
                 self.bias[dof] += coefficient * tendon.armature * state.bias;
             }
         }
+        for actuator in model
+            .actuators
+            .iter()
+            .filter(|actuator| actuator.armature != 0.)
+        {
+            let gear_squared = actuator.gear[0].powi(2);
+            let reflected_mass = actuator.armature * gear_squared;
+            match actuator.transmission.target() {
+                Some(Transmission::Joint(id)) => {
+                    for dof in model.joints[id].dofs() {
+                        self.mass[(dof, dof)] += reflected_mass;
+                    }
+                }
+                Some(Transmission::Tendon(id)) => {
+                    let tendon = &self.tendons[id];
+                    tendon.add_matrix(&mut self.mass, reflected_mass);
+                    for (dof, coefficient) in tendon.moment.iter().enumerate() {
+                        self.bias[dof] += coefficient * reflected_mass * tendon.bias;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub(super) fn tendon_passive_force(&self, model: &Model, id: usize) -> f64 {
+        let tendon = &model.tendons[id];
+        let state = &self.tendons[id];
+        let displacement = super::plasticity::tendon_spring_displacement(
+            state.length,
+            self.tendon_spring_range(id, tendon),
+        );
+        let spring = if model.springs_enabled {
+            displacement * force_coefficient(tendon.stiffness, displacement)
+        } else {
+            0.
+        };
+        let damper = if model.dampers_enabled {
+            state.speed * force_coefficient(state.damping, state.speed.abs())
+        } else {
+            0.
+        };
+        -(spring + damper)
     }
 
     pub(super) fn tendon_weights(&mut self, model: &Model) {
@@ -273,17 +353,23 @@ impl Data {
     pub(super) fn add_tendon_rows(&mut self, model: &Model) {
         for (id, tendon) in model.tendons.iter().enumerate() {
             let inverse_weight = Some(self.tendons[id].inverse_weight);
-            if tendon.friction_loss > 0. {
+            if model.friction_loss_enabled && tendon.friction_loss > 0. {
                 self.joint_row.copy_from_slice(&self.tendons[id].moment);
+                let row = self.constraints.len();
                 self.add_position_row(
                     tendon.friction,
                     0.,
-                    model.timestep,
+                    model,
                     ConstraintKind::FrictionLoss(tendon.friction_loss),
                     inverse_weight,
                 );
+                if let Some(loads) = &mut self.wrench_rows
+                    && self.constraints.len() > row
+                {
+                    loads.tendons.push((id, row, 1.));
+                }
             }
-            if let Some([lower, upper]) = tendon.range {
+            if let Some([lower, upper]) = tendon.range.filter(|_| model.limits_enabled) {
                 let length = self.tendons[id].length;
                 for (distance, sign) in [(length - lower, 1.), (upper - length, -1.)] {
                     if distance >= tendon.limit.margin {
@@ -295,17 +381,25 @@ impl Data {
                         *row = coefficient * sign;
                     }
                     let index = self.constraints.len();
-                    self.add_position_row(
-                        tendon.limit,
-                        distance,
-                        model.timestep,
-                        ConstraintKind::ContactOrLimit,
-                        inverse_weight,
-                    );
-                    if self.constraints.len() > index {
-                        self.tendons[id]
-                            .limit_row
-                            .get_or_insert((index, distance - tendon.limit.margin));
+                    let position = distance - tendon.limit.margin;
+                    let impedance = Self::position_impedance(tendon.limit, position);
+                    if self
+                        .add_position_row_with_impedance(
+                            tendon.limit,
+                            position,
+                            model,
+                            ConstraintKind::Limit,
+                            inverse_weight,
+                            impedance,
+                            0.,
+                        )
+                        .is_some()
+                    {
+                        self.tendons[id].limit_impedance = Some(impedance);
+                        self.tendons[id].limit_row.get_or_insert((index, position));
+                        if let Some(loads) = &mut self.wrench_rows {
+                            loads.tendons.push((id, index, sign));
+                        }
                     }
                 }
             }
@@ -313,13 +407,50 @@ impl Data {
     }
 
     pub(super) fn add_implicit_tendon_damping(&mut self, model: &Model) {
-        for (id, tendon) in model.tendons.iter().enumerate() {
-            let speed = self.tendons[id].speed.abs();
-            let [b0, b1, b2] = tendon.damping;
-            self.tendons[id].add_matrix(
+        for state in &self.tendons {
+            state.add_matrix(
                 &mut self.factor,
-                model.timestep * (b0 + speed * (2. * b1 + 3. * speed * b2)),
+                model.timestep * force_slope(state.damping, state.speed.abs()),
             );
+        }
+    }
+
+    pub(super) fn add_discrete_tendon_terms(&mut self, model: &Model, metric: &mut DMatrix<f64>) {
+        let dt = model.timestep;
+        for (id, tendon) in model.tendons.iter().enumerate() {
+            let state = &self.tendons[id];
+            let displacement = super::plasticity::tendon_spring_displacement(
+                state.length,
+                self.tendon_spring_range(id, tendon),
+            );
+            let stiffness = if model.springs_enabled && displacement != 0. {
+                force_slope(tendon.stiffness, displacement).max(0.)
+            } else {
+                0.
+            };
+            let damping = if model.dampers_enabled {
+                force_slope(state.damping, state.speed.abs()).max(0.)
+            } else {
+                0.
+            };
+            let scale = dt * (damping + dt * stiffness);
+            if scale != 0. {
+                let columns = state
+                    .moment
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value != 0.);
+                for (row, &left) in columns.clone() {
+                    self.discrete_coupled_dofs[row] = true;
+                    for (column, &right) in columns.clone() {
+                        metric[(row, column)] += scale * left * right;
+                    }
+                }
+            }
+            let shift = dt * stiffness * state.speed;
+            for (force, coefficient) in self.smooth_force.iter_mut().zip(&state.moment) {
+                *force -= shift * coefficient;
+            }
         }
     }
 
@@ -338,6 +469,9 @@ impl Data {
             JointLimitPosition | TendonLimitPosition => distance,
             JointLimitVelocity | TendonLimitVelocity => dot(jacobian, &self.qvel),
             _ => {
+                if let Some(&force) = self.dual_force.get(row) {
+                    return force;
+                }
                 let constraint = self.constraints[row];
                 let residual = dot(jacobian, &self.qacc) - constraint.acceleration;
                 -constraint.derivatives(residual).0
@@ -361,4 +495,50 @@ pub(super) fn add_moment(
             }
         }
     }
+}
+
+fn catenary(start: Vec3, end: Vec3, gravity: Vec3, length: f64, points: u16) -> Vec<Vec3> {
+    let displacement = end - start;
+    if displacement.norm() >= length {
+        return vec![start, end];
+    }
+    let up = -gravity.normalize();
+    let rise = displacement.dot(&up);
+    let horizontal = displacement - rise * up;
+    let span = horizontal.norm();
+    let across = horizontal.try_normalize(1e-15).unwrap_or_default();
+    if length > 100. * span {
+        let drop = (length * length - span * span).sqrt();
+        let y = 0.5 * (rise - drop);
+        let x = -span * y / drop;
+        return vec![start, start + x * across + y * up, end];
+    }
+
+    // With a the catenary scale, x = span/(2a) solves sinh(x)/x = horizontal_length/span.
+    let ratio = ((length - rise) * (length + rise)).sqrt() / span;
+    if ratio <= 1. {
+        return vec![start, end];
+    }
+    let (mut low, mut high): (f64, f64) = (0., 8.);
+    for _ in 0..52 {
+        let x = (low + high) * 0.5;
+        if x.sinh() / x < ratio {
+            low = x;
+        } else {
+            high = x;
+        }
+    }
+    let a = span / (low + high);
+    let center = span * 0.5 - a * (rise / length).atanh();
+
+    let mut curve = Vec::with_capacity(points as usize);
+    curve.push(start);
+    // Match MuJoCo's horizontal sampling and explicitly retain the endpoints.
+    for i in 1..points - 1 {
+        let x = span * f64::from(i) / f64::from(points);
+        let y = 2. * a * (x / (2. * a)).sinh() * ((0.5 * x - center) / a).sinh();
+        curve.push(start + x * across + y * up);
+    }
+    curve.push(end);
+    curve
 }

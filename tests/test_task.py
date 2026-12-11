@@ -140,3 +140,72 @@ def test_invalid_embedded_task_metadata(data, error):
     )
     with pytest.raises(ValueError, match=error):
         CompiledWorld.from_model(model)
+
+
+def test_task_predicate_operators_contacts_and_metadata(tmp_path):
+    entry = tmp_path / "predicates.tsx"
+    entry.write_text("""
+import {e, task} from "mjcf";
+
+export default function World() {
+  const z = e.qpos("drop");
+  task.initial("drop", 0.5);
+  task.subgoal("low", e.lt(z, 0.2));
+  task.subgoal("touching", e.contact([{body: "ball"}], ["floor"]));
+  task.success(e.or(e.contact(["sphere"]), e.gt(z, 10)));
+  task.reward(e.add(e.maximum(z, 0), e.sqrt(e.sum([1, 3]))));
+  task.observe("stats", [e.amax([z, 2]), e.amin([z, 2]), e.exp(0), e.float(e.any([false, true]))]);
+  task.instruction("drop the ball", ["let it fall"]);
+  task.meta({id: "T001", tier: "atomic"});
+  task.meta({family: "test"});
+  return <mujoco>
+    <worldbody>
+      <geom name="floor" type="plane" size={[1, 1, 0.1]}/>
+      <body name="ball"><joint name="drop" type="slide" axis={[0, 0, 1]}/><geom name="sphere" type="sphere" size={0.05} mass={1}/></body>
+    </worldbody>
+  </mujoco>;
+}
+""")
+    task = AssetRepository().load(entry).compile().task
+    assert task.instructions == ("drop the ball", "let it fall")
+    assert task.metadata == {"id": "T001", "tier": "atomic", "family": "test"}
+    assert task.subgoal_names == ("low", "touching")
+    data = task.reset(seed=0)
+    observation, reward, _, _, info = task.evaluate(data)
+    assert reward == pytest.approx(2.5)
+    np.testing.assert_allclose(observation["stats"], [2, 0.5, 1, 1])
+    assert info == {"success": False, "reset_valid": True, "subgoals": {"low": False, "touching": False}}
+    for _ in range(400):
+        mujoco.mj_step(task.model, data)
+    mujoco.mj_forward(task.model, data)
+    info = task.record_tick(data)[4]
+    assert info["success"] and info["subgoals"] == {"low": True, "touching": True}
+
+
+def test_bundle_caches_modules_and_files_across_compiles(tmp_path):
+    (tmp_path / "size.ts").write_text("export const SIZE = 0.1;\n")
+    (tmp_path / "data.json").write_text('{"mass": 2}\n')
+    entry = tmp_path / "world.tsx"
+    entry.write_text("""
+import {rng} from "mjcf";
+import {SIZE} from "./size.ts";
+import data from "./data.json";
+
+export default function World() {
+  return <mujoco><worldbody>
+    <body><freejoint/><geom type="sphere" size={SIZE + rng.float(0, 0.01)} mass={data.mass}/></body>
+  </worldbody></mujoco>;
+}
+""")
+    bundle = AssetRepository().load(entry)
+    first = bundle.compile(seed=3)
+    # The bundle is a snapshot: later edits are not seen until the entry is loaded again.
+    (tmp_path / "size.ts").write_text("export const SIZE = 0.5;\n")
+    (tmp_path / "data.json").write_text('{"mass": 9}\n')
+    again = bundle.compile(seed=3)
+    assert again.model.geom_size[0, 0] == pytest.approx(first.model.geom_size[0, 0])
+    assert again.model.body_mass[1] == pytest.approx(2)
+    assert bundle.compile(seed=4).model.geom_size[0, 0] != pytest.approx(first.model.geom_size[0, 0])
+    reloaded = AssetRepository().load(entry).compile(seed=3)
+    assert reloaded.model.geom_size[0, 0] > 0.5
+    assert reloaded.model.body_mass[1] == pytest.approx(9)

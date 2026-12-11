@@ -246,7 +246,96 @@ declare namespace JSX {
         (Self extends { props: infer Props } ? Props :
          Self extends { children: unknown } ? {} : Self) & { name?: string };
 }
-declare module "mjcf";
+declare module "mjcf" {
+    /** An MJCF element: tag, string attributes and children. */
+    export interface Element {
+        readonly tag: string;
+        readonly attributes: Readonly<Record<string, string>>;
+        readonly children: readonly Element[];
+    }
+    /** A task expression node, evaluated by the task runtime. */
+    export interface Expr { readonly op: string }
+    type Operand = Expr | number | boolean | readonly (Expr | number | boolean | readonly number[])[];
+    /** A deterministic random stream seeded by the compile seed. */
+    export interface Stream {
+        float(low?: number, high?: number): number;
+        /** An integer in [low, high). */
+        integer(low: number, high: number): number;
+        normal(mean?: number, deviation?: number): number;
+        bool(probability?: number): boolean;
+        vector(length: number, low?: number, high?: number): number[];
+        choice<T>(values: readonly T[]): T;
+        fork(label: string | number): Stream;
+    }
+    export const rng: Stream;
+    export function inline<P>(render: (self: { props: P }) => unknown): (self: { props: P }) => unknown;
+    export function rename<T extends Element>(node: T, prefix: string): T;
+    export function remove<T extends Element>(node: T, tag: string, name: string): T;
+    export function update<T extends Element>(node: T, tag: string, name: string | undefined, attributes: Record<string, unknown>): T;
+    export function withChildren<T extends Element>(node: T, children: readonly unknown[]): T;
+    export function tree(data: { tag: string; attributes?: Record<string, unknown>; children?: readonly unknown[]; file?: string; line?: number }): Element;
+    /** Build-time content: `.json`/`.yaml` values and `.xml` element trees. */
+    export function load(alias: string): any;
+    export function exists(alias: string): boolean;
+    type Unary = (a: Operand) => Expr;
+    type Binary = (a: Operand, b: Operand) => Expr;
+    type GeomSet = readonly (string | { body: string })[];
+    export const e: {
+        abs: Unary; cos: Unary; sin: Unary; arccos: Unary; neg: Unary; norm: Unary; unit: Unary; not: Unary;
+        all: Unary; any: Unary; float: Unary; qinv: Unary; tanh: Unary; sqrt: Unary; exp: Unary; sum: Unary;
+        amax: Unary; amin: Unary;
+        add: Binary; sub: Binary; mul: Binary; div: Binary; minimum: Binary; maximum: Binary; lt: Binary;
+        le: Binary; gt: Binary; ge: Binary; and: Binary; or: Binary; dot: Binary; cross: Binary; qmul: Binary;
+        rotate: Binary;
+        clip(value: Operand, low: Operand, high: Operand): Expr;
+        select(condition: Operand, yes: Operand, no: Operand): Expr;
+        qpos(joint: string): Expr;
+        qvel(joint: string): Expr;
+        state(name: string): Expr;
+        pos(kind: "body" | "geom" | "site" | "camera", name: string): Expr;
+        quat(kind: "body" | "geom" | "site" | "camera", name: string): Expr;
+        index(value: Operand, at: number | readonly number[]): Expr;
+        uniform(low: number, high: number): Expr;
+        normal(mean: number, deviation: number): Expr;
+        choice(values: readonly unknown[]): Expr;
+        coverage(goal: Operand, pose: Operand, a: unknown, b: unknown): Expr;
+        bottom(body: string, quat?: readonly number[]): Expr;
+        sampled_contact(a: readonly string[], b: readonly string[], slack?: number): Expr;
+        /** Whether a geom of `a` touches a geom of `b` (any other geom when `b` is empty). */
+        contact(a: GeomSet, b?: GeomSet): Expr;
+    };
+    export const dist: { constant(value: Operand): Expr; uniform: typeof e.uniform; normal: typeof e.normal; choice: typeof e.choice };
+    type KeyCommand =
+        | { type: "increment"; control: string; rate: number; range?: [number, number] }
+        | { type: "set"; control: string; value: number }
+        | { type: "rotate"; controls: readonly string[]; axis: "x" | "y" | "z"; rate: number };
+    export const task: {
+        initial(joint: string, value: Operand, index?: number | readonly number[]): void;
+        initialVelocity(joint: string, value: Operand, index?: number | readonly number[]): void;
+        target(joint: string, value: Operand, index?: number | readonly number[]): void;
+        separate(moving: readonly string[], fixed: readonly string[], distance: number, attempts?: number): void;
+        observe(name: string, value: Operand): void;
+        observe(value: Operand): void;
+        state(name: string, initial: Operand, update: Operand): Expr;
+        reward(value: Operand): void;
+        success(value: Operand): void;
+        terminate(value: Operand): void;
+        controls(names: readonly string[], initial: readonly Operand[], osc?: { instance: string; joints: readonly string[] }): void;
+        keyboard(bindings: readonly { code: string; label: string; command: KeyCommand }[]): void;
+        settle(steps: number): void;
+        horizon(steps: number): void;
+        controller(name: string): void;
+        camera(name: string): void;
+        groups(groups: readonly number[]): void;
+        image(width: number, height: number): void;
+        /** Natural-language instructions (paraphrases) for the task. */
+        instruction(...texts: (string | readonly string[])[]): void;
+        /** A named sub-goal, reported in `info["subgoals"]`. */
+        subgoal(name: string, value: Operand): void;
+        /** Free-form JSON metadata, merged across calls. */
+        meta(value: Record<string, unknown>): void;
+    };
+}
 declare module "*.xml" {
     const tree: any;
     export default tree;

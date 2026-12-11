@@ -134,15 +134,72 @@ discarding separate visual geometry, and stripping mesh paths. Use
 `<mujoco><compiler strippath="false" discardvisual="false"/></mujoco>`
 inside the robot to keep relative asset paths and authored visual geoms.
 The supported URDF mesh formats are OBJ, binary STL, and MuJoCo MSH. Mesh
-normals and texture coordinates travel in the MJB. The viewer uses the
-normals for lighting. Texture mapping remains unsupported.
+names, normals, and texture coordinates travel in the MJB. Export preserves
+MuJoCo's mesh sharing rules for filenames and scales. The viewer uses the
+normals for lighting. MJCF textures from PNG files and built-in patterns
+travel in the MJB too. The viewer draws color textures on meshes and
+primitives and supports cubemaps and skyboxes.
+
+URDF files can use `inertiafromgeom`, `boundmass`, `boundinertia`,
+`balanceinertia`, and `settotalmass` in their MuJoCo compiler extension.
+The resulting masses and inertias are part of the compiled MJB.
+`alignfree` aligns eligible floating links with their inertial frames.
+MJCF models can override that choice on a `<freejoint>`. Author explicit
+keyframe values in the aligned coordinates when using this option.
+
+MJCF supports body gravity compensation and joint `actuatorgravcomp`, which
+counts compensation toward the joint's actuator force limit. MJCF and the
+URDF MuJoCo option extension both support the gravity disable flag.
+
+Scalar joint and tendon actuators support integrated velocity control, filtered
+position control, and general integrator, filter, and exact-filter dynamics with
+fixed or affine gains. Hermetic MJBs carry actuator limits and keyframe
+activation values.
+Muscle actuators on scalar joints and tendons support authored length ranges,
+transmission limits, and simulation-based range calculation. MJB export
+preserves the compiled range and reference acceleration.
+PID actuators on scalar joints and tendons expose their position, velocity,
+and feedforward inputs as separate browser controls. Their control limits,
+slew rate, and integral state are included in hermetic MJBs.
+DC motors on scalar joints and tendons support voltage and controller inputs,
+electrical limits, thermal dynamics, cogging, and LuGre friction. Passive motors
+require zero control slots.
+Single-output actuators on ball and free joints support the full MuJoCo gear
+vector in both the joint and parent frames. Ball-joint position setpoints
+wrap across full turns.
+Site actuators can apply a force and torque at a site or track motion
+relative to a reference site. Slider-crank actuators use two sites and a
+rod length. These transmission settings carry through MJB export.
+Orientation actuators can target a ball joint or the relative rotation of
+two sites. The browser exposes exponential-map or quaternion controls in
+MuJoCo order. MJB export preserves all three torque outputs, vector sensors,
+and integrated setpoint state.
+
+MJCF mesh assets support the `legacy`, `exact`, `convex`, and `shell`
+inertia modes. The compiler can fit primitive geoms to meshes using the
+equivalent inertia box or the mesh bounds with `fitaabb`.
+The browser uses the collision hull stored in a MuJoCo 4.0.1 MJB, including
+hulls compiled with `maxhullvert`. Compile models that set `maxhullvert`
+with upstream MuJoCo before exporting them for browser playback.
+
+Cameras and lights support fixed, body-tracking, center-of-mass-tracking, and
+target-body modes. Hermetic MJBs preserve the target bodies and reference poses,
+so the browser can follow a moving target without the source model.
+
+Rigid MJCF `<frame>` elements can nest and assign a default class to their
+contents. The compiler applies frame poses to bodies, geoms, joints, inertials,
+sites, cameras, and lights before MJB export. MJCF honors the compiler's
+`eulerseq` for both intrinsic and extrinsic axes.
 
 ## Supported worlds
 
 The browser smoke suite exercises `@examples/world`, `@examples/controllers`,
 and `@pusht/pusht`. With the Panda assets fetched, generate fixtures with
 `MUJOCO_WORLD_TEST_PANDA=1` to include `@examples/panda`. The browser engine
-supports slide, hinge, ball, and free joints, scalar joint equalities, Euler, RK4, and selected
+supports slide, hinge, ball, and free joints, scalar joint and tendon equalities,
+and body or site `connect` and `weld` equalities. MJB export preserves mocap
+bodies and their keyframe poses. Shift-drag a mocap body to move it in the
+view plane, including while paused. The engine also supports Euler, RK4, selected
 `implicitfast` dynamics, primitive and convex mesh contacts, OBJ, binary STL,
 MSH, inline meshes, and this repo's three controller plugins in MJCF. Heightfields
 can use inline elevations, PNG images, or binary grids. Web export embeds
@@ -159,8 +216,14 @@ rustup target add wasm32-unknown-unknown
 uv run --no-project python crates/mujoco-world-web/build_viewer.py
 ```
 
-Run the build script again after changing the WASM code. To package the
-runtime and Python CLI together as a wheel, run:
+Run the build script again after changing the WASM code or the `mujoco-core`
+MJB loader. The local server reads the generated runtime at startup, so restart
+an existing server after the build. If a source checkout reports
+`The Rust engine does not support MJB simulation options` for an elliptic-cone
+world such as RoboCasa or Robomimic, check that the served runtime has been
+rebuilt with the current MJB loader.
+
+To package the runtime and Python CLI together as a wheel, run:
 
 ```sh
 maturin build --locked --release --manifest-path crates/mujoco-world-web/Cargo.toml

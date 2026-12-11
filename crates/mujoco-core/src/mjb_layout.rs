@@ -101,6 +101,11 @@ pub const SIZES: &[&str] = &[
     "nbuffer",
 ];
 pub const RECORD_BYTES: usize = 995;
+pub const VISUAL_START: usize = 304;
+pub const STATISTIC_START: usize = 936;
+pub const FLG_GRAVCOMP: usize = RECORD_BYTES - 3;
+pub const FLG_SURFACE_VELOCITY: usize = RECORD_BYTES - 2;
+pub const FLG_ADHESION: usize = RECORD_BYTES - 1;
 pub const OPT_timestep: usize = 0;
 pub const OPT_impratio: usize = 8;
 pub const OPT_gravity: usize = 56;
@@ -108,16 +113,28 @@ pub const OPT_wind: usize = 80;
 pub const OPT_magnetic: usize = 104;
 pub const OPT_density: usize = 128;
 pub const OPT_viscosity: usize = 136;
+pub const OPT_o_margin: usize = 144;
+pub const OPT_o_solref: usize = 152;
+pub const OPT_o_solimp: usize = 168;
+pub const OPT_o_friction: usize = 208;
 pub const OPT_integrator: usize = 248;
 pub const OPT_solver: usize = 260;
 pub const OPT_cone: usize = 252;
 pub const OPT_jacobian: usize = 256;
 pub const OPT_iterations: usize = 264;
+pub const OPT_ls_iterations: usize = 268;
 pub const OPT_tolerance: usize = 16;
+pub const OPT_ls_tolerance: usize = 24;
+pub const OPT_noslip_tolerance: usize = 32;
+pub const OPT_ccd_tolerance: usize = 40;
+pub const OPT_sleep_tolerance: usize = 48;
 pub const OPT_enableflags: usize = 284;
 pub const OPT_disableflags: usize = 280;
 pub const OPT_noslip_iterations: usize = 272;
+pub const OPT_ccd_iterations: usize = 276;
 pub const OPT_disableactuator: usize = 288;
+pub const OPT_sdf_initpoints: usize = 292;
+pub const OPT_sdf_iterations: usize = 296;
 pub const ARRAYS: &[(&str, usize, usize, usize, Option<usize>)] = &[
     ("qpos0", 8, 0, 1, None),
     ("qpos_spring", 8, 0, 1, None),

@@ -60,13 +60,13 @@ export default function PushT({props: p}: {props: PushTProps}) {
   task.controller("planar");
   task.controls(["agent_target_x", "agent_target_y"], [e.qpos("agent_x"), e.qpos("agent_y")]);
   const extent = Math.max(0, WALL - p.agent_radius);
-  task.keyboard([
+  task.keyboard(([
     ["ArrowLeft", "Move left", "agent_target_x", -0.8],
     ["ArrowRight", "Move right", "agent_target_x", 0.8],
     ["ArrowDown", "Move down", "agent_target_y", -0.8],
     ["ArrowUp", "Move up", "agent_target_y", 0.8],
-  ].map(([code, label, control, rate]) => ({
-    code, label, command: {type: "increment", control, rate, range: [-extent, extent]},
+  ] as [string, string, string, number][]).map(([code, label, control, rate]) => ({
+    code, label, command: {type: "increment" as const, control, rate, range: [-extent, extent] as [number, number]},
   })));
   task.camera("overhead");
 

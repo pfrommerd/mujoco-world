@@ -71,7 +71,8 @@ impl Controller {
                 .actuator_id(actuator_name)
                 .ok_or_else(|| format!("Unknown actuator {actuator_name:?}"))?;
             let value = &model.actuators[id];
-            if value.instance.as_deref() != Some(name) || value.gear != gear || !used.insert(id) {
+            if value.instance.as_deref() != Some(name) || value.gear[0] != gear || !used.insert(id)
+            {
                 return Err(format!(
                     "Actuator {actuator_name:?} must be unique and have gear {gear} in this instance"
                 ));
@@ -94,7 +95,8 @@ impl Controller {
             || joints.len() != outputs.len()
             || joints.iter().collect::<BTreeSet<_>>().len() != joints.len()
             || joints.iter().zip(&outputs).any(|(&joint, &output)| {
-                model.actuators[output].transmission != crate::mjcf::Transmission::Joint(joint)
+                model.actuators[output].transmission.target()
+                    != Some(crate::mjcf::Transmission::Joint(joint))
             })
         {
             return Err("Outputs must correspond to distinct scalar joints".into());
@@ -206,10 +208,8 @@ impl Controller {
         let dof = |joint: usize| model.joints[joint].dof;
         let input = |control: usize| {
             let actuator: &crate::mjcf::Actuator = &model.actuators[control];
-            let value = data.ctrl[control];
-            actuator
-                .control_range
-                .map_or(value, |[lo, hi]| value.clamp(lo, hi))
+            let value = data.ctrl[actuator.control_start];
+            actuator.control_limits[0].map_or(value, |[lo, hi]| value.clamp(lo, hi))
         };
         match &self.kind {
             Kind::Gripper {
@@ -221,9 +221,9 @@ impl Controller {
                 let fraction = (input(self.controls[0]).clamp(-1., 1.) + 1.) / 2.;
                 for (i, (&joint, &out)) in self.joints.iter().zip(&self.outputs).enumerate() {
                     let target = ranges[2 * i] + fraction * (ranges[2 * i + 1] - ranges[2 * i]);
-                    data.actuator_force[out] = (kp * (target - data.qpos[qpos(joint)])
-                        - kv * data.qvel[dof(joint)])
-                    .clamp(-force, *force);
+                    data.actuator_force[model.actuators[out].output_start] =
+                        (kp * (target - data.qpos[qpos(joint)]) - kv * data.qvel[dof(joint)])
+                            .clamp(-force, *force);
                 }
             }
             Kind::Kinematic { kp, kv } => {
@@ -238,7 +238,7 @@ impl Controller {
                             data.mass[(dof(joint), dof(other))] * accel
                         })
                         .sum::<f64>();
-                    data.actuator_force[out] =
+                    data.actuator_force[model.actuators[out].output_start] =
                         commanded + data.bias[dof(joint)] - data.passive[dof(joint)];
                 }
             }
@@ -325,7 +325,7 @@ impl Controller {
                 let correction = &inverse * (inverse_j.transpose() * &posture);
                 let forces = j.transpose() * (wrench - correction) + posture;
                 for (i, (&joint, &out)) in self.joints.iter().zip(&self.outputs).enumerate() {
-                    data.actuator_force[out] =
+                    data.actuator_force[model.actuators[out].output_start] =
                         (forces[i] + data.bias[dof(joint)]).clamp(-limits[i], limits[i]);
                 }
             }

@@ -329,7 +329,10 @@
             if (!groups.has(section.tag)) groups.set(section.tag, []);
             groups.get(section.tag).push(section);
         }
-        if (!changed && [...groups.values()].every(group => group.length === 1)) return doc;
+        // forEach rather than an iterator: see the note on Boa iterators in scopes.js.
+        let single = true;
+        groups.forEach(group => { if (group.length !== 1) single = false; });
+        if (!changed && single) return doc;
         const model = doc.attributes.model || "";
         const children = ORDER.filter(tag => groups.has(tag))
             .map(tag => merged(tag, groups.get(tag), model));

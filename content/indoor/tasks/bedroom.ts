@@ -1,0 +1,48 @@
+// B221-B245: bedroom tasks.
+import {defineTasks, anchor, fx, obj, reg, regs, art, ctl, inside, on, open, closed, turnedOn, turnedOff, pressed, near, stacked, all, seq, TaskDef} from "./dsl.ts";
+
+const SRC = ["behavior1k", "droid", "homerobot-ovmm"];
+const dresser = () => ({dr: anchor("dresser"), d: art("dr", "drawer"), box: reg("dr", "dresser", "drawer"), top: reg("dr", "top")});
+const wardrobe = () => ({wd: anchor("wardrobe"), door: art("wd", "doors"), rod: reg("wd", "rod"), shelf: reg("wd", "wardrobe_shelf"), floor: reg("wd", "wardrobe_floor")});
+const bed = () => ({bed: anchor("bed"), top: reg("bed", "bed"), head: reg("bed", "bed_head")});
+const ns = () => ({ns: anchor("nightstand"), dr: art("ns", "drawer"), box: reg("ns", "nightstand", "drawer"), top: reg("ns", "top")});
+
+defineTasks([
+  {id: "B221", name: "open_dresser_drawer", family: "bedroom/articulation", roles: dresser(), init: [closed("d")], goal: open("d"), instructions: ["open a dresser drawer"], provenance: SRC},
+  {id: "B222", name: "close_dresser_drawer", family: "bedroom/articulation", roles: dresser(), init: [open("d")], goal: closed("d"), instructions: ["close the dresser drawer"], provenance: SRC},
+  {id: "B223", name: "folded_clothes_to_drawer", family: "bedroom/clothes", roles: {...dresser(), item: obj("clothes", "sock_pair")}, init: [open("d", 1), on("item", "top")], goal: all(inside("item", "box"), closed("d")), instructions: ["put the folded {item} in the drawer and close it"], tier: "composite", provenance: ["behavior1k"], tags: ["proxy"]},
+  {id: "B224", name: "retrieve_from_drawer", family: "bedroom/clothes", roles: {...dresser(), item: obj("sock_pair", "clothes", "jewelry_box")}, init: [open("d", 1), inside("item", "box")], goal: on("item", "top"), instructions: ["take the {item} out of the drawer and put it on the dresser"], provenance: ["behavior1k"]},
+  {id: "B225", name: "open_wardrobe_door", family: "bedroom/articulation", roles: {wd: anchor("wardrobe"), door: art("wd", "doors")}, init: [closed("door")], goal: open("door", 0.6), instructions: ["open the wardrobe"], provenance: SRC},
+  {id: "B226", name: "close_wardrobe_door", family: "bedroom/articulation", roles: {wd: anchor("wardrobe"), door: art("wd", "doors")}, init: [open("door")], goal: closed("door"), instructions: ["close the wardrobe"], provenance: SRC},
+  {id: "B227", name: "hanger_onto_rod", family: "bedroom/clothes", roles: {...wardrobe(), hanger: obj("hanger")}, init: [open("door", 1), inside("hanger", "floor")], goal: inside("hanger", "rod"), instructions: ["hang the hanger on the wardrobe rod"], tier: "composite", provenance: ["behavior1k"]},
+  {id: "B228", name: "hanger_off_rod", family: "bedroom/clothes", roles: {...wardrobe(), hanger: obj("hanger"), surf: reg("*", "bed")}, init: [open("door", 1), inside("hanger", "floor")], goal: on("hanger", "surf"), instructions: ["take the hanger out of the wardrobe and lay it on the bed"], reach: "room", provenance: ["behavior1k"]},
+  {id: "B229", name: "pair_shoes_on_rack", family: "bedroom/shoes", roles: {sr: anchor("shoe_rack"), shelf: reg("sr", "shoe_rack"), shoes: obj("shoe", {n: 2, same: true}), surf: reg("*", "top", {near: "sr", kind: "surface"})},
+   init: [on("shoes", "surf")], goal: all(inside("shoes", "shelf"), {p: "near", a: "shoes", b: "shoes", d: 0.2}), instructions: ["put the pair of shoes side by side on the shoe rack"], tier: "composite", reach: "room", provenance: ["behavior1k"]},
+  {id: "B230", name: "shoe_box_to_wardrobe_shelf", family: "bedroom/storage", roles: {...wardrobe(), item: obj("shoe_box", "storage_box")}, init: [open("door", 1), inside("item", "floor")], goal: inside("item", "shelf"), instructions: ["put the {item} on the wardrobe's top shelf"], reach: "room", provenance: ["behavior1k"]},
+  {id: "B231", name: "book_to_nightstand_drawer", family: "bedroom/tidy", roles: {...ns(), item: obj("book", "glasses_case", "phone")}, init: [on("item", "top"), open("dr", 1)], goal: all(inside("item", "box"), closed("dr")), instructions: ["put the {item} in the nightstand drawer and close it"], tier: "composite", provenance: SRC},
+  {id: "B232", name: "phone_to_charger", family: "bedroom/devices", roles: {...ns(), phone: obj("phone"), pad: obj("coaster"), onpad: reg("pad", "top")}, init: [on("phone", "top"), on("pad", "top")], goal: on("phone", "onpad"), instructions: ["put the phone on the charger"], provenance: ["behavior1k"]},
+  {id: "B233", name: "press_alarm_button", family: "bedroom/devices", roles: {lamp: anchor("desk_lamp"), sw: ctl("lamp", {drives: "lamp"})}, init: [turnedOff("sw")], goal: turnedOn("sw"), instructions: ["switch on the bedside light"], rooms: ["bedroom"], provenance: ["behavior1k"]},
+  {id: "B234", name: "bedside_lamp_toggle", family: "bedroom/devices", roles: {lamp: anchor("floor_lamp", "desk_lamp"), sw: ctl("lamp", {drives: "lamp"})}, init: [turnedOn("sw")], goal: turnedOff("sw"), instructions: ["turn off the lamp"], provenance: SRC},
+  {id: "B235", name: "glasses_to_case", family: "bedroom/tidy", roles: {...ns(), glasses: obj("glasses"), case_: obj("glasses_case"), lid: art("case_", "lid"), incase: reg("case_", "interior")},
+   init: [on("glasses", "top"), on("case_", "top"), open("lid", 1)], goal: all(inside("glasses", "incase"), closed("lid")), instructions: ["put the glasses in their case and close it"], tier: "composite", provenance: ["behavior1k"]},
+  {id: "B236", name: "jewellery_to_box", family: "bedroom/tidy", roles: {...dresser(), item: obj("jewelry"), jbox: obj("jewelry_box"), lid: art("jbox", "lid"), inbox: reg("jbox", "interior")},
+   init: [on("item", "top"), on("jbox", "top"), open("lid", 1)], goal: all(inside("item", "inbox"), closed("lid")), instructions: ["put the jewellery in the jewellery box and close the lid"], tier: "composite", provenance: ["behavior1k"]},
+  {id: "B237", name: "pillow_to_head_of_bed", family: "bedroom/bed", roles: {...bed(), pillow: obj("pillow")}, init: [on("pillow", "top")], goal: on("pillow", "head"), instructions: ["put the pillow at the head of the bed"], reach: "room", provenance: ["behavior1k"], tags: ["proxy"]},
+  {id: "B238", name: "clear_items_off_bed", family: "bedroom/bed", roles: {...bed(), items: obj("book", "clothes", "remote", "phone", {n: 2}), ns: fx("nightstand", "dresser"), stop: reg("ns", "top")},
+   init: [on("items", "top")], goal: on("items", "stop"), instructions: ["clear the things off the bed onto the {ns}"], tier: "composite", reach: "room", provenance: ["behavior1k"]},
+  {id: "B239", name: "laundry_to_hamper", family: "bedroom/clothes", roles: {h: anchor("hamper"), inside: reg("h", "hamper"), items: obj("clothes", "sock_pair", "folded_towel", {n: 2}), surf: reg("*", "top", {near: "h", kind: "surface"})},
+   init: [on("items", "surf")], goal: inside("items", "inside"), instructions: ["put the dirty laundry in the hamper"], tier: "composite", reach: "room", provenance: ["behavior1k", "homerobot-ovmm"], tags: ["proxy"]},
+  {id: "B240", name: "laundry_basket_to_laundry_room", family: "bedroom/clothes", roles: {bed: anchor("bed"), top: reg("bed", "bed"), basket: obj("laundry_basket"), lr: {role: "room", type: "laundry"}},
+   init: [on("basket", "top")], goal: {p: "in_room", o: "basket", room: "lr"}, instructions: ["take the laundry basket to the laundry room"], tier: "long", reach: "house", rooms: ["laundry"], provenance: ["homerobot-ovmm"]},
+  {id: "B241", name: "open_suitcase", family: "bedroom/luggage", roles: {...bed(), sc: obj("suitcase"), lid: art("sc", "lid")}, init: [on("sc", "top"), closed("lid")], goal: open("lid", 0.6), instructions: ["open the suitcase"], provenance: ["behavior1k"]},
+  {id: "B242", name: "pack_suitcase", family: "bedroom/luggage", roles: {...bed(), sc: obj("suitcase"), lid: art("sc", "lid"), insc: reg("sc", "interior"), items: obj("clothes", "shoe", "toiletry_bag", "book", {n: 2})},
+   init: [on("sc", "top"), open("lid", 1), on("items", "top")], goal: all(inside("items", "insc"), closed("lid")), instructions: ["pack the {items} in the suitcase and close it"], tier: "long", reach: "room", provenance: ["behavior1k"]},
+  {id: "B243", name: "toys_to_under_bed_bin", family: "bedroom/storage", roles: {...bed(), bin: obj("under_bed_bin"), inbin: reg("bin", "interior"), under: reg("bed", "under_bed"), toys: obj("block", "ball", "stuffed_toy", {n: 2})},
+   init: [on("toys", "top")], goal: all(inside("toys", "inbin"), inside("bin", "under")), instructions: ["put the toys in the storage bin and slide it under the bed"], tier: "long", reach: "room", provenance: ["behavior1k"]},
+  {id: "B244", name: "close_bedroom_drawers_doors", family: "bedroom/articulation", roles: {dr: anchor("dresser"), ds: {role: "art", of: "dr", tags: ["drawer"], set: true}, wd: fx("wardrobe"), doors: {role: "art", of: "wd", tags: ["doors"], set: true}},
+   init: [open("ds"), open("doors")], goal: all(closed("ds"), closed("doors")), instructions: ["close every open drawer and the wardrobe"], tier: "long", reach: "room", provenance: ["behavior1k"]},
+  {id: "B245", name: "bedroom_tidy", family: "bedroom/tidy", roles: {...bed(), h: fx("hamper"), hin: reg("h", "hamper"), clothes: obj("clothes", "sock_pair"), pillow: obj("pillow"), book: obj("book"), ns: fx("nightstand"), nstop: reg("ns", "top")},
+   init: [on("clothes", "top"), on("pillow", "top"), on("book", "top")], goal: all(inside("clothes", "hin"), on("pillow", "head"), on("book", "nstop")),
+   instructions: ["tidy the bedroom: clothes in the hamper, pillow at the head of the bed, book on the nightstand"], tier: "long", reach: "room", provenance: ["behavior1k", "homerobot-ovmm"], tags: ["proxy"]},
+] as TaskDef[]);
+void regs; void pressed; void near; void stacked; void seq;

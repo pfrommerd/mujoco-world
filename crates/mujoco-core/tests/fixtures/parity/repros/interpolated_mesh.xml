@@ -1,0 +1,10 @@
+<mujoco model="interpolated surface with elastic2d none">
+  <option integrator="discrete"/>
+  <worldbody>
+    <flexcomp name="surface" type="mesh" file="assets/tetra.obj" dim="2" dof="trilinear"
+              radius=".001" mass=".05">
+      <elasticity young="1000" poisson=".1" elastic2d="none"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>

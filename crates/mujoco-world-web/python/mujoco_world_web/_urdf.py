@@ -5,13 +5,22 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 
+def _mesh_source(path: Path) -> tuple[Path, Path | None]:
+    for parent in path.parents:
+        if parent.suffix in (".mjz", ".zip") and parent.is_file():
+            member = path.relative_to(parent)
+            if ".." not in member.parts:
+                return parent, member
+    return path, None
+
+
 def bundle(path: Path, project_root: Path | None = None) -> tuple[bytes, dict[str, bytes]]:
     xml = path.read_bytes()
     try:
         root = ElementTree.fromstring(xml)
     except ElementTree.ParseError as error:
         raise ValueError(f"{path}: {error}") from error
-    if root.tag != "robot":
+    if root.tag.lower() != "robot":
         raise ValueError(f"{path}: expected a <robot> document")
     extension = root.find("mujoco")
     if extension is None:
@@ -37,15 +46,24 @@ def bundle(path: Path, project_root: Path | None = None) -> tuple[bytes, dict[st
             filename = name.replace("\\", "/")
             if strip_path:
                 filename = filename.rsplit("/", 1)[-1]
-            source = (path.parent / mesh_dir / filename).resolve(strict=True)
+            source_path, member = _mesh_source(path.parent / mesh_dir / filename)
+            source = source_path.resolve(strict=True)
             if project_root is not None and not source.is_relative_to(project_root):
                 raise ValueError(f"URDF mesh {name!r} is outside the project root")
             if not source.is_file():
                 raise ValueError(f"URDF mesh {name!r} must be a regular file")
-            data = source.read_bytes()
-            portable = f"assets/{sha256(data).hexdigest()}{source.suffix.lower()}"
-            assets[portable] = data
-            mesh.set("filename", portable)
+            # MuJoCo assigns mesh names from the filename and distinguishes
+            # different paths even when their file contents are identical.
+            if member is None:
+                identity = sha256((filename if strip_path else name).encode()).hexdigest()
+                basename = filename.rsplit("/", 1)[-1]
+            else:
+                identity = sha256(source_path.as_posix().encode()).hexdigest()
+                basename = source_path.name
+            portable = f"assets/{identity}/{basename}"
+            if portable not in assets:
+                assets[portable] = source.read_bytes()
+            mesh.set("filename", portable if member is None else f"{portable}/{member.as_posix()}")
 
     compiler.set("strippath", "false")
     compiler.attrib.pop("meshdir", None)

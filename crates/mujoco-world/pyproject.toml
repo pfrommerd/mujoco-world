@@ -12,6 +12,10 @@ license-files = ["LICENSE", "NOTICE", "LICENSE.obstore", "LICENSE.pyo3-bytes"]
 readme = "../../README.md"
 dependencies = ["mujoco>=4.0.1,<4.1", "numpy", "typing-extensions; python_version < '3.13'"]
 
+[project.optional-dependencies]
+# `mujoco_world.env` subclasses gymnasium.Env and uses its spaces when installed.
+gym = ["gymnasium>=1.0"]
+
 [project.scripts]
 mujoco-world = "mujoco_world.__main__:main"
 

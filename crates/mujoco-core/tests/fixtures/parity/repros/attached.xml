@@ -1,0 +1,8 @@
+<mujoco model="mounted URDF">
+  <compiler conflict="warning"/>
+  <option gravity="0 0 -3"/>
+  <asset><model name="arm" file="arm.urdf"/></asset>
+  <worldbody>
+    <frame pos=".25 0 .5"><attach model="arm" prefix="mounted/"/></frame>
+  </worldbody>
+</mujoco>

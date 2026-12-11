@@ -33,16 +33,11 @@ impl Compiler<'_> {
                 );
             }
             let path = self.asset_path(node, file)?;
-            let bytes = &self.assets[&path];
-            let png = path
-                .rsplit_once('.')
-                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("png"));
-            match node.attr("content_type") {
-                Some("image/png") => read_png(bytes)?,
-                Some("image/vnd.mujoco.hfield") => read_binary(bytes)?,
-                None if png => read_png(bytes)?,
-                None => read_binary(bytes)?,
-                Some(kind) => return Err(format!("Unsupported heightfield content type {kind:?}")),
+            let bytes = self.assets.bytes(&path);
+            match crate::scene::asset_content_type(node.attr("content_type").unwrap_or(""), &path) {
+                "image/png" => read_png(&bytes)?,
+                "" | "image/vnd.mujoco.hfield" => read_binary(&bytes)?,
+                kind => return Err(format!("Unsupported heightfield content type {kind:?}")),
             }
         } else {
             let rows = node.integer("nrow", 0)? as usize;

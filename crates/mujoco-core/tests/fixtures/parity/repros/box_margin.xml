@@ -1,0 +1,11 @@
+<mujoco model="box margin boundary">
+  <option gravity="0 0 0"/>
+  <worldbody>
+    <geom name="base" type="box" size=".5 .5 .5"/>
+    <body pos="0 0 1.125">
+      <freejoint/>
+      <geom name="upper" type="box" size=".5 .5 .5" margin=".125"/>
+    </body>
+  </worldbody>
+  <sensor><contact geom1="base" geom2="upper" data="found dist" num="1"/></sensor>
+</mujoco>

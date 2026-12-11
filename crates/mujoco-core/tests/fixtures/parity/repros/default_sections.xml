@@ -1,0 +1,8 @@
+<mujoco model="repeated defaults blocks">
+  <default><default class="collider"><geom size=".1" mass="2"/></default></default>
+  <default><default class="low_friction"><geom size=".2" friction=".1 .005 .0001"/></default></default>
+  <worldbody>
+    <geom name="first" class="collider"/>
+    <geom name="second" class="low_friction" pos="1 0 0"/>
+  </worldbody>
+</mujoco>

@@ -1,0 +1,56 @@
+// L191-L220: living-room tasks.
+import {defineTasks, anchor, fx, obj, reg, regs, art, ctl, inside, on, open, closed, turnedOn, turnedOff, near, ordered, upright, stacked, all, seq, inRoom, TaskDef} from "./dsl.ts";
+
+const SRC = ["behavior1k", "droid", "homerobot-ovmm", "alfred"];
+const ct = () => ({ct: anchor("coffee_table"), top: reg("ct", "coffee_table")});
+const TOYS = ["block", "ball", "stuffed_toy", "rubber_duck", "shape_block"];
+
+defineTasks([
+  {id: "L191", name: "remote_to_tray", family: "living/tidy", roles: {...ct(), remote: obj("remote", "game_controller"), tray: obj("tray"), intray: reg("tray", "interior"), sofa: fx("sofa"), seat: reg("sofa", "seat")},
+   init: [on("remote", "seat"), on("tray", "top")], goal: inside("remote", "intray"), instructions: ["put the {remote} in the tray on the coffee table"], reach: "room", provenance: SRC},
+  {id: "L192", name: "magazines_to_rack", family: "living/tidy", roles: {rack: anchor("magazine_rack"), interior: reg("rack", "magazine_rack"), mags: obj("magazine", {n: 2, same: true}), surf: reg("*", "top", {near: "rack", kind: "surface"})},
+   init: [on("mags", "surf")], goal: inside("mags", "interior"), instructions: ["put the magazines in the rack"], tier: "composite", reach: "room", provenance: SRC},
+  {id: "L193", name: "toys_to_bin", family: "living/tidy", roles: {bin: anchor("toy_bin"), interior: reg("bin", "toy_bin"), toys: obj(...TOYS, {n: 3}), surf: reg("*", "top", {near: "bin", kind: "surface"})},
+   init: [on("toys", "surf")], goal: inside("toys", "interior"), instructions: ["put the toys in the toy bin", "tidy up the toys"], tier: "long", reach: "room", provenance: ["droid", "behavior1k"]},
+  {id: "L194", name: "sort_blocks_by_colour", family: "living/play", roles: {...ct(), a: obj("block"), b: obj("block"), ba: obj("basket"), bb: obj("basket"), ina: reg("ba", "interior"), inb: reg("bb", "interior")},
+   init: [on("a", "top"), on("b", "top"), on("ba", "top"), on("bb", "top")], goal: all(inside("a", "ina"), inside("b", "inb")), instructions: ["put the {a} in one basket and the {b} in the other"], tier: "composite", provenance: ["bridge", "droid"]},
+  {id: "L195", name: "cushion_to_sofa", family: "living/tidy", roles: {sofa: anchor("sofa"), seat: reg("sofa", "seat"), cushion: obj("cushion"), surf: reg("*", "top", {near: "sofa", kind: "surface"})},
+   init: [on("cushion", "surf")], goal: on("cushion", "seat"), instructions: ["put the cushion back on the sofa"], reach: "room", provenance: ["behavior1k"], tags: ["proxy"]},
+  {id: "L196", name: "open_tv_stand_door", family: "living/articulation", roles: {tv: anchor("tv_stand"), door: art("tv", "door")}, init: [closed("door")], goal: open("door"), instructions: ["open the TV stand cabinet door"], provenance: SRC},
+  {id: "L197", name: "close_tv_stand_door", family: "living/articulation", roles: {tv: anchor("tv_stand"), door: art("tv", "door")}, init: [open("door")], goal: closed("door"), instructions: ["close the TV stand door"], provenance: SRC},
+  {id: "L198", name: "controller_to_console_drawer", family: "living/tidy", roles: {tv: anchor("tv_stand"), dr: art("tv", "drawer"), box: reg("tv", "console"), item: obj("game_controller", "remote"), top: reg("tv", "top")},
+   init: [on("item", "top"), open("dr", 1)], goal: all(inside("item", "box"), closed("dr")), instructions: ["put the {item} in the console drawer and close it"], tier: "composite", provenance: ["behavior1k"]},
+  {id: "L199", name: "game_case_to_shelf", family: "living/tidy", roles: {bs: anchor("bookshelf", "shelving"), shelf: reg("bs", "bookshelf"), item: obj("game_case", "book"), surf: reg("*", "top", {near: "bs", kind: "surface"})},
+   init: [on("item", "surf")], goal: inside("item", "shelf"), instructions: ["put the {item} back on the shelf"], provenance: SRC},
+  {id: "L200", name: "floor_lamp_on", family: "living/devices", roles: {lamp: anchor("floor_lamp"), sw: ctl("lamp", {drives: "lamp"})}, init: [turnedOff("sw")], goal: turnedOn("sw"), instructions: ["turn on the floor lamp"], provenance: SRC},
+  {id: "L201", name: "floor_lamp_off", family: "living/devices", roles: {lamp: anchor("floor_lamp"), sw: ctl("lamp", {drives: "lamp"})}, init: [turnedOn("sw")], goal: turnedOff("sw"), instructions: ["turn off the floor lamp"], provenance: SRC},
+  {id: "L202", name: "toggle_wall_switch", family: "living/devices", roles: {sw: anchor("light_switch", {room: "living"}), c: ctl("sw", {drives: "light"})}, init: [turnedOff("c")], goal: turnedOn("c"), instructions: ["turn on the living room light"], reach: "room", provenance: ["behavior1k", "alfred"]},
+  {id: "L203", name: "open_window", family: "living/articulation", roles: {w: anchor("window"), sash: art("w", "sash")}, init: [closed("sash")], goal: open("sash", 0.5), instructions: ["open the window"], reach: "room", provenance: ["behavior1k"]},
+  {id: "L204", name: "close_window", family: "living/articulation", roles: {w: anchor("window"), sash: art("w", "sash")}, init: [open("sash")], goal: closed("sash"), instructions: ["close the window"], reach: "room", provenance: ["behavior1k"]},
+  {id: "L205", name: "open_lever_door", family: "living/doors", roles: {d: anchor("door"), leaf: art("d", "leaf")}, init: [closed("leaf")], goal: open("leaf", 0.6), instructions: ["open the door"], reach: "room", provenance: ["behavior1k", "homerobot-ovmm"]},
+  {id: "L206", name: "close_door", family: "living/doors", roles: {d: anchor("door"), leaf: art("d", "leaf")}, init: [open("leaf", 0.8)], goal: closed("leaf"), instructions: ["close the door"], reach: "room", provenance: ["behavior1k"]},
+  {id: "L207", name: "open_knob_door", family: "living/doors", roles: {d: anchor("door"), leaf: art("d", "leaf")}, init: [closed("leaf")], goal: open("leaf", 0.35), instructions: ["open the door a little", "push the door ajar"], reach: "room", provenance: ["behavior1k"]},
+  {id: "L208", name: "plant_to_windowsill", family: "living/decor", roles: {w: anchor("window"), sill: reg("w", "windowsill"), plant: obj("plant"), surf: reg("*", "top", {near: "w", kind: "surface", not: ["w"]})},
+   init: [on("plant", "surf")], goal: on("plant", "sill"), instructions: ["put the plant on the windowsill"], reach: "room", provenance: ["behavior1k"]},
+  {id: "L209", name: "water_plant", family: "living/decor", roles: {...ct(), plant: obj("plant"), can: obj("watering_can")},
+   init: [on("plant", "top"), on("can", "top")], goal: all(near("can", "plant", 0.2), {p: "lifted", o: "can", dz: 0.1}), instructions: ["water the plant with the watering can"], tier: "composite", provenance: ["behavior1k"], tags: ["proxy"]},
+  {id: "L210", name: "coaster_under_cup", family: "living/tidy", roles: {...ct(), cup: obj("cup", "mug", "glass"), coaster: obj("coaster")},
+   init: [on("cup", "top"), on("coaster", "top")], goal: stacked("cup", "coaster"), instructions: ["put the {cup} on the coaster"], provenance: ["behavior1k"]},
+  {id: "L211", name: "clear_coffee_table", family: "living/tidy", roles: {...ct(), items: obj("cup", "remote", "magazine", "mug", {n: 3}), side: fx("tv_stand", "sideboard", "bookshelf"), stop: reg("side", "top")},
+   init: [on("items", "top")], goal: on("items", "stop"), instructions: ["clear the coffee table onto the {side}"], tier: "long", reach: "room", provenance: ["behavior1k"]},
+  {id: "L212", name: "cups_to_kitchen_sink", family: "living/tidy", roles: {...ct(), cups: obj("cup", "mug", {n: 2}), sink: fx("sink"), basin: reg("sink", "basin")},
+   init: [on("cups", "top")], goal: inside("cups", "basin"), instructions: ["take the cups from the coffee table to the kitchen sink"], tier: "long", reach: "house", provenance: ["homerobot-ovmm", "behavior1k"]},
+  {id: "L213", name: "stack_game_boxes", family: "living/play", roles: {...ct(), a: obj("game_box"), b: obj("game_box")}, init: [on("a", "top"), on("b", "top")], goal: stacked("a", "b"), instructions: ["stack the board game boxes"], provenance: ["bridge"]},
+  {id: "L214", name: "shape_sorter", family: "living/play", roles: {ss: anchor("shape_sorter"), inside: reg("ss", "interior"), shape: obj("shape_block"), surf: reg("*", "top", {near: "ss", kind: "surface"})},
+   init: [on("shape", "surf")], goal: inside("shape", "inside"), instructions: ["drop the shape through the hole in the shape sorter"], provenance: ["bridge", "droid"]},
+  {id: "L215", name: "stack_block_tower", family: "living/play", roles: {...ct(), a: obj("block"), b: obj("block"), c: obj("block")}, init: [on("a", "top"), on("b", "top"), on("c", "top")], goal: all(stacked("b", "a"), stacked("c", "b")), instructions: ["build a tower of three blocks"], tier: "long", provenance: ["bridge", "droid"]},
+  {id: "L216", name: "store_in_ottoman", family: "living/storage", roles: {ot: anchor("ottoman"), lid: art("ot", "lid"), inside: reg("ot", "ottoman"), item: obj("cushion", "stuffed_toy", "book", "game_box"), surf: reg("*", "top", {near: "ot", kind: "surface"})},
+   init: [on("item", "surf"), closed("lid")], goal: seq(open("lid"), all(inside("item", "inside"), closed("lid"))), instructions: ["open the ottoman, put the {item} inside, and close it"], tier: "composite", reach: "room", provenance: ["behavior1k"]},
+  {id: "L217", name: "picture_frame_upright", family: "living/decor", roles: {bs: anchor("bookshelf", "sideboard", "tv_stand"), top: reg("bs", "top"), frame: obj("picture_frame")}, init: [on("frame", "top"), {p: "not", x: upright("frame")}], goal: all(upright("frame"), on("frame", "top")), instructions: ["stand the picture frame up"], provenance: ["behavior1k"]},
+  {id: "L218", name: "arrange_shelf_decor", family: "living/decor", roles: {bs: anchor("sideboard", "tv_stand", "bookshelf"), top: reg("bs", "top"), a: obj("vase"), b: obj("candle"), c: obj("picture_frame")},
+   init: [on("a", "top"), on("b", "top"), on("c", "top")], goal: ordered("top", "a", "b", "c"), instructions: ["arrange the vase, candle and picture frame from left to right"], tier: "composite", provenance: ["behavior1k"]},
+  {id: "L219", name: "floor_clutter_to_basket", family: "living/tidy", roles: {room: {role: "room", type: "living"}, basket: obj("laundry_basket", "basket"), inbasket: reg("basket", "interior"), items: obj(...TOYS, "sock_pair", {n: 3}), surf: reg("*", "top", {room: "room", kind: "surface"})},
+   init: [on("basket", "surf"), on("items", "surf")], goal: inside("items", "inbasket"), instructions: ["pick up the clutter and put it in the basket"], tier: "long", reach: "room", rooms: ["living"], start: "room", provenance: ["homerobot-ovmm"]},
+  {id: "L220", name: "push_side_table", family: "living/furniture", roles: {sofa: anchor("sofa"), seat: reg("sofa", "seat"), table: obj("side_table")}, goal: near("table", "seat", 0.9), instructions: ["push the side table over next to the sofa"], reach: "room", provenance: ["behavior1k"]},
+] as TaskDef[]);
+void inRoom; void regs;

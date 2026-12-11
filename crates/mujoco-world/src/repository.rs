@@ -261,6 +261,11 @@ impl Sources {
         }
     }
 
+    /// Every file read or probed so far (missing files as `None`).
+    pub fn cached(&self) -> BTreeMap<String, Option<Bytes>> {
+        self.cache.borrow().clone()
+    }
+
     pub fn read(&self, location: &str) -> Result<Bytes, String> {
         self.get(location)?
             .ok_or_else(|| format!("{location}: file not found"))

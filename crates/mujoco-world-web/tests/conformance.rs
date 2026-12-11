@@ -411,6 +411,8 @@ fn pusht_block_settles_after_a_push() {
 
 #[test]
 fn urdf_matches_upstream_and_round_trips_through_mjb() {
+    use mujoco_core::State;
+
     let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
         return;
     };
@@ -428,6 +430,11 @@ fn urdf_matches_upstream_and_round_trips_through_mjb() {
         World::load_bytes("upstream.mjb", &binary, &Assets::new(), "", 0).unwrap(),
         World::load_bytes("encoded.mjb", &encoded, &Assets::new(), "", 0).unwrap(),
     ] {
+        assert_eq!(world.data.state(State::UserData), [0.; 3]);
+        world
+            .data
+            .set_state(State::UserData, &[1., 0.25, -2.])
+            .unwrap();
         assert_eq!(world.model.joint_id("sweep"), Some(0));
         assert_eq!(world.model.joint_id("follow"), Some(1));
         assert_eq!(world.model.body_id("base"), None);
@@ -469,6 +476,844 @@ fn urdf_matches_upstream_and_round_trips_through_mjb() {
                 .collect();
             check(&positions, &expected["xpos"], 1e-8);
         }
+        assert_eq!(world.data.state(State::UserData), [1., 0.25, -2.]);
+    }
+}
+
+#[test]
+fn urdf_inertia_compiler_options_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("urdf-inertia");
+    let assets = Assets::new();
+    for name in ["bounded", "welded", "balanced"] {
+        let source_name = format!("{name}.urdf");
+        let source = fs::read(root.join(&source_name)).unwrap();
+        let binary = fs::read(root.join(format!("{name}.mjb"))).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{name}.json"))).unwrap()).unwrap();
+        let source = World::load_bytes(&source_name, &source, &assets, "", 0)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("upstream.mjb", &binary, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            let names = expected["names"].as_array().unwrap();
+            assert_eq!(world.data.body_poses().len(), names.len(), "{name}");
+            for (id, name) in names.iter().enumerate() {
+                assert_eq!(world.model.body_id(name.as_str().unwrap()), Some(id));
+            }
+            for (key, state) in [
+                ("qpos", mujoco_core::State::Position),
+                ("qvel", mujoco_core::State::Velocity),
+                ("applied", mujoco_core::State::AppliedForce),
+            ] {
+                let value: Vec<f64> =
+                    serde_json::from_value(expected["initial"][key].clone()).unwrap();
+                world.data.set_state(state, &value).unwrap();
+            }
+            let mut tick = 0;
+            for expected in expected["checkpoints"].as_array().unwrap() {
+                while tick < expected["tick"].as_u64().unwrap() {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                world.data.forward().unwrap();
+                check(world.data.qpos(), &expected["qpos"], 1e-8);
+                check(world.data.qvel(), &expected["qvel"], 1e-8);
+                check(world.data.qacc(), &expected["qacc"], 1e-7);
+            }
+        }
+    }
+}
+
+#[test]
+fn site_and_slider_crank_actuators_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("site-actuators");
+    let assets = Assets::new();
+    for integrator in ["Euler", "RK4", "implicitfast"] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 14 {
+                    world
+                        .data
+                        .ctrl_mut()
+                        .copy_from_slice(&[-0.27, -0.18, 0.3, 2.97, -0.15, 0.34, -0.22]);
+                }
+                world.data.forward().unwrap();
+                for (key, actual, tolerance) in [
+                    (
+                        "act",
+                        world.data.state(mujoco_core::State::Activation).as_slice(),
+                        1e-9,
+                    ),
+                    ("qpos", world.data.qpos(), 1e-8),
+                    ("qvel", world.data.qvel(), 1e-8),
+                    ("qacc", world.data.qacc(), 1e-7),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    assert_eq!(actual.len(), reference.len());
+                    for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{integrator} {kind} tick {tick} {key}[{index}]: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ball_and_free_joint_actuators_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("joint-actuators");
+    let assets = Assets::new();
+    for integrator in ["Euler", "RK4", "implicitfast"] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 16 {
+                    world
+                        .data
+                        .ctrl_mut()
+                        .copy_from_slice(&[-0.15, 0.21, 3.31, 4.52, -0.18, 0.28, -0.77]);
+                }
+                world.data.forward().unwrap();
+                for (key, actual, tolerance) in [
+                    (
+                        "act",
+                        world.data.state(mujoco_core::State::Activation).as_slice(),
+                        1e-9,
+                    ),
+                    ("qpos", world.data.qpos(), 1e-8),
+                    ("qvel", world.data.qvel(), 1e-8),
+                    ("qacc", world.data.qacc(), 1e-7),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    assert_eq!(actual.len(), reference.len());
+                    for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{integrator} {kind} tick {tick} {key}[{index}]: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dc_motor_force_and_state_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("dcmotor");
+    let assets = Assets::new();
+    let unsupported = fs::read_to_string(root.join("Euler-scaled.xml"))
+        .unwrap()
+        .replace("scaling=\"geometry\"", "scaling=\"similar\"");
+    let rejected = World::load_bytes("invalid.xml", unsupported.as_bytes(), &assets, "", 0);
+    assert!(rejected.err().unwrap().contains("geometry"));
+    for integrator in [
+        "Euler",
+        "RK4",
+        "implicitfast",
+        "Euler-scaled",
+        "RK4-scaled",
+        "implicitfast-scaled",
+        "anisotropic",
+    ] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "native MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            assert_eq!(world.model.actuator_controls(0), Some(0..4));
+            assert_eq!(world.model.actuator_controls(1), Some(4..4));
+            assert_eq!(world.model.actuator_controls(4), Some(6..7));
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 17 {
+                    world
+                        .data
+                        .ctrl_mut()
+                        .copy_from_slice(&[-0.45, 0.2, -0.23, -0.2, -1.8, 0.5, -0.1]);
+                }
+                world.data.forward().unwrap();
+                let ctx = |key| {
+                    let expected_values: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    expected_values
+                };
+                for (key, actual, tolerance) in [
+                    ("ctrl", world.data.ctrl(), 1e-10),
+                    (
+                        "act",
+                        world.data.state(mujoco_core::State::Activation).as_slice(),
+                        1e-9,
+                    ),
+                    ("qpos", world.data.qpos(), 1e-9),
+                    ("qvel", world.data.qvel(), 1e-9),
+                    ("qacc", world.data.qacc(), 1e-8),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference = ctx(key);
+                    assert_eq!(actual.len(), reference.len());
+                    for (a, b) in actual.iter().zip(reference) {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{integrator} {kind} tick {tick} {key}: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pid_actuator_inputs_and_states_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("pid");
+    let assets = Assets::new();
+    for integrator in [
+        "Euler",
+        "RK4",
+        "implicitfast",
+        "Euler-scaled",
+        "RK4-scaled",
+        "implicitfast-scaled",
+        "anisotropic",
+    ] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            assert_eq!(
+                world.model.actuator_names().collect::<Vec<_>>(),
+                ["servo", "velocity", "early", "inherit", "motor"]
+            );
+            assert_eq!(world.model.actuator_controls(0), Some(0..3));
+            assert_eq!(world.model.actuator_controls(4), Some(8..9));
+            assert_eq!(
+                world.model.control_names().collect::<Vec<_>>(),
+                [
+                    "servo position",
+                    "servo velocity",
+                    "servo feedforward",
+                    "velocity velocity",
+                    "velocity feedforward",
+                    "early position",
+                    "early feedforward",
+                    "inherit",
+                    "motor",
+                ]
+            );
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 20 {
+                    world.data.ctrl_mut().copy_from_slice(&[
+                        -0.48, 0.5, -0.4, -0.45, 0.24, -0.35, 0.03, -0.8, -0.45,
+                    ]);
+                }
+                world.data.forward().unwrap();
+                check(world.data.ctrl(), &expected["ctrl"], 1e-10);
+                check(
+                    &world.data.state(mujoco_core::State::Activation),
+                    &expected["act"],
+                    1e-10,
+                );
+                check(world.data.qpos(), &expected["qpos"], 1e-9);
+                check(world.data.qvel(), &expected["qvel"], 1e-9);
+                check(world.data.qacc(), &expected["qacc"], 1e-8);
+                check(world.data.sensordata(), &expected["sensors"], 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn muscle_curves_and_length_ranges_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("muscles");
+    let assets = Assets::new();
+    for name in ["explicit", "limited", "automatic"] {
+        let entry = format!("{name}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected["checkpoints"].as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 15 {
+                    world.data.ctrl_mut().copy_from_slice(&[0.05, -0.15]);
+                }
+                world.data.forward().unwrap();
+                check(
+                    &world.data.state(mujoco_core::State::Activation),
+                    &expected["act"],
+                    1e-10,
+                );
+                check(world.data.qpos(), &expected["qpos"], 1e-9);
+                check(world.data.qvel(), &expected["qvel"], 1e-9);
+                check(world.data.qacc(), &expected["qacc"], 1e-8);
+                check(world.data.sensordata(), &expected["sensors"], 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_actuator_activation_matches_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("activation");
+    let assets = Assets::new();
+    for integrator in ["Euler", "RK4", "implicitfast"] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if target == 21 {
+                    world
+                        .data
+                        .set_state(mujoco_core::State::Activation, &[-0.105, 0.275, -0.152])
+                        .unwrap();
+                    world
+                        .data
+                        .ctrl_mut()
+                        .copy_from_slice(&[0.15, -0.7, -1., 0.6, -0.21]);
+                }
+                world.data.forward().unwrap();
+                check(
+                    &world.data.state(mujoco_core::State::Activation),
+                    &expected["act"],
+                    1e-10,
+                );
+                check(world.data.qpos(), &expected["qpos"], 1e-9);
+                check(world.data.qvel(), &expected["qvel"], 1e-9);
+                check(world.data.qacc(), &expected["qacc"], 1e-8);
+                check(world.data.sensordata(), &expected["sensors"], 1e-8);
+            }
+            world.data.reset();
+            assert_eq!(world.data.state(mujoco_core::State::Activation), [0.; 3]);
+        }
+    }
+}
+
+#[test]
+fn gravity_compensation_and_disable_flag_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("gravity");
+    let assets = Assets::new();
+    for entry in [
+        "compensation.xml",
+        "unpowered.xml",
+        "negative.xml",
+        "disabled.urdf",
+    ] {
+        let path = root.join(entry);
+        let source = World::load_bytes(entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("upstream.mjb", &upstream, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            let names = expected["bodies"].as_array().unwrap();
+            assert_eq!(world.data.body_poses().len(), names.len(), "{entry}");
+            for (id, name) in names.iter().enumerate() {
+                let name = name.as_str().unwrap();
+                if !name.is_empty() {
+                    assert_eq!(world.model.body_id(name), Some(id));
+                }
+            }
+            let mut tick = 0;
+            for expected in expected["checkpoints"].as_array().unwrap() {
+                while tick < expected["tick"].as_u64().unwrap() {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                world.data.forward().unwrap();
+                check(world.data.qpos(), &expected["qpos"], 1e-8);
+                check(world.data.qvel(), &expected["qvel"], 1e-8);
+                check(world.data.qacc(), &expected["qacc"], 1e-7);
+                check(world.data.sensordata(), &expected["sensors"], 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn upstream_mjb_uses_the_compiled_mesh_collision_hull() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("mesh-hulls");
+    for (name, vertices, contact) in [
+        ("limited", 10, false),
+        ("full", 10, true),
+        ("small", 6, true),
+    ] {
+        let entry = format!("{name}.mjb");
+        let binary = fs::read(root.join(&entry)).unwrap();
+        let mut world = World::load_bytes(&entry, &binary, &Assets::new(), "", 0).unwrap();
+        assert_eq!(world.model.meshes()[0].vertices.len(), vertices, "{name}");
+        assert_eq!(world.model.meshes()[0].faces.len(), 8, "{name}");
+        world.data.step().unwrap();
+        let velocity = world.data.qvel()[0];
+        if contact {
+            assert!(velocity > 0.1, "{name}: {velocity}");
+        } else {
+            assert_eq!(velocity, 0., "{name}");
+        }
+    }
+}
+
+#[test]
+fn mesh_inertia_and_compiled_frames_match_upstream() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("mesh-inertia");
+    let mut files = Assets::new();
+    assets(&root, &root.join("assets"), &mut files);
+    for (name, entry) in [
+        ("model", "model.xml"),
+        ("fits", "fits.xml"),
+        ("concave", "concave.urdf"),
+    ] {
+        let xml = fs::read(root.join(entry)).unwrap();
+        let binary = fs::read(root.join(format!("{name}.mjb"))).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{name}.json"))).unwrap()).unwrap();
+        let source = World::load_bytes(entry, &xml, &files, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("upstream.mjb", &binary, &Assets::new(), "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &Assets::new(), "", 0).unwrap(),
+        ] {
+            world.data.forward().unwrap();
+            check_meshes(&world, &expected["meshes"]);
+            let geometry = &expected["geometry"];
+            let site_meshes: Vec<_> = world
+                .model
+                .sites()
+                .iter()
+                .map(|site| match site.shape {
+                    mujoco_core::Shape::Mesh(id) => id as i32,
+                    _ => -1,
+                })
+                .collect();
+            assert_eq!(serde_json::json!(site_meshes), geometry["site_dataid"]);
+            for (key, values) in [
+                (
+                    "size",
+                    world
+                        .model
+                        .geoms()
+                        .iter()
+                        .flat_map(|g| [g.size.x, g.size.y, g.size.z])
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "local_pos",
+                    world
+                        .model
+                        .geoms()
+                        .iter()
+                        .flat_map(|g| {
+                            let v = g.pose.translation.vector;
+                            [v.x, v.y, v.z]
+                        })
+                        .collect(),
+                ),
+                (
+                    "positions",
+                    world
+                        .data
+                        .geom_poses()
+                        .iter()
+                        .flat_map(|pose| {
+                            let v = pose.translation.vector;
+                            [v.x, v.y, v.z]
+                        })
+                        .collect(),
+                ),
+                (
+                    "matrices",
+                    world
+                        .data
+                        .geom_poses()
+                        .iter()
+                        .flat_map(|pose| {
+                            let mat = pose.rotation.to_rotation_matrix();
+                            std::array::from_fn::<_, 9, _>(|i| mat[(i / 3, i % 3)])
+                        })
+                        .collect(),
+                ),
+                (
+                    "site_size",
+                    world
+                        .model
+                        .sites()
+                        .iter()
+                        .flat_map(|site| [site.size.x, site.size.y, site.size.z])
+                        .collect(),
+                ),
+                (
+                    "site_pos",
+                    world
+                        .data
+                        .site_poses()
+                        .iter()
+                        .flat_map(|pose| {
+                            let v = pose.translation.vector;
+                            [v.x, v.y, v.z]
+                        })
+                        .collect(),
+                ),
+                (
+                    "site_mat",
+                    world
+                        .data
+                        .site_poses()
+                        .iter()
+                        .flat_map(|pose| {
+                            let mat = pose.rotation.to_rotation_matrix();
+                            std::array::from_fn::<_, 9, _>(|i| mat[(i / 3, i % 3)])
+                        })
+                        .collect(),
+                ),
+            ] {
+                check(&values, &geometry[key], 1e-8);
+            }
+            let velocity: Vec<_> = serde_json::from_value(expected["initial"].clone()).unwrap();
+            world
+                .data
+                .set_state(mujoco_core::State::Velocity, &velocity)
+                .unwrap();
+            let mut tick = 0;
+            for checkpoint in expected["checkpoints"].as_array().unwrap() {
+                while tick < checkpoint["tick"].as_u64().unwrap() {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                world.data.forward().unwrap();
+                check(world.data.qpos(), &checkpoint["qpos"], 1e-8);
+                check(world.data.qvel(), &checkpoint["qvel"], 1e-8);
+                check(world.data.qacc(), &checkpoint["qacc"], 1e-7);
+            }
+        }
+    }
+}
+
+#[test]
+fn free_joint_alignment_matches_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("free-alignment");
+    let assets = Assets::new();
+    for (name, entry) in [
+        ("aligned", "aligned.xml"),
+        ("override", "override.xml"),
+        ("floating", "floating.urdf"),
+    ] {
+        let xml = fs::read(root.join(entry)).unwrap();
+        let binary = fs::read(root.join(format!("{name}.mjb"))).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{name}.json"))).unwrap()).unwrap();
+        let source = World::load_bytes(entry, &xml, &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        for mut world in [
+            source,
+            World::load_bytes("upstream.mjb", &binary, &assets, "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ] {
+            world.data.forward().unwrap();
+            check(world.data.qpos(), &expected["default"], 1e-9);
+            let names = expected["body_names"].as_array().unwrap();
+            assert_eq!(world.data.body_poses().len(), names.len());
+            for (id, name) in names.iter().enumerate() {
+                assert_eq!(world.model.body_id(name.as_str().unwrap()), Some(id));
+            }
+            let cameras: Vec<_> = (0..world.model.cameras().len())
+                .map(|id| world.data.camera_pose(id))
+                .collect();
+            for (name, poses) in [
+                ("geom", world.data.geom_poses()),
+                ("site", world.data.site_poses()),
+                ("camera", &cameras),
+            ] {
+                let positions: Vec<_> = poses
+                    .iter()
+                    .flat_map(|pose| [pose.translation.x, pose.translation.y, pose.translation.z])
+                    .collect();
+                let rotations: Vec<_> = poses
+                    .iter()
+                    .flat_map(|pose| {
+                        let matrix = pose.rotation.to_rotation_matrix();
+                        [0, 1, 2].map(|row| [matrix[(row, 0)], matrix[(row, 1)], matrix[(row, 2)]])
+                    })
+                    .flatten()
+                    .collect();
+                check(&positions, &expected["frames"][name][0], 1e-8);
+                check(&rotations, &expected["frames"][name][1], 1e-8);
+            }
+            let keys = expected["keys"].as_array().unwrap();
+            assert_eq!(world.model.keyframe_id(""), None);
+            for (id, key) in keys.iter().enumerate() {
+                let name = key["name"].as_str().unwrap();
+                assert_eq!(
+                    world.model.keyframe_id(name),
+                    (!name.is_empty()).then_some(id)
+                );
+                world.data.reset_keyframe(id).unwrap();
+                check(world.data.qpos(), &key["qpos"], 1e-9);
+                check(world.data.qvel(), &key["qvel"], 1e-9);
+                check(world.data.ctrl(), &key["ctrl"], 1e-9);
+                check(
+                    &[world.data.time()],
+                    &Value::Array(vec![key["time"].clone()]),
+                    1e-9,
+                );
+            }
+            assert!(world.data.reset_keyframe(keys.len()).is_err());
+            world.data.reset();
+            if let Some(id) = world.model.keyframe_id("spin") {
+                world.data.reset_keyframe(id).unwrap();
+            } else {
+                let velocity: Vec<_> =
+                    serde_json::from_value(expected["initial"]["qvel"].clone()).unwrap();
+                world
+                    .data
+                    .set_state(mujoco_core::State::Velocity, &velocity)
+                    .unwrap();
+            }
+            let mut tick = 0;
+            for checkpoint in expected["checkpoints"].as_array().unwrap() {
+                while tick < checkpoint["tick"].as_u64().unwrap() {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                world.data.forward().unwrap();
+                check(world.data.qpos(), &checkpoint["qpos"], 1e-8);
+                check(world.data.qvel(), &checkpoint["qvel"], 1e-8);
+                check(world.data.qacc(), &checkpoint["qacc"], 1e-7);
+            }
+        }
+    }
+}
+
+#[test]
+fn textures_and_materials_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("textures");
+    let mut files = Assets::new();
+    assets(&root, &root.join("assets"), &mut files);
+    let xml = fs::read_to_string(root.join("model.xml")).unwrap();
+    let binary = fs::read(root.join("upstream.mjb")).unwrap();
+    let expected: Value =
+        serde_json::from_slice(&fs::read(root.join("reference.json")).unwrap()).unwrap();
+    let source = World::load(&xml, &files, "", 0).unwrap();
+    let encoded = source.model.to_hermetic_mjb().unwrap();
+    let id = |index: Option<usize>| index.map_or(-1, |index| index as i32);
+    for world in [
+        source,
+        World::load_bytes("upstream.mjb", &binary, &Assets::new(), "", 0).unwrap(),
+        World::load_bytes("encoded.mjb", &encoded, &Assets::new(), "", 0).unwrap(),
+    ] {
+        let textures = world.model.textures();
+        let reference = expected["textures"].as_array().unwrap();
+        assert_eq!(textures.len(), reference.len());
+        for (texture, reference) in textures.iter().zip(reference) {
+            assert_eq!(&texture.name, reference["name"].as_str().unwrap());
+            assert_eq!(texture.width as u64, reference["width"].as_u64().unwrap());
+            assert_eq!(texture.height as u64, reference["height"].as_u64().unwrap());
+            assert_eq!(
+                texture.channels as u64,
+                reference["channels"].as_u64().unwrap()
+            );
+            assert_eq!(texture.kind as i64, reference["kind"].as_i64().unwrap());
+            assert_eq!(
+                texture.color_space as i64,
+                reference["color_space"].as_i64().unwrap()
+            );
+            let pixels: Vec<u8> = serde_json::from_value(reference["pixels"].clone()).unwrap();
+            assert_eq!(texture.pixels(), pixels, "texture {}", texture.name);
+        }
+        let roles: Vec<[i32; 10]> =
+            serde_json::from_value(expected["material_textures"].clone()).unwrap();
+        let repeats: Vec<[f32; 2]> = serde_json::from_value(expected["repeats"].clone()).unwrap();
+        let uniform: Vec<bool> = serde_json::from_value(expected["uniform"].clone()).unwrap();
+        assert_eq!(world.model.materials().len(), roles.len());
+        for (i, material) in world.model.materials().iter().enumerate() {
+            assert_eq!(material.textures.map(id), roles[i]);
+            assert_eq!(material.repeat, repeats[i]);
+            assert_eq!(material.uniform, uniform[i]);
+        }
+        for (actual, expected) in [
+            (
+                world
+                    .model
+                    .geoms()
+                    .iter()
+                    .map(|geom| id(geom.material))
+                    .collect::<Vec<_>>(),
+                &expected["geom_material"],
+            ),
+            (
+                world
+                    .model
+                    .sites()
+                    .iter()
+                    .map(|site| id(site.material))
+                    .collect::<Vec<_>>(),
+                &expected["site_material"],
+            ),
+        ] {
+            let expected: Vec<i32> = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(world.model.geoms()[0].rgba, [1.; 4]);
     }
 }
 
@@ -914,6 +1759,708 @@ fn heightfields_match_upstream_through_mjb() {
             check(world.data.qacc(), &expected["qacc"], 1e-5);
             check(world.data.qpos(), &expected["qpos"], 1e-7);
             check(world.data.qvel(), &expected["qvel"], 1e-7);
+        }
+    }
+}
+
+#[test]
+fn orientation_actuators_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("orientation-actuators");
+    let assets = Assets::new();
+    for integrator in ["Euler", "RK4", "implicitfast"] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            assert_eq!(world.model.actuator_controls(1), Some(3..7));
+            assert_eq!(world.model.actuator_controls(3), Some(10..11));
+            assert_eq!(world.model.actuator_outputs(0), Some(0..3));
+            assert_eq!(world.model.actuator_outputs(1), Some(3..6));
+            assert_eq!(world.model.actuator_outputs(3), Some(9..10));
+            assert_eq!(world.model.actuator_outputs(4), None);
+            assert_eq!(
+                world.model.control_names().collect::<Vec<_>>(),
+                [
+                    "ball setpoint x",
+                    "ball setpoint y",
+                    "ball setpoint z",
+                    "site setpoint w",
+                    "site setpoint x",
+                    "site setpoint y",
+                    "site setpoint z",
+                    "integrator x",
+                    "integrator y",
+                    "integrator z",
+                    "scalar",
+                ]
+            );
+            world.data.reset_keyframe(0).unwrap();
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                let controls: Vec<f64> = serde_json::from_value(expected["ctrl"].clone()).unwrap();
+                world.data.ctrl_mut().copy_from_slice(&controls);
+                world.data.forward().unwrap();
+                for (key, actual, tolerance) in [
+                    (
+                        "act",
+                        world.data.state(mujoco_core::State::Activation).as_slice(),
+                        1e-9,
+                    ),
+                    ("qpos", world.data.qpos(), 1e-8),
+                    ("qvel", world.data.qvel(), 1e-8),
+                    ("qacc", world.data.qacc(), 1e-7),
+                    ("forces", world.data.actuator_force(), 1e-8),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    assert_eq!(actual.len(), reference.len());
+                    for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{integrator} {kind} tick {tick} {key}[{index}]: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn urdf_mesh_identity_matches_upstream_after_path_stripping_and_mjb_export() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("urdf-meshes");
+    for strip_path in ["true", "false"] {
+        let entry = format!("strip-{strip_path}.urdf");
+        let path = root.join(&entry);
+        let mut assets = Assets::new();
+        for name in ["part1.obj", "part.obj", "left/part.obj", "right/part.obj"] {
+            if strip_path == "true" && name.contains('/')
+                || strip_path == "false" && name == "part.obj"
+            {
+                continue;
+            }
+            assets.insert(name.into(), fs::read(root.join(name)).unwrap());
+        }
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for world in [
+            source,
+            World::load_bytes("native.mjb", &upstream, &Assets::new(), "", 0).unwrap(),
+            World::load_bytes("encoded.mjb", &encoded, &Assets::new(), "", 0).unwrap(),
+        ] {
+            assert_eq!(
+                world.model.meshes().len(),
+                expected["count"].as_u64().unwrap() as usize
+            );
+            for geom in world.model.geoms() {
+                assert_eq!(
+                    geom.shape,
+                    mujoco_core::Shape::Mesh(
+                        expected["geom_meshes"][&geom.name].as_u64().unwrap() as usize
+                    ),
+                    "{}",
+                    geom.name,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rigid_equalities_match_upstream_through_hermetic_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("spatial-equalities");
+    let assets = Assets::new();
+    for case in [
+        "body-connect",
+        "world-connect",
+        "site-connect",
+        "body-weld",
+        "world-weld",
+        "relative-weld",
+        "site-weld",
+        "disabled",
+        "inactive",
+    ] {
+        let entry = format!("{case}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            assert_eq!(world.model.equality_id("coupling"), Some(0));
+            assert_eq!(world.model.equality_id("scalar"), Some(1));
+            assert_eq!(world.model.equality_id(""), None);
+            world.data.reset_keyframe(0).unwrap();
+            let state = mujoco_core::State::EqualityActive;
+            assert!(world.data.set_state(state, &[0.5, 0.]).is_err());
+            let default = vec![f64::from(case != "inactive"), 0.];
+            assert_eq!(world.data.state(state), default);
+            let mut tick = 0;
+            for expected in expected.as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                let active: Vec<f64> =
+                    serde_json::from_value(expected["equalities"].clone()).unwrap();
+                if target == 17 {
+                    world.data.set_state(state, &active).unwrap();
+                }
+                assert_eq!(world.data.state(state), active);
+                world.data.forward().unwrap();
+                for (key, actual, tolerance) in [
+                    ("qpos", world.data.qpos(), 1e-8),
+                    ("qvel", world.data.qvel(), 1e-8),
+                    ("qacc", world.data.qacc(), 1e-7),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    assert_eq!(actual.len(), reference.len());
+                    for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{case} {kind} tick {tick} {key}[{index}]: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+            world.data.reset();
+            assert_eq!(world.data.state(state), default);
+        }
+    }
+}
+
+#[test]
+fn mocap_welds_contacts_and_keyframes_match_upstream_through_mjb() {
+    use mujoco_core::State::{MocapPosition, MocapQuaternion};
+
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("mocap");
+    let assets = Assets::new();
+    for integrator in ["Euler", "RK4", "implicitfast"] {
+        let entry = format!("{integrator}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            let model = &world.model;
+            let target = model.body_id("target").unwrap();
+            let marker = model.body_id("marker").unwrap_or(target);
+            let payload = model.body_id("payload").unwrap();
+            assert_eq!(model.body_mocap_id(target), Some(0));
+            assert_eq!(model.body_mocap_id(marker), Some(0));
+            assert_eq!(model.body_mocap_id(model.body_id("pad").unwrap()), Some(1));
+            assert_eq!(model.body_mocap_id(payload), None);
+            assert!(model.body_can_move(marker));
+            assert!(world.data.set_state(MocapPosition, &[0.; 3]).is_err());
+            assert!(
+                world
+                    .data
+                    .set_state(MocapQuaternion, &[f64::INFINITY; 8])
+                    .is_err()
+            );
+            check(
+                &world.data.state(MocapPosition),
+                &expected["keys"][0]["mpos"],
+                1e-12,
+            );
+            check(
+                &world.data.state(MocapQuaternion),
+                &expected["keys"][0]["mquat"],
+                1e-12,
+            );
+            for (id, key) in expected["keys"].as_array().unwrap().iter().enumerate() {
+                world.data.reset_keyframe(id).unwrap();
+                world.data.forward().unwrap();
+                check(world.data.mocap_pos(), &key["mpos"], 1e-12);
+                check(world.data.mocap_quat(), &key["mquat"], 1e-12);
+                check(world.data.sensordata(), &key["sensors"], 1e-9);
+            }
+
+            world.data.reset_keyframe(1).unwrap();
+            let mut tick = 0;
+            for expected in expected["samples"].as_array().unwrap() {
+                let target = expected["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                if tick == 10 {
+                    let pos: Vec<f64> = serde_json::from_value(expected["mpos"].clone()).unwrap();
+                    let quat: Vec<f64> = serde_json::from_value(expected["mquat"].clone()).unwrap();
+                    world.data.set_state(MocapPosition, &pos).unwrap();
+                    world.data.mocap_quat_mut().copy_from_slice(&quat);
+                }
+                world.data.forward().unwrap();
+                for (key, actual, tolerance) in [
+                    ("mpos", world.data.state(MocapPosition).as_slice(), 1e-12),
+                    ("mquat", world.data.state(MocapQuaternion).as_slice(), 1e-12),
+                    ("qpos", world.data.qpos(), 1e-8),
+                    ("qvel", world.data.qvel(), 1e-8),
+                    ("qacc", world.data.qacc(), 1e-7),
+                    ("sensors", world.data.sensordata(), 1e-8),
+                ] {
+                    let reference: Vec<f64> =
+                        serde_json::from_value(expected[key].clone()).unwrap();
+                    assert_eq!(actual.len(), reference.len());
+                    for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < tolerance,
+                            "{integrator} {kind} tick {tick} {key}[{index}]: {a:.12} vs {b:.12}"
+                        );
+                    }
+                }
+            }
+
+            let local_point = nalgebra::Vector3::new(0.06, -0.04, 0.02);
+            let delta = nalgebra::Vector3::new(0.11, 0.17, -0.21);
+            let old_position = nalgebra::Vector3::from_column_slice(&world.data.mocap_pos()[..3]);
+            let old_rotation = world.data.mocap_quat().to_vec();
+            let point = world.data.body_poses()[marker].transform_point(&local_point.into());
+            world.data.drag = Some(mujoco_core::Drag {
+                body: marker,
+                local_point,
+                target: point.coords + delta,
+            });
+            world.data.forward().unwrap();
+            let new_position = nalgebra::Vector3::from_column_slice(&world.data.mocap_pos()[..3]);
+            assert!((new_position - old_position - delta).norm() < 1e-12);
+            assert_eq!(world.data.mocap_quat(), old_rotation);
+            assert!(
+                world
+                    .data
+                    .state(mujoco_core::State::AppliedForce)
+                    .iter()
+                    .all(|&force| force == 0.)
+            );
+            world.data.reset();
+            check(
+                &world.data.state(MocapPosition),
+                &expected["keys"][0]["mpos"],
+                1e-12,
+            );
+        }
+    }
+}
+
+#[test]
+fn tracking_camera_and_light_poses_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("view-tracking");
+    let assets = Assets::new();
+    for fuse in ["false", "true"] {
+        let entry = format!("fuse-{fuse}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            assert!(world.model.body_id("beacon").is_some());
+            assert_eq!(world.model.lights().len(), 5);
+            for (frame, expected) in expected.as_array().unwrap().iter().enumerate() {
+                if frame == 1 {
+                    world.data.reset_keyframe(0).unwrap();
+                } else if frame == 2 {
+                    for _ in 0..15 {
+                        world.data.step().unwrap();
+                    }
+                }
+                world.data.forward().unwrap();
+                println!("fuse {fuse} {kind} frame {frame}");
+                for id in 0..world.model.cameras().len() {
+                    let pose = world.data.camera_pose(id);
+                    let matrix = pose.rotation.to_rotation_matrix();
+                    let row_major: [f64; 9] = std::array::from_fn(|i| matrix[(i / 3, i % 3)]);
+                    println!("camera {}", world.model.cameras()[id].name);
+                    check(
+                        pose.translation.vector.as_slice(),
+                        &expected["camera_positions"][id],
+                        1e-10,
+                    );
+                    check(&row_major, &expected["camera_rotations"][id], 1e-10);
+                }
+                for id in 0..world.model.lights().len() {
+                    let (position, direction) = world.data.light_pose(id);
+                    println!("light index {id}");
+                    check(position.as_slice(), &expected["light_positions"][id], 1e-10);
+                    check(
+                        direction.as_slice(),
+                        &expected["light_directions"][id],
+                        1e-10,
+                    );
+                }
+                check(world.data.sensordata(), &expected["sensors"], 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn rigid_mjcf_frames_and_euler_sequences_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("rigid-frames");
+    let assets = Assets::new();
+    for case in ["degrees", "radians", "scaled"] {
+        let entry = format!("{case}.xml");
+        let path = root.join(&entry);
+        let source = World::load_bytes(&entry, &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+        let encoded = source.model.to_hermetic_mjb().unwrap();
+        let upstream = fs::read(path.with_extension("mjb")).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        for (kind, mut world) in [
+            ("source", source),
+            (
+                "upstream MJB",
+                World::load_bytes("native.mjb", &upstream, &assets, "", 0).unwrap(),
+            ),
+            (
+                "encoded MJB",
+                World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+            ),
+        ] {
+            println!("{case} {kind}");
+            assert_eq!(world.model.body_id("shoulder"), Some(1));
+            assert_eq!(world.model.body_id("forearm"), Some(2));
+            assert_eq!(world.model.body_id("floating"), Some(3));
+            assert_eq!(world.model.body_id("assembly"), None);
+            assert_eq!(
+                world.model.geoms()[world.model.geom_id("shaft").unwrap()].rgba,
+                [0.76, 0.18, 0.43, 1.]
+            );
+            assert_eq!(
+                world.model.geoms()[world.model.geom_id("forearm").unwrap()].rgba,
+                [0.19, 0.68, 0.32, 1.]
+            );
+            assert_eq!(
+                world.model.geoms()[world.model.geom_id("tip").unwrap()].rgba,
+                [0.36, 0.56, 0.83, 1.]
+            );
+            check(world.data.qpos(), &expected["initial"], 1e-12);
+            world
+                .data
+                .reset_keyframe(world.model.keyframe_id("warm").unwrap())
+                .unwrap();
+            let keyframe = &expected["key"];
+            check(world.data.qpos(), &keyframe["qpos"], 1e-12);
+            check(world.data.qvel(), &keyframe["qvel"], 1e-12);
+            check(world.data.ctrl(), &keyframe["ctrl"], 1e-12);
+            check(
+                &world.data.state(mujoco_core::State::Activation),
+                &keyframe["act"],
+                1e-12,
+            );
+            world.data.reset();
+            for (component, key) in [
+                (mujoco_core::State::Position, "qpos"),
+                (mujoco_core::State::Velocity, "qvel"),
+                (mujoco_core::State::Control, "ctrl"),
+            ] {
+                let state: Vec<f64> =
+                    serde_json::from_value(expected["state"][key].clone()).unwrap();
+                world.data.set_state(component, &state).unwrap();
+            }
+            let mut tick = 0;
+            for sample in expected["samples"].as_array().unwrap() {
+                let target = sample["tick"].as_u64().unwrap();
+                while tick < target {
+                    world.data.step().unwrap();
+                    tick += 1;
+                }
+                world.data.forward().unwrap();
+                println!("{case} {kind} tick {tick}");
+                check(world.data.qpos(), &sample["qpos"], 1e-8);
+                check(world.data.qvel(), &sample["qvel"], 1e-8);
+                check(world.data.qacc(), &sample["qacc"], 1e-7);
+                check(world.data.sensordata(), &sample["sensors"], 1e-8);
+                let camera_poses: Vec<_> = (0..world.model.cameras().len())
+                    .map(|id| world.data.camera_pose(id))
+                    .collect();
+                for (poses, pos_key, mat_key) in [
+                    (world.data.body_poses(), "body_pos", "body_mat"),
+                    (world.data.geom_poses(), "geom_pos", "geom_mat"),
+                    (world.data.site_poses(), "site_pos", "site_mat"),
+                    (camera_poses.as_slice(), "cam_pos", "cam_mat"),
+                ] {
+                    assert_eq!(poses.len(), sample[pos_key].as_array().unwrap().len());
+                    for (id, pose) in poses.iter().enumerate() {
+                        let matrix = pose.rotation.to_rotation_matrix();
+                        let row_major: [f64; 9] = std::array::from_fn(|i| matrix[(i / 3, i % 3)]);
+                        check(
+                            pose.translation.vector.as_slice(),
+                            &sample[pos_key][id],
+                            1e-8,
+                        );
+                        check(&row_major, &sample[mat_key][id], 1e-8);
+                    }
+                }
+                let (position, direction) = world.data.light_pose(0);
+                check(position.as_slice(), &sample["light_pos"][0], 1e-8);
+                check(direction.as_slice(), &sample["light_dir"][0], 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn anisotropic_mjcf_frames_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let path = Path::new(&root).join("rigid-frames/anisotropic.xml");
+    let assets = Assets::new();
+    let source =
+        World::load_bytes("anisotropic.xml", &fs::read(&path).unwrap(), &assets, "", 0).unwrap();
+    let encoded = source.model.to_hermetic_mjb().unwrap();
+    let upstream = fs::read(path.with_extension("mjb")).unwrap();
+    let reference: Value =
+        serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+    for mut world in [
+        source,
+        World::load_bytes("upstream.mjb", &upstream, &assets, "", 0).unwrap(),
+        World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+    ] {
+        world
+            .data
+            .reset_keyframe(world.model.keyframe_id("warm").unwrap())
+            .unwrap();
+        check(world.data.qpos(), &reference["state"]["qpos"], 1e-12);
+        check(world.data.qvel(), &reference["state"]["qvel"], 1e-12);
+        check(world.data.ctrl(), &reference["state"]["ctrl"], 1e-12);
+        let mut tick = 0;
+        for sample in reference["samples"].as_array().unwrap() {
+            let target = sample["tick"].as_u64().unwrap();
+            while tick < target {
+                world.data.step().unwrap();
+                tick += 1;
+            }
+            world.data.forward().unwrap();
+            check(world.data.qpos(), &sample["qpos"], 1e-8);
+            check(world.data.qvel(), &sample["qvel"], 1e-8);
+            check(world.data.qacc(), &sample["qacc"], 1e-7);
+            check(world.data.sensordata(), &sample["sensors"], 1e-8);
+        }
+    }
+}
+
+#[test]
+fn scaled_mesh_and_heightfield_instances_match_upstream_through_mjb() {
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("scaled-assets");
+    let mut bundle = Assets::new();
+    assets(&root, &root.join("assets"), &mut bundle);
+    let source = World::load_bytes(
+        "model.xml",
+        &fs::read(root.join("model.xml")).unwrap(),
+        &bundle,
+        "",
+        0,
+    )
+    .unwrap();
+    let encoded = source.model.to_hermetic_mjb().unwrap();
+    let upstream = fs::read(root.join("upstream.mjb")).unwrap();
+    let reference: Value =
+        serde_json::from_slice(&fs::read(root.join("reference.json")).unwrap()).unwrap();
+    let checkpoints = reference["checkpoints"].as_array().unwrap();
+    for mut world in [
+        source,
+        World::load_bytes("upstream.mjb", &upstream, &Assets::new(), "", 0).unwrap(),
+        World::load_bytes("encoded.mjb", &encoded, &Assets::new(), "", 0).unwrap(),
+    ] {
+        world.data.forward().unwrap();
+        check_meshes(&world, &reference["meshes"]);
+        let shapes = world.model.geoms().iter().map(|geom| geom.shape);
+        for (id, shape) in shapes.enumerate() {
+            let asset = match shape {
+                mujoco_core::Shape::Mesh(id) | mujoco_core::Shape::HeightField(id) => id as i64,
+                _ => -1,
+            };
+            assert_eq!(asset, reference["geom_dataid"][id].as_i64().unwrap());
+            check(
+                world.model.geoms()[id].size.as_slice(),
+                &reference["geom_size"][id],
+                1e-7,
+            );
+        }
+        assert_eq!(
+            world.model.sites()[0].shape,
+            mujoco_core::Shape::Mesh(reference["site_dataid"][0].as_u64().unwrap() as usize),
+        );
+        assert_eq!(
+            world.model.meshes().len(),
+            reference["mesh_names"].as_array().unwrap().len()
+        );
+        let hfields = reference["hfields"].as_array().unwrap();
+        assert_eq!(world.model.heightfields().len(), hfields.len());
+        for (field, expected) in world.model.heightfields().iter().zip(hfields) {
+            assert_eq!(field.name, expected["name"].as_str().unwrap());
+            check(&field.size, &expected["size"], 1e-10);
+            let samples: Vec<_> = field.elevations().iter().copied().map(f64::from).collect();
+            check(&samples, &expected["samples"], 1e-7);
+        }
+
+        let velocity: Vec<_> = serde_json::from_value(checkpoints[0]["qvel"].clone()).unwrap();
+        world.data.qvel_mut().copy_from_slice(&velocity);
+        let mut tick = 0;
+        for expected in checkpoints {
+            while tick < expected["tick"].as_u64().unwrap() {
+                world.data.step().unwrap();
+                tick += 1;
+            }
+            world.data.forward().unwrap();
+            check(world.data.qpos(), &expected["qpos"], 1e-7);
+            check(world.data.qvel(), &expected["qvel"], 1e-7);
+            check(world.data.qacc(), &expected["qacc"], 1e-6);
+            check(world.data.sensordata(), &expected["sensors"], 1e-7);
+        }
+    }
+}
+
+#[test]
+fn scaled_frame_references_match_upstream_through_mjb() {
+    use mujoco_core::State;
+
+    let Some(root) = env::var_os("MUJOCO_WORLD_WEB_FIXTURES") else {
+        return;
+    };
+    let root = Path::new(&root).join("frame-references");
+    let assets = Assets::new();
+    let source = World::load_bytes(
+        "model.xml",
+        &fs::read(root.join("model.xml")).unwrap(),
+        &assets,
+        "",
+        0,
+    )
+    .unwrap();
+    let encoded = source.model.to_hermetic_mjb().unwrap();
+    let upstream = fs::read(root.join("upstream.mjb")).unwrap();
+    let reference: Value =
+        serde_json::from_slice(&fs::read(root.join("reference.json")).unwrap()).unwrap();
+    for (format, mut world) in [
+        ("MJCF", source),
+        (
+            "upstream MJB",
+            World::load_bytes("upstream.mjb", &upstream, &assets, "", 0).unwrap(),
+        ),
+        (
+            "Rust MJB",
+            World::load_bytes("encoded.mjb", &encoded, &assets, "", 0).unwrap(),
+        ),
+    ] {
+        println!("{format}");
+        world
+            .data
+            .reset_keyframe(world.model.keyframe_id("warm").unwrap())
+            .unwrap();
+        let mut tick = 0;
+        for expected in reference["checkpoints"].as_array().unwrap() {
+            let target = expected["tick"].as_u64().unwrap();
+            while tick < target {
+                world.data.step().unwrap();
+                tick += 1;
+            }
+            world.data.forward().unwrap();
+            check(world.data.qpos(), &expected["qpos"], 1e-8);
+            check(world.data.qvel(), &expected["qvel"], 1e-8);
+            check(world.data.ctrl(), &expected["ctrl"], 1e-10);
+            check(world.data.qacc(), &expected["qacc"], 1e-7);
+            check(world.data.sensordata(), &expected["sensors"], 1e-8);
+            check(&world.data.state(State::Activation), &expected["act"], 1e-9);
+        }
+        for (name, qacc) in reference["spatial_acceleration"].as_object().unwrap() {
+            world
+                .data
+                .reset_keyframe(world.model.keyframe_id("warm").unwrap())
+                .unwrap();
+            let mut active = vec![0.; world.data.state(State::EqualityActive).len()];
+            active[world.model.equality_id(name).unwrap()] = 1.;
+            world
+                .data
+                .set_state(State::EqualityActive, &active)
+                .unwrap();
+            world.data.forward().unwrap();
+            println!("{format}: {name}");
+            check(world.data.qacc(), qacc, 1e-6);
         }
     }
 }

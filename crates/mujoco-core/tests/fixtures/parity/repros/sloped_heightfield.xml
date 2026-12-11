@@ -1,0 +1,19 @@
+<mujoco model="sloped heightfield contact">
+  <option gravity=".1 -.2 -3" tolerance="1e-13" ccd_tolerance="1e-10">
+    <flag nativeccd="disable"/>
+  </option>
+  <asset>
+    <hfield name="terrain" size=".4 .5 .12 .1" nrow="3" ncol="3"
+            elevation="0 .1 .3 .05 .25 .33 .4 .55 .8"/>
+  </asset>
+  <worldbody>
+    <geom name="fixed" type="hfield" hfield="terrain" margin=".002"/>
+    <body pos=".13 .31 .09">
+      <freejoint/>
+      <geom name="moving" type="sphere" size=".06" mass="1.2"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <contact geom1="fixed" geom2="moving" num="2" data="found dist pos normal"/>
+  </sensor>
+</mujoco>

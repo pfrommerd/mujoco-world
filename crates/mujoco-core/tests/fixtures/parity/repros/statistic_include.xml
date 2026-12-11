@@ -1,0 +1,5 @@
+<mujoco model="statistics across an include">
+  <include file="statistic_section.inc"/>
+  <statistic extent="2"/>
+  <worldbody><geom size=".1"/></worldbody>
+</mujoco>

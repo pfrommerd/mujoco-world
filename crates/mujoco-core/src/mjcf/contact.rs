@@ -4,6 +4,47 @@ use super::{Compiler, Element, Geom, Softness};
 
 pub(crate) const DISABLE_CONTACT: i32 = 1 << 4;
 pub(crate) const DISABLE_FILTER_PARENT: i32 = 1 << 10;
+pub(crate) const ENABLE_OVERRIDE: i32 = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContactMaterial {
+    pub dimension: u32,
+    pub softness: Softness,
+    pub friction: [f64; 3],
+    pub gap: f64,
+    pub adhesion: f64,
+    pub priority: i32,
+    pub solmix: f64,
+}
+
+impl From<&Geom> for ContactMaterial {
+    fn from(geom: &Geom) -> Self {
+        Self {
+            dimension: geom.condim,
+            softness: geom.softness,
+            friction: geom.friction,
+            gap: geom.gap,
+            adhesion: geom.adhesion,
+            priority: geom.priority,
+            solmix: geom.solmix,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlexContact {
+    pub masks: [u32; 2],
+    pub material: ContactMaterial,
+    pub self_collision: i32,
+    pub active_layers: i32,
+    pub passive: bool,
+}
+
+impl FlexContact {
+    pub fn overlaps(self, masks: [u32; 2]) -> bool {
+        self.masks[0] & masks[1] != 0 || self.masks[1] & masks[0] != 0
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContactParameters {
@@ -11,13 +52,18 @@ pub(crate) struct ContactParameters {
     pub softness: Softness,
     pub friction: [f64; 5],
     pub gap: f64,
+    pub adhesion: f64,
 }
 
 impl ContactParameters {
     pub(crate) fn from_geoms(first: &Geom, second: &Geom) -> Self {
+        Self::combine(first.into(), second.into())
+    }
+
+    pub(crate) fn combine(first: ContactMaterial, second: ContactMaterial) -> Self {
         let expand =
             |[sliding, torsion, rolling]: [f64; 3]| [sliding, sliding, torsion, rolling, rolling];
-        let (dimension, mut softness, friction) = if first.priority == second.priority {
+        let (dimension, mut softness, friction, adhesion) = if first.priority == second.priority {
             let mix = match (first.solmix >= 1e-15, second.solmix >= 1e-15) {
                 (true, true) => first.solmix / (first.solmix + second.solmix),
                 (false, false) => 0.5,
@@ -25,11 +71,12 @@ impl ContactParameters {
                 (false, true) => 0.,
             };
             (
-                first.condim.max(second.condim),
+                first.dimension.max(second.dimension),
                 first.softness.blend(second.softness, mix),
                 expand(std::array::from_fn(|i| {
                     first.friction[i].max(second.friction[i])
                 })),
+                first.adhesion + second.adhesion,
             )
         } else {
             let dominant = if first.priority > second.priority {
@@ -38,9 +85,10 @@ impl ContactParameters {
                 second
             };
             (
-                dominant.condim,
+                dominant.dimension,
                 dominant.softness,
                 expand(dominant.friction),
+                dominant.adhesion,
             )
         };
         softness.margin = first.softness.margin + second.softness.margin;
@@ -49,6 +97,7 @@ impl ContactParameters {
             softness,
             friction,
             gap: first.gap + second.gap,
+            adhesion,
         }
     }
 }
@@ -74,6 +123,8 @@ pub(crate) struct Contacts {
     pub enabled: bool,
     pub filter_parent: bool,
     pub impedance_ratio: f64,
+    pub elliptic: bool,
+    pub overrides: ContactOverride,
 }
 
 impl Default for Contacts {
@@ -84,6 +135,39 @@ impl Default for Contacts {
             enabled: true,
             filter_parent: true,
             impedance_ratio: 1.,
+            elliptic: false,
+            overrides: ContactOverride::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContactOverride {
+    pub enabled: bool,
+    pub softness: Softness,
+    pub friction: [f64; 5],
+}
+
+impl Default for ContactOverride {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            softness: Softness {
+                reference: [0.02, 1.],
+                impedance: [0.9, 0.95, 0.001, 0.5, 2.],
+                margin: 0.,
+            },
+            friction: [1., 1., 0.005, 0.0001, 0.0001],
+        }
+    }
+}
+
+impl ContactOverride {
+    pub fn margin(&self, margin: f64) -> f64 {
+        if self.enabled {
+            self.softness.margin
+        } else {
+            margin
         }
     }
 }
@@ -123,18 +207,27 @@ impl Compiler<'_> {
                     if !valid_dimension(dimension) || geoms[0] == geoms[1] {
                         return Err(format!("Invalid contact pair {name:?}"));
                     }
-                    if node.number("adhesion", 0.)? != 0. {
-                        return Err("Unsupported contact pair adhesion".into());
-                    }
-                    let friction =
+                    let [first, second] = geoms.map(|id| {
+                        self.containers
+                            .scale(self.geom_containers[&self.model.geoms[id].name])
+                    });
+                    let scale = first.mean(second);
+                    let length = scale.length;
+                    let mut friction =
                         node.partial_array("friction", [1., 1., 0.005, 0.0001, 0.0001])?;
-                    let softness = Softness::read(&node, false)?;
-                    let gap = node.number("gap", 0.)?;
+                    for coefficient in &mut friction[2..] {
+                        *coefficient *= length;
+                    }
+                    let mut softness = Softness::read(&node, false)?;
+                    softness.impedance[2] *= length;
+                    softness.margin *= length;
+                    let gap = node.number("gap", 0.)? * length;
                     let parameters = ContactParameters {
                         dimension,
                         softness,
                         friction,
                         gap,
+                        adhesion: node.number("adhesion", 0.)? * scale.force(1),
                     };
                     self.model.contacts.explicit.push(ExplicitPair {
                         name,
