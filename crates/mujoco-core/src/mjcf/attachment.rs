@@ -221,6 +221,7 @@ pub(super) struct CompilerSettings {
     pub directory: String,
     pub mesh_dir: String,
     pub texture_dir: String,
+    pub texture_passthrough: bool,
     pub strip_path: bool,
     pub angle: f64,
     pub euler_sequence: [u8; 3],
@@ -228,7 +229,7 @@ pub(super) struct CompilerSettings {
     pub align_free: bool,
     pub fit_aabb: bool,
     pub mass: MassOptions,
-    pub inertia_groups: RangeInclusive<u32>,
+    pub inertia_groups: RangeInclusive<i32>,
 }
 
 struct ImportedModel {
@@ -268,6 +269,7 @@ impl ImportedModel {
             directory: source.directory,
             mesh_dir: compiler.attr("meshdir").unwrap_or(asset_dir).into(),
             texture_dir: compiler.attr("texturedir").unwrap_or(asset_dir).into(),
+            texture_passthrough: compiler.attr("passthrough") == Some("textures"),
             strip_path: compiler.boolean("strippath", false)?,
             angle,
             euler_sequence: euler_sequence.try_into().unwrap(),
@@ -418,8 +420,10 @@ impl Attachments {
         world: &Element,
         node: &Element,
     ) -> Result<(Vec<Element>, Sections), String> {
-        node.leaf("model body frame prefix")?;
+        node.leaf("model body frame prefix suffix")?;
         let prefix = node.required("prefix")?;
+        let suffix = node.attr("suffix").unwrap_or("");
+        let affix = NameAffix::Attachment(prefix, suffix);
         let model = match node.attr("model") {
             Some(name) => {
                 let model = self
@@ -471,7 +475,7 @@ impl Attachments {
             && let [target] = selected.as_slice()
             && let Some(name) = target.attr("name")
         {
-            let copy = format!("{prefix}{name}");
+            let copy = format!("{prefix}{name}{suffix}");
             if (target.tag == "body" && copy == "world")
                 || find_node(world, &target.tag, &copy, "").is_some()
             {
@@ -490,7 +494,7 @@ impl Attachments {
         if let Some(model) = model {
             for (tag, children) in &model.sections {
                 if !children.is_empty()
-                    && !matches!(tag.as_str(), "asset" | "custom" | "keyframe")
+                    && !matches!(tag.as_str(), "asset" | "custom" | "extension" | "keyframe")
                     && !REFERENCE_SECTIONS.contains(&tag.as_str())
                 {
                     let name = node.required("model")?;
@@ -526,7 +530,7 @@ impl Attachments {
                             add_name(&mut names, tag, child);
                             let mut child = child.clone();
                             let rename_world = copies_world_body || child.tag == "skin";
-                            prefix_names(&mut child, prefix, rename_world, Namespace::External);
+                            rename_objects(&mut child, affix, rename_world, Namespace::External);
                             sections
                                 .entry(tag.to_owned())
                                 .or_insert_with(Vec::new)
@@ -541,7 +545,7 @@ impl Attachments {
                     {
                         add_name(&mut names, "custom", tuple);
                         let mut tuple = tuple.clone();
-                        prefix_names(&mut tuple, prefix, false, Namespace::External);
+                        rename_objects(&mut tuple, affix, false, Namespace::External);
                         sections.entry("custom".into()).or_default().push(tuple);
                     }
                 }
@@ -560,7 +564,7 @@ impl Attachments {
                 &names,
                 &visible,
                 &[],
-                NameAffix::Prefix(prefix),
+                affix,
                 copies_world_body,
             );
         }
@@ -570,7 +574,26 @@ impl Attachments {
             } else {
                 Namespace::Tree
             };
-            prefix_names(child, prefix, copies_world_body, namespace);
+            rename_objects(child, affix, copies_world_body, namespace);
+        }
+        if let Some(extensions) = model.and_then(|model| model.sections.get("extension")) {
+            let mut instances = BTreeSet::new();
+            for child in selected.iter().chain(sections.values().flatten()) {
+                collect_plugin_instances(child, &mut instances);
+            }
+            let extensions = extensions
+                .iter()
+                .cloned()
+                .map(|mut plugin| {
+                    rename_objects(&mut plugin, affix, false, Namespace::External);
+                    plugin.children.retain(|instance| {
+                        instance.tag != "instance"
+                            || instance.attr("name").is_none_or(|name| instances.contains(name))
+                    });
+                    plugin
+                })
+                .collect();
+            sections.insert("extension".into(), extensions);
         }
         let mut targets = BTreeMap::new();
         for child in selected.iter_mut().chain(sections.values_mut().flatten()) {
@@ -594,7 +617,7 @@ impl Attachments {
                     .ok_or("Unprepared model asset keyframe")?;
                 copy.attrs.insert(
                     "name".into(),
-                    unresolved.attachment_name(prefix, &key.name()),
+                    unresolved.attachment_name(prefix, &key.name(), suffix),
                 );
                 copy.attached_keyframe = Some(unresolved.resolved_part(&targets));
                 if !unresolved.is_empty() {
@@ -613,6 +636,13 @@ impl Attachments {
             }
         }
         Ok((selected, sections))
+    }
+}
+
+fn collect_plugin_instances<'a>(node: &'a Element, names: &mut BTreeSet<&'a str>) {
+    names.extend(node.attr("instance"));
+    for child in &node.children {
+        collect_plugin_instances(child, names);
     }
 }
 
@@ -757,7 +787,7 @@ fn collect_names<'a>(node: &'a Element, names: &mut BTreeSet<(&'a str, &'a str)>
 
 fn reference_kind<'a>(node: &'a Element, attribute: &str) -> Option<&'a str> {
     Some(match attribute {
-        "body" | "body1" | "body2" | "subtree1" | "subtree2" | "target" | "nodebody" => "body",
+        "body" | "body1" | "body2" | "subtree1" | "subtree2" | "target" | "node" => "body",
         "joint" | "joint1" | "joint2" | "jointinparent" => "joint",
         "site" | "site1" | "site2" | "refsite" | "sidesite" | "cranksite" | "slidersite" => "site",
         "geom" | "geom1" | "geom2" => "geom",
@@ -775,7 +805,7 @@ fn references(node: &Element) -> Vec<(&str, &str)> {
     let mut result = Vec::new();
     for (attribute, value) in &node.attrs {
         if let Some(kind) = reference_kind(node, attribute) {
-            if node.tag == "flex" && matches!(attribute.as_str(), "body" | "nodebody") {
+            if node.tag == "flex" && matches!(attribute.as_str(), "body" | "node") {
                 result.extend(value.split_whitespace().map(|name| (kind, name)));
             } else if !value.is_empty() {
                 result.push((kind, value.as_str()));
@@ -795,31 +825,20 @@ enum Namespace<'a> {
 
 #[derive(Clone, Copy)]
 enum NameAffix<'a> {
-    Prefix(&'a str),
+    Attachment(&'a str, &'a str),
     Suffix(&'a str),
 }
 
 impl NameAffix<'_> {
     fn apply(self, name: &mut String) {
         match self {
-            Self::Prefix(prefix) => name.insert_str(0, prefix),
+            Self::Attachment(prefix, suffix) => {
+                name.insert_str(0, prefix);
+                name.push_str(suffix);
+            }
             Self::Suffix(suffix) => name.push_str(suffix),
         }
     }
-}
-
-fn prefix_names(
-    node: &mut Element,
-    prefix: &str,
-    copies_world_body: bool,
-    namespace: Namespace<'_>,
-) {
-    rename_objects(
-        node,
-        NameAffix::Prefix(prefix),
-        copies_world_body,
-        namespace,
-    );
 }
 
 fn rename_objects(
@@ -842,7 +861,7 @@ fn rename_objects(
                     _ => true,
                 }
         };
-        if node.tag == "flex" && matches!(key.as_str(), "body" | "nodebody") {
+        if node.tag == "flex" && matches!(key.as_str(), "body" | "node") {
             *value = value
                 .split_whitespace()
                 .map(|name| {
@@ -859,7 +878,7 @@ fn rename_objects(
         }
     }
     let asset_keys = if matches!(namespace, Namespace::External) {
-        &["mesh", "hfield", "material", "texture"][..]
+        &["mesh", "hfield", "material", "texture", "instance"][..]
     } else {
         &[]
     };

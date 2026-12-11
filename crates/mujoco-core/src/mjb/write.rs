@@ -1,7 +1,7 @@
 //! Encode the supported Rust model in the MuJoCo 4.0.1 MJB layout.
 mod bvh;
+pub(crate) use bvh::compile_body_bvhs;
 mod flex;
-mod flex_order;
 mod mesh_polygons;
 mod skin;
 
@@ -21,7 +21,7 @@ use crate::{
         DISABLE_LIMIT, DISABLE_MIDPHASE, DISABLE_MULTICCD, DISABLE_REFSAFE, DISABLE_SPRING,
         DISABLE_WARMSTART, ENABLE_DIAGEXACT, ENABLE_ENERGY, ENABLE_FWDINV, ENABLE_INVDISCRETE,
         ENABLE_IPC, ENABLE_OVERRIDE, ENABLE_SLEEP, ENABLE_SPECULATIVE, EqualityKind,
-        EqualityTargets, Integrator, LegacyArena, Model, Pose, Softness, SpatialWrap, TendonPath,
+        EqualityTargets, Integrator, Model, Pose, Softness, SpatialWrap, TendonPath,
         Transmission, Vec3, body_signature,
     },
     scene::{KTX_CONTENT_TYPE, Scene},
@@ -106,7 +106,7 @@ impl Image {
         self.count("nnames_map", self.name_map.len());
         let arena = match model.arena_memory {
             Some(bytes) => bytes,
-            None => self.automatic_arena(model.legacy_arena)?,
+            None => model.legacy_arena.bytes(model)?,
         };
         self.count("narena", arena);
         self.arrays.insert("names", self.names);
@@ -168,56 +168,13 @@ impl Image {
         output.extend(arrays);
         Ok(output)
     }
-
-    fn automatic_arena(&self, legacy: LegacyArena) -> Result<usize, String> {
-        // MuJoCo 4.0.1's arena heuristic with optional legacy workspace sizes.
-        // The dense DOF estimate also reserves space for models with flexes.
-        const CONTACT_BYTES: u128 = 608; // Double-precision mjContact.
-        const NUM: u128 = 8;
-        const INT: u128 = 4;
-        const MEGABYTE: u128 = 1 << 20;
-        let contacts = legacy.contacts.unwrap_or(100) as u128;
-        let rows = legacy.constraint_rows.unwrap_or(500) as u128;
-        let count = |key| self.sizes.get(key).copied().unwrap_or(0) as u128;
-        let nv = count("nv");
-        let quadratic = rows + count("neq") + nv;
-        let linear: u128 = [
-            "nq", "nv", "nu", "na", "nbody", "njnt", "ngeom", "nsite", "neq", "ntendon", "nwrap",
-        ]
-        .into_iter()
-        .map(count)
-        .sum();
-        let words = legacy.stack_words.map_or_else(
-            || (5 * quadratic * quadratic + 20 * linear).max(1000),
-            |words| words as u128,
-        );
-        let workspace = contacts * CONTACT_BYTES
-            + rows * (8 * INT + 14 * NUM)
-            + nv * 3 * INT
-            + rows * nv * (2 * INT + 2 * NUM)
-            + rows * rows * (INT + NUM);
-        usize::try_from((words * NUM + workspace).next_multiple_of(MEGABYTE))
-            .map_err(|_| invalid("narena"))
-    }
 }
 
 fn options(model: &Model) -> [u8; RECORD_BYTES] {
     let mut options = [0; RECORD_BYTES];
     options[FLG_GRAVCOMP] = u8::from(model.has_gravity_compensation);
-    options[FLG_SURFACE_VELOCITY] = u8::from(
-        model
-            .geoms
-            .iter()
-            .any(|geom| geom.surface_velocity != [0.; 6]),
-    );
-    options[FLG_ADHESION] = u8::from(
-        model.geoms.iter().any(|geom| geom.adhesion != 0.)
-            || model
-                .contacts
-                .explicit
-                .iter()
-                .any(|pair| pair.parameters.adhesion != 0.),
-    );
+    options[FLG_SURFACE_VELOCITY] = u8::from(model.has_surface_velocity());
+    options[FLG_ADHESION] = u8::from(model.has_adhesion());
     let overrides = &model.contacts.overrides;
     for (index, value) in [
         model.timestep,
@@ -429,13 +386,23 @@ fn tree(image: &mut Image, model: &Model, inertia: &ReferenceInertia) -> Vec<i32
         image.bytes("body_sameframe", &[body.inertia_frame as u8]);
         image.doubles("body_ipos", body.inertia.center.as_slice());
         let rotation = body.inertia.rotation.to_rotation_matrix();
-        let principal = rotation.matrix().transpose() * body.inertia.tensor * rotation.matrix();
         image.rotation("body_iquat", &body.inertia.rotation);
-        image.doubles("body_inertia", principal.diagonal().as_slice());
+        if let Some(principal) = body.inertia.local_diagonal {
+            image.doubles("body_inertia", principal.as_slice());
+        } else {
+            let principal = rotation.matrix().transpose() * body.inertia.tensor * rotation.matrix();
+            image.doubles("body_inertia", principal.diagonal().as_slice());
+        }
         image.doubles("body_mass", &[body.inertia.mass]);
         image.doubles("body_gravcomp", &[body.gravity_compensation]);
         image.doubles("body_subtreemass", &[subtree_mass[id]]);
-        image.doubles("body_invweight0", &inertia.body_weights[id]);
+        image.doubles(
+            "body_invweight0",
+            model
+                .compiled_body_invweight0
+                .as_ref()
+                .map_or(&inertia.body_weights[id], |weights| &weights[id]),
+        );
 
         let previous = body.ancestors.len().saturating_sub(dofs.len());
         let mut parent = if previous == 0 {
@@ -481,8 +448,20 @@ fn tree(image: &mut Image, model: &Model, inertia: &ReferenceInertia) -> Vec<i32
                 image.int("dof_parentid", parent);
                 image.int("dof_treeid", body_tree[id]);
                 image.doubles("dof_length", &[model.dof_lengths[dof]]);
-                image.doubles("dof_M0", &[inertia.diagonal[dof]]);
-                image.doubles("dof_invweight0", &[inertia.inverse_weight[dof]]);
+                image.doubles(
+                    "dof_M0",
+                    &[model
+                        .compiled_dof_m0
+                        .as_ref()
+                        .map_or(inertia.diagonal[dof], |values| values[dof])],
+                );
+                image.doubles(
+                    "dof_invweight0",
+                    &[model
+                        .compiled_dof_invweight0
+                        .as_ref()
+                        .map_or(inertia.inverse_weight[dof], |values| values[dof])],
+                );
                 image.doubles("dof_armature", &[parameters.armature]);
                 image.doubles("dof_damping", &parameters.damping[..1]);
                 image.doubles("dof_dampingpoly", &parameters.damping[1..]);
@@ -616,7 +595,7 @@ fn sparse(image: &mut Image, model: &Model, parents: &[i32]) {
     image.count("nB", body_columns);
 }
 
-fn geom_aabb(model: &Model, geom: &crate::mjcf::Geom) -> [f64; 6] {
+pub(crate) fn geom_aabb(model: &Model, geom: &crate::mjcf::Geom) -> [f64; 6] {
     let size = geom.size;
     match geom.shape {
         Shape::Plane => [0., 0., -5e9, 1e10, 1e10, 5e9],
@@ -635,6 +614,17 @@ fn geom_aabb(model: &Model, geom: &crate::mjcf::Geom) -> [f64; 6] {
         Shape::Capsule => [0., 0., 0., size.x, size.x, size.x + size.y],
         _ => [0., 0., 0., size.x, size.y, size.z],
     }
+}
+
+pub(crate) fn geom_inertial_bounds(model: &Model, geom: &crate::mjcf::Geom) -> (Vec3, Vec3) {
+    let [x, y, z, hx, hy, hz] = geom_aabb(model, geom);
+    let inertia = &model.bodies[geom.body].inertia;
+    let inverse = inertia.rotation.inverse();
+    let center = inverse
+        * (geom.pose.transform_point(&Vec3::new(x, y, z).into()).coords - inertia.center);
+    let rotation = (inverse * geom.pose.rotation).to_rotation_matrix();
+    let half = (rotation.matrix().abs() * Vec3::new(hx, hy, hz)).map(|extent| extent.max(1e-14));
+    (center - half, center + half)
 }
 
 fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
@@ -664,7 +654,7 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
             },
         );
         image.int("mesh_texcoordnum", attributes.texcoords.len() as i32);
-        bvh_nodes += bvh::write_mesh(image, mesh, bvh_nodes);
+        bvh_nodes += bvh::write_mesh(image, &frame.ray_bvh, bvh_nodes);
         polygons.write(image, mesh.vertices.len(), &frame.polygons);
         image.int("mesh_pathadr", -1);
         if let Some(support) = &frame.support {
@@ -685,7 +675,7 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
             },
         );
         image.int("mesh_octnum", frame.octree.len() as i32);
-        for node in &frame.octree {
+        for node in frame.octree.iter() {
             image.int("oct_depth", node.depth);
             image.integers("oct_child", &node.children);
             image.doubles("oct_aabb", &node.bounds);
@@ -740,11 +730,18 @@ fn geometry(image: &mut Image, model: &Model, scene: &Scene) {
             Shape::Mesh(id) | Shape::HeightField(id) => id as i32,
             _ => -1,
         };
-        image.int("geom_type", geom.shape.mujoco_type());
+        image.int("geom_type", geom.mujoco_type());
         image.int("geom_bodyid", geom.body as i32);
         image.int("geom_dataid", data);
         image.int("geom_matid", geom.material.map_or(-1, |id| id as i32));
-        image.int("geom_plugin", -1);
+        image.int(
+            "geom_plugin",
+            geom.sdf
+                .as_ref()
+                .and_then(|s| s.plugin())
+                .and_then(|name| model.plugins.get_index_of(name))
+                .map_or(-1, |i| i as i32),
+        );
         image.int("geom_group", geom.group as i32);
         image.flag("geom_castshadow", geom.cast_shadow);
         image.int("geom_contype", geom.contype as i32);
@@ -899,28 +896,9 @@ fn actuators(
     let mut plugin_state = 0;
     let mut attributes = Vec::new();
     for plugin in model.plugins.values() {
-        let (slot, keys): (i32, &[&str]) = match plugin.kind.as_str() {
-            "mujoco_world.osc" => (
-                7,
-                &[
-                    "joints", "outputs", "controls", "site", "limits", "kp", "damping", "null_kp",
-                    "coupled",
-                ],
-            ),
-            "mujoco_world.parallel_gripper" => (
-                8,
-                &[
-                    "joints", "outputs", "controls", "ranges", "kp", "kv", "force",
-                ],
-            ),
-            "mujoco_world.kinematic_position" => (9, &["joints", "outputs", "kp", "kv"]),
-            _ => return Err(unsupported("actuator plugin")),
-        };
-        let state_count = if slot == 7 {
-            plugin.config["joints"].split_ascii_whitespace().count()
-        } else {
-            0
-        };
+        let (slot, keys) = crate::builtin_plugins::layout(&plugin.kind)
+            .ok_or_else(|| unsupported("actuator plugin"))?;
+        let state_count = crate::builtin_plugins::state_count(&plugin.kind, &plugin.config);
         image.int("plugin", slot);
         image.int("plugin_stateadr", plugin_state as i32);
         image.int("plugin_statenum", state_count as i32);
@@ -940,13 +918,10 @@ fn actuators(
     let mut moments = 0;
     let mut history_address = 0usize;
     for actuator in &model.actuators {
-        let instance = actuator.instance.as_ref().map_or(-1, |name| {
-            model
-                .plugins
-                .keys()
-                .position(|instance| instance == name)
-                .unwrap() as i32
-        });
+        let instance = actuator
+            .instance
+            .as_ref()
+            .map_or(-1, |name| model.plugins.get_index_of(name).unwrap() as i32);
         image.int("actuator_plugin", instance);
         image.int("actuator_ctrladr", actuator.control_start as i32);
         image.int("actuator_ctrlnum", actuator.control_count() as i32);
@@ -978,7 +953,10 @@ fn actuators(
         );
         let range = activation.and_then(|state| state.range);
         image.flag("actuator_actlimited", range.is_some());
-        image.doubles("actuator_actrange", &range.unwrap_or([0.; 2]));
+        image.doubles(
+            "actuator_actrange",
+            &range.unwrap_or(actuator.inactive_activation_range),
+        );
         image.flag(
             "actuator_actearly",
             activation.is_some_and(|state| state.early),
@@ -987,7 +965,7 @@ fn actuators(
         let history_size = sampling.size(actuator.control_count());
         image.integers(
             "actuator_history",
-            &[sampling.samples, sampling.interpolation],
+            &[sampling.samples.max(0), sampling.interpolation],
         );
         image.int(
             "actuator_historyadr",
@@ -1011,7 +989,7 @@ fn actuators(
                 model.joints[id].dofs().len(),
             ),
             ActuatorTransmission::Tendon(id) => {
-                (3, id, None, 0., model.tendons[id].path.columns(model).len())
+                (3, id, None, 0., model.tendons[id].columns(model).len())
             }
             ActuatorTransmission::Body(id) => (5, id, None, 0., model.nv),
             ActuatorTransmission::BallOrientation(id) => (6, id, None, 0., 3),
@@ -1068,14 +1046,22 @@ fn actuators(
             image.doubles("actuator_lengthrange", &actuator.length_ranges[row]);
             image.doubles("actuator_gear", &actuator.gear);
         }
-        for limit in &actuator.control_limits[..actuator.control_count()] {
+        for (slot, limit) in actuator.control_limits[..actuator.control_count()]
+            .iter()
+            .enumerate()
+        {
             image.flag("actuator_ctrllimited", limit.is_some());
-            image.doubles("actuator_ctrlrange", &limit.unwrap_or([0.; 2]));
+            image.doubles(
+                "actuator_ctrlrange",
+                &limit.unwrap_or(actuator.inactive_control_ranges[slot]),
+            );
         }
         image.flag("actuator_forcelimited", actuator.force_range.is_some());
         image.doubles(
             "actuator_forcerange",
-            &actuator.force_range.unwrap_or([0.; 2]),
+            &actuator
+                .force_range
+                .unwrap_or(actuator.inactive_force_range),
         );
         image.int("actuator_gaintype", actuator.gain_kind as i32);
         image.int("actuator_biastype", actuator.bias_kind as i32);
@@ -1143,7 +1129,6 @@ fn tendons(image: &mut Image, model: &Model, inertia: &ReferenceInertia, dof_tre
         image.int("tendon_num", wraps as i32);
         wrap_offset += wraps as i32;
         let columns: Vec<_> = tendon
-            .path
             .columns(model)
             .into_iter()
             .map(|dof| dof as i32)
@@ -1163,18 +1148,24 @@ fn tendons(image: &mut Image, model: &Model, inertia: &ReferenceInertia, dof_tre
         );
         image.doubles("tendon_springyield", &[tendon.spring_yield]);
         image.int("tendon_group", tendon.group as i32);
-        image.int("tendon_treenum", trees.len() as i32);
-        image.integers(
-            "tendon_treeid",
-            &[
+        let (tree_count, tree_ids) = tendon.compiled_trees.unwrap_or_else(|| {
+            (trees.len(), [
                 trees.first().copied().unwrap_or(-1),
                 trees.get(1).copied().unwrap_or(-1),
-            ],
-        );
+            ])
+        });
+        image.int("tendon_treenum", tree_count as i32);
+        image.integers("tendon_treeid", &tree_ids);
         image.flag("tendon_limited", tendon.range.is_some());
         image.flag("tendon_actfrclimited", tendon.force_range.is_some());
-        image.doubles("tendon_range", &tendon.range.unwrap_or([0.; 2]));
-        image.doubles("tendon_actfrcrange", &tendon.force_range.unwrap_or([0.; 2]));
+        image.doubles(
+            "tendon_range",
+            &tendon.range.unwrap_or(tendon.inactive_range),
+        );
+        image.doubles(
+            "tendon_actfrcrange",
+            &tendon.force_range.unwrap_or(tendon.inactive_force_range),
+        );
         image.doubles("tendon_solref_lim", &tendon.limit.reference);
         image.doubles("tendon_solimp_lim", &tendon.limit.impedance);
         image.doubles("tendon_solref_fri", &tendon.friction.reference);
@@ -1223,7 +1214,7 @@ fn sensors(image: &mut Image, model: &Model, mut history_address: usize) -> Resu
         let history_size = sampling.size(sensor.dimension());
         image.integers(
             "sensor_history",
-            &[sampling.samples, sampling.interpolation],
+            &[sampling.samples.max(0), sampling.interpolation],
         );
         image.int(
             "sensor_historyadr",
@@ -1238,7 +1229,15 @@ fn sensors(image: &mut Image, model: &Model, mut history_address: usize) -> Resu
         history_address = history_address
             .checked_add(history_size)
             .ok_or_else(|| invalid("nhistory"))?;
-        image.int("sensor_plugin", -1);
+        let plugin = if let Some(grid) = &sensor.touch_grid {
+            model
+                .plugins
+                .get_index_of(&grid.instance)
+                .ok_or_else(|| invalid("sensor_plugin"))? as i32
+        } else {
+            -1
+        };
+        image.int("sensor_plugin", plugin);
     }
     image.count("nhistory", history_address);
     Ok(())
@@ -1306,7 +1305,9 @@ pub(crate) fn write(model: &Model, scene: &Scene) -> Result<Vec<u8>, String> {
     let dof_trees = tree(&mut image, model, &inertia);
     geometry(&mut image, model, scene);
     flex::write(&mut image, model)?;
-    flex_order::write(&mut image, model);
+    let flex_order = super::flex_order::vertices(model);
+    image.count("nefmCvert", flex_order.len());
+    image.integers("efmC_perm", &flex_order);
     skin::write(&mut image, &scene.skins)?;
     tendons(&mut image, model, &inertia, &dof_trees);
     let actuator_history_size = actuators(&mut image, model, &inertia)?;
@@ -1418,15 +1419,11 @@ pub(crate) fn write(model: &Model, scene: &Scene) -> Result<Vec<u8>, String> {
         image.doubles("eq_solimp", &equality.softness.impedance);
         image.doubles("eq_data", &data);
     }
-    for keyframe in &model.keyframes {
-        image.doubles("key_time", &[keyframe.time]);
-        image.doubles("key_qpos", &keyframe.qpos);
-        image.doubles("key_qvel", &keyframe.qvel);
-        image.doubles("key_act", &keyframe.act);
-        image.doubles("key_ctrl", &keyframe.ctrl);
-        image.doubles("key_mpos", &keyframe.mocap_pos);
-        image.doubles("key_mquat", &keyframe.mocap_quat);
-        image.doubles("key_plastic", &keyframe.plastic);
+    let updates = model.keyframe_updates.borrow();
+    for (index, original) in model.keyframes.iter().enumerate() {
+        for (field, values) in updates.get(&index).unwrap_or(original).fields() {
+            image.doubles(field, values);
+        }
     }
     image.names.extend_from_slice(model.name.as_bytes());
     image.names.push(0);
@@ -1534,7 +1531,13 @@ pub(crate) fn write(model: &Model, scene: &Scene) -> Result<Vec<u8>, String> {
         "name_keyadr",
         model.keyframes.iter().map(|item| item.name.as_str()),
     );
-    image.names("name_pluginadr", model.plugins.keys().map(String::as_str));
+    image.names(
+        "name_pluginadr",
+        model
+            .plugins
+            .keys()
+            .map(|k| crate::builtin_plugins::instance_name(k)),
+    );
     image.finish(model)
 }
 

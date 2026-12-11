@@ -8,7 +8,7 @@ use parry3d_f64::{
 
 use super::{
     Compiler, Element, Inertia, Pose, Vec3, gmsh,
-    mass::{principal_basis, principal_rotation_with_tolerance},
+    mass::{principal_axes, principal_basis},
     values,
 };
 use crate::{Mesh, MeshAttributes, Shape};
@@ -16,6 +16,7 @@ use crate::{Mesh, MeshAttributes, Shape};
 pub(super) mod builtin;
 mod hull_polygons;
 mod limited_hull;
+mod qhull;
 
 #[cfg(all(test, feature = "native-bindings"))]
 mod tests;
@@ -95,12 +96,21 @@ impl Compiler<'_> {
         node: &Element,
         name: String,
         instance: Matrix3<f64>,
+        needs_collision_hull: bool,
     ) -> Result<(), String> {
-        node.leaf(
+        node.check(
             "name file content_type vertex face normal texcoord scale refpos refquat smoothnormal inertia builtin params maxhullvert material",
         )?;
-        let file = node.attr("file");
-        let (mut mesh, mut attributes, default_shell) = if let Some(file) = file {
+        let file = node.attr("file").filter(|file| !file.is_empty());
+        let (mut mesh, mut attributes, default_shell) = if !node.children.is_empty() {
+            // The analytic distance function remains in plugin coordinates.
+            // Scaling just the generated mesh would disagree with collision queries.
+            if instance != Matrix3::identity() || node.array("scale", [1.; 3])? != [1.; 3] {
+                return Err(format!("SDF plugin mesh {name:?} cannot be scaled"));
+            }
+            let (_, field) = self.field(node)?;
+            (field.mesh(), MeshAttributes::default(), false)
+        } else if let Some(file) = file {
             let path = self.asset_path(node, file)?;
             let (mesh, attributes) = Mesh::from_file(&self.assets.bytes(&path), file, node)
                 .map_err(|error| format!("{path}: {error}"))?;
@@ -124,14 +134,22 @@ impl Compiler<'_> {
                 "Mesh {name:?} maxhullvert must be -1 or at least 4"
             ));
         }
-        let mut hull_faces = if max_hull >= 4 && (max_hull as usize) < mesh.vertices.len() {
-            Some(limited_hull::faces(&mesh.vertices, max_hull as usize)?)
-        } else if limited_hull::is_narrow(&mesh.vertices) {
-            limited_hull::faces(&mesh.vertices, mesh.vertices.len()).ok()
+        let need_hull = needs_collision_hull
+            || inertia_mode == MeshInertiaMode::Convex
+            || mesh.faces.is_empty();
+        let mut hull = if need_hull {
+            let limit = (max_hull >= 4 && (max_hull as usize) < mesh.vertices.len())
+                .then_some(max_hull as usize);
+            Some(qhull::hull(&mesh.vertices, limit)?)
         } else {
             None
         };
         attributes.read_inline(node)?;
+        // MuJoCo builds the graph and groups coplanar triangle faces before
+        // applying the mesh scale, reference pose, and model-instance frame.
+        // Anisotropic scaling can move normals across a rounded-angle bucket;
+        // grouping afterward changes the compiled collision polygons.
+        let hull_faces = hull.as_ref().map(|hull| hull.faces.clone());
         if mesh.faces.is_empty()
             && let Some(faces) = &hull_faces
         {
@@ -140,6 +158,10 @@ impl Compiler<'_> {
             mesh.ensure_faces(&name)?;
         }
         attributes.fill_corners(&mesh, node.boolean("smoothnormal", false)?)?;
+        let mut collision_faces = hull_faces;
+        let mut compiled_polygons = collision_faces
+            .as_ref()
+            .map(|faces| hull_polygons::compile(&mesh.vertices, faces));
         let mut scale = Vec3::from(node.array("scale", [1.; 3])?);
         let instance = if instance == Matrix3::from_diagonal(&instance.diagonal()) {
             scale.component_mul_assign(&instance.diagonal());
@@ -184,8 +206,17 @@ impl Compiler<'_> {
             for face in &mut mesh.faces {
                 face.swap(1, 2);
             }
-            for face in hull_faces.iter_mut().flatten() {
+            for face in collision_faces.iter_mut().flatten() {
                 face.swap(1, 2);
+            }
+            if let Some(graph) = hull.as_mut().and_then(|hull| hull.graph.as_mut()) {
+                let face_start = graph.len() - 3 * graph[1] as usize;
+                for face in graph[face_start..].chunks_exact_mut(3) {
+                    face.swap(1, 2);
+                }
+            }
+            for polygon in compiled_polygons.iter_mut().flatten() {
+                polygon.vertices[1..].reverse();
             }
             for face in attributes
                 .face_normals
@@ -196,16 +227,20 @@ impl Compiler<'_> {
             }
         }
         let (center, tensor, measure) = inertia_mode
-            .properties(&mesh, hull_faces.as_deref())
+            .properties(&mesh, collision_faces.as_deref())
             .map_err(|error| format!("Mesh {name:?}: {error}"))?;
-        let collision_faces = hull_faces.or_else(|| hull_triangles(&mesh.vertices));
-        let boundaries = collision_faces
-            .as_ref()
-            .map(|faces| hull_polygons::boundaries(&mesh.vertices, faces));
         // The upstream mesh compiler resolves principal axes at float32 vertex precision.
-        let axes = principal_rotation_with_tolerance(tensor, 1e-7);
+        let (axes, moments) = principal_axes(tensor, 1e-7);
+        let (center, axes) = if node.children.is_empty() {
+            (center, axes)
+        } else {
+            (Vec3::zeros(), UnitQuaternion::identity())
+        };
         let rotation = principal_basis(axes);
-        let moments = (rotation.transpose() * tensor * rotation).diagonal();
+        let inertia_box = Vec3::from_fn(|axis, _| {
+            let other = [(axis + 1) % 3, (axis + 2) % 3];
+            0.5 * (6. * (moments[other[0]] + moments[other[1]] - moments[axis]) / measure).sqrt()
+        });
         let sum = moments.sum();
         if moments.min() <= 0. || 2. * moments.max() > sum * (1. + 1e-6) + 1e-9 {
             return Err(format!("Mesh {name:?} has invalid principal inertias"));
@@ -215,8 +250,9 @@ impl Compiler<'_> {
             *vertex = bounds_rotation * (*vertex - center);
         }
         let (min, max) = mesh_bounds(&mesh);
+        let ray_bvh = MeshRayNode::build(&mesh);
         let compiled_polygons =
-            boundaries.map(|paths| hull_polygons::with_normals(paths, &mesh.vertices));
+            compiled_polygons.map(|polygons| hull_polygons::with_normals(polygons, &mesh.vertices));
         for vertex in &mut mesh.vertices {
             *vertex = vertex.cast::<f32>().cast();
         }
@@ -228,13 +264,17 @@ impl Compiler<'_> {
         self.mesh_inertias.push(MeshInertia {
             measure,
             moments_per_mass: moments / measure,
+            inertia_box,
             shell: inertia_mode == MeshInertiaMode::Shell,
         });
-        let (polygons, support) = if let Some((polygons, support)) = compiled_polygons.zip(
-            collision_faces
-                .as_ref()
-                .and_then(|faces| MeshSupport::from_faces(&mesh.vertices, faces)),
-        ) {
+        let (polygons, support) = if !need_hull {
+            (Vec::new(), None)
+        } else if let Some((polygons, support)) =
+            compiled_polygons.zip(hull.as_ref().and_then(|hull| match &hull.graph {
+                Some(graph) => MeshSupport::from_qhull_graph(&mesh.vertices, graph),
+                None => MeshSupport::from_faces(&mesh.vertices, collision_faces.as_deref()?),
+            }))
+        {
             (polygons, Some(support))
         } else {
             let polygons = mesh_polygons(&mesh);
@@ -247,7 +287,8 @@ impl Compiler<'_> {
             scale,
             min,
             max,
-            octree: Vec::new(),
+            octree: Default::default(),
+            ray_bvh,
             tangents: mesh_tangents(&mesh, &attributes),
             polygons,
             support,
@@ -267,10 +308,97 @@ pub(crate) struct MeshFrame {
     pub(crate) scale: Vec3,
     pub(crate) min: Vec3,
     pub(crate) max: Vec3,
-    pub(crate) octree: Vec<MeshSdfNode>,
+    pub(crate) octree: std::rc::Rc<Vec<MeshSdfNode>>,
+    pub(crate) ray_bvh: Vec<MeshRayNode>,
     pub(crate) tangents: Vec<[[f32; 3]; 2]>,
     pub(crate) polygons: Vec<MeshPolygon>,
     pub(crate) support: Option<MeshSupport>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MeshRayNode {
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
+    pub(crate) kind: MeshRayNodeKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MeshRayNodeKind {
+    Face(usize),
+    Branch([Option<usize>; 2]),
+}
+
+impl MeshRayNode {
+    pub(crate) fn build(mesh: &Mesh) -> Vec<Self> {
+        let mut faces: Vec<_> = mesh
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(id, face)| {
+                let [a, b, c] = face.map(|v| mesh.vertices[v as usize]);
+                let [u, v] = [a - c, b - c];
+                let normal = u.cross(&v);
+                let area_squared = normal.norm_squared();
+                let center = if area_squared > 0. {
+                    (u.norm_squared() * v - v.norm_squared() * u).cross(&normal)
+                        / (2. * area_squared)
+                        + c
+                } else {
+                    (a + b + c) / 3.
+                };
+                (id, a.inf(&b).inf(&c), a.sup(&b).sup(&c), center)
+            })
+            .collect();
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut nodes = Vec::with_capacity(2 * faces.len() - 1);
+        Self::append(&mut nodes, &mut faces);
+        nodes
+    }
+
+    fn append(nodes: &mut Vec<Self>, faces: &mut [(usize, Vec3, Vec3, Vec3)]) {
+        const EPS: f64 = 1e-14;
+        let (mut min, mut max) = faces[1..]
+            .iter()
+            .fold((faces[0].1, faces[0].2), |(lo, hi), (_, min, max, _)| {
+                (lo.inf(min), hi.sup(max))
+            });
+        for i in 0..3 {
+            if max[i] - min[i] < EPS {
+                min[i] -= EPS;
+                max[i] += EPS;
+            }
+        }
+        if faces.len() == 1 {
+            nodes.push(Self {
+                min,
+                max,
+                kind: MeshRayNodeKind::Face(faces[0].0),
+            });
+            return;
+        }
+        let spans = max - min;
+        let mut axis = 0;
+        for i in 1..3 {
+            if spans[i] >= spans[axis] + EPS {
+                axis = i;
+            }
+        }
+        let mid = faces.len() / 2;
+        faces.select_nth_unstable_by(mid, |(a, _, _, ca), (b, _, _, cb)| {
+            ca[axis].total_cmp(&cb[axis]).then(a.cmp(b))
+        });
+        let left = nodes.len() + 1;
+        nodes.push(Self {
+            min,
+            max,
+            kind: MeshRayNodeKind::Branch([Some(left), Some(left + 2 * mid - 1)]),
+        });
+        let (first, second) = faces.split_at_mut(mid);
+        Self::append(nodes, first);
+        Self::append(nodes, second);
+    }
 }
 
 /// MuJoCo's compiled convex hull adjacency and cold-start support vertices.
@@ -283,6 +411,52 @@ pub(crate) struct MeshSupport {
 impl MeshSupport {
     // MuJoCo switches to exhaustive support searches for smaller meshes.
     pub(crate) const HILLCLIMB_MIN: usize = 10;
+
+    fn from_qhull_graph(vertices: &[Vec3], graph: &[i32]) -> Option<Self> {
+        if graph.len() < 2 {
+            return None;
+        }
+        let count = usize::try_from(graph[0]).ok()?;
+        let faces = usize::try_from(graph[1]).ok()?;
+        if graph.len() != 2 + 3 * count + 6 * faces
+            || count < 4
+            || graph[2 + count..2 + 2 * count]
+                .iter()
+                .any(|&id| id < 0 || id as usize >= vertices.len())
+        {
+            return None;
+        }
+        let ids = &graph[2 + count..2 + 2 * count];
+        let mut graph = graph.to_vec();
+        let mut local = vec![-1; vertices.len()];
+        for (index, &id) in ids.iter().enumerate() {
+            local[id as usize] = index as i32;
+        }
+        let edge_start = 2 + 2 * count;
+        let edge_end = edge_start + count + 3 * faces;
+        for neighbor in &mut graph[edge_start..edge_end] {
+            if *neighbor >= 0 {
+                *neighbor = local[*neighbor as usize];
+            }
+        }
+        let extrema = std::array::from_fn(|index| {
+            let cx = (index / 9) as f32 - 1.;
+            let cy = (index / 3 % 3) as f32 - 1.;
+            let cz = (index % 3) as f32 - 1.;
+            let mut best = 0;
+            let mut max = f32::NEG_INFINITY;
+            for (local, &id) in ids.iter().enumerate() {
+                let point = vertices[id as usize].cast::<f32>();
+                let value = point.x * cx + point.y * cy + point.z * cz;
+                if value > max {
+                    max = value;
+                    best = local;
+                }
+            }
+            best as i32
+        });
+        Some(Self { graph, extrema })
+    }
 
     fn from_polygons(vertices: &[Vec3], polygons: &[MeshPolygon]) -> Option<Self> {
         let faces: Vec<_> = polygons
@@ -394,7 +568,7 @@ impl MeshSupport {
         let [x, y, z] = <[f64; 3]>::from(direction)
             .map(|value| (1 + i32::from(value > 0.4) - i32::from(value < -0.4)) as usize);
         let mut current = self.extrema[x * 9 + y * 3 + z] as usize;
-        let projection = |id: usize| direction.dot(&vertices[ids[id] as usize]);
+        let projection = |id: usize| mesh_support_dot(direction, vertices[ids[id] as usize]);
         if let Some(cached) = cached {
             if projection(cached) >= projection(current) {
                 current = cached;
@@ -410,7 +584,7 @@ impl MeshSupport {
         mut current: usize,
     ) -> usize {
         let ids = self.vertex_ids();
-        let projection = |id: usize| direction.dot(&vertices[ids[id] as usize]);
+        let projection = |id: usize| mesh_support_dot(direction, vertices[ids[id] as usize]);
         let mut depth = projection(current);
         let edge_base = 2 + 2 * ids.len();
         loop {
@@ -429,6 +603,12 @@ impl MeshSupport {
             }
         }
     }
+}
+
+// Match engine_collision_convex.c::dot3f's explicit multiply/add order. The
+// vertex coordinates are float32 values promoted to f64 before projection.
+fn mesh_support_dot(direction: Vec3, vertex: Vec3) -> f64 {
+    direction.x * vertex.x + direction.y * vertex.y + direction.z * vertex.z
 }
 
 pub(crate) fn mesh_tangents(mesh: &Mesh, attributes: &MeshAttributes) -> Vec<[[f32; 3]; 2]> {
@@ -450,48 +630,97 @@ pub(crate) struct MeshSdfNode {
     pub coefficients: [f64; 8],
 }
 
-pub(crate) fn mesh_sdf_distance(nodes: &[MeshSdfNode], mut point: Vec3) -> f64 {
+pub(crate) fn mesh_sdf_distance(nodes: &[MeshSdfNode], point: Vec3) -> f64 {
     let [x, y, z, hx, hy, hz] = nodes[0].bounds;
     let offset = point - Vec3::new(x, y, z);
     let outside = offset.abs() - Vec3::new(hx, hy, hz);
+    let mut projected = point;
     if outside.max() > 0. {
         // MuJoCo projects just inside the root bounds before sampling the boundary.
         for (axis, distance) in outside.iter().enumerate() {
             if *distance >= 0. {
-                point[axis] -= (distance + 1e-6).copysign(offset[axis]);
+                projected[axis] -= (distance + 1e-6).copysign(offset[axis]);
             }
         }
     }
+    let (node, fraction) = mesh_sdf_leaf(nodes, projected);
+    let weights = [Vec3::repeat(1.) - fraction, fraction];
+    let value: f64 = node
+        .coefficients
+        .iter()
+        .enumerate()
+        .map(|(corner, coefficient)| {
+            let weight: f64 = (0..3)
+                .map(|axis| weights[(corner >> axis) & 1][axis])
+                .product();
+            weight * coefficient
+        })
+        .sum();
+    value + outside.sup(&Vec3::zeros()).norm()
+}
+
+pub(crate) fn mesh_sdf_gradient(nodes: &[MeshSdfNode], point: Vec3) -> Vec3 {
+    let [x, y, z, hx, hy, hz] = nodes[0].bounds;
+    if ((point - Vec3::new(x, y, z)).abs() - Vec3::new(hx, hy, hz)).max() > 0. {
+        let distance = mesh_sdf_distance(nodes, point);
+        return Vec3::from_fn(|axis, _| {
+            let mut offset = point;
+            offset[axis] += 1e-8;
+            (mesh_sdf_distance(nodes, offset) - distance) / 1e-8
+        });
+    }
+
+    let (node, fraction) = mesh_sdf_leaf(nodes, point);
+    let weights = [Vec3::repeat(1.) - fraction, fraction];
+    Vec3::from_fn(|axis, _| {
+        let bit = 1 << axis;
+        let first = (axis + 1) % 3;
+        let second = (axis + 2) % 3;
+        let derivative: f64 = (0..8)
+            .filter(|corner| corner & bit == 0)
+            .map(|corner| {
+                let difference = node.coefficients[corner | bit] - node.coefficients[corner];
+                difference
+                    * weights[(corner >> first) & 1][first]
+                    * weights[(corner >> second) & 1][second]
+            })
+            .sum();
+        derivative / (2. * node.bounds[axis + 3])
+    })
+}
+
+fn mesh_sdf_leaf(nodes: &[MeshSdfNode], point: Vec3) -> (&MeshSdfNode, Vec3) {
     let mut node = &nodes[0];
     loop {
         let [x, y, z, hx, hy, hz] = node.bounds;
         let relative = point - Vec3::new(x - hx, y - hy, z - hz);
         let fraction = relative.component_div(&Vec3::new(2. * hx, 2. * hy, 2. * hz));
         if node.children[0] == -1 {
-            let value: f64 = node
-                .coefficients
-                .iter()
-                .enumerate()
-                .map(|(corner, coefficient)| {
-                    let weight: f64 = (0..3)
-                        .map(|axis| {
-                            if corner & (1 << axis) == 0 {
-                                1. - fraction[axis]
-                            } else {
-                                fraction[axis]
-                            }
-                        })
-                        .product();
-                    weight * coefficient
-                })
-                .sum();
-            return value + outside.sup(&Vec3::zeros()).norm();
+            return (node, fraction);
         }
         let octant = usize::from(fraction.x >= 0.5)
             | (usize::from(fraction.y >= 0.5) << 1)
             | (usize::from(fraction.z >= 0.5) << 2);
         node = &nodes[node.children[octant] as usize];
     }
+}
+
+#[cfg(test)]
+#[test]
+fn octree_gradient_uses_leaf_coefficients_and_exterior_distance() {
+    let field = [MeshSdfNode {
+        depth: 0,
+        children: [-1; 8],
+        bounds: [0., 0., 0., 2., 1., 0.5],
+        coefficients: std::array::from_fn(|corner| {
+            12. * (corner & 1) as f64 - 4. * ((corner >> 1) & 1) as f64
+                + ((corner >> 2) & 1) as f64
+        }),
+    }];
+    let interior = mesh_sdf_gradient(&field, Vec3::new(0.5, 0.25, 0.125));
+    assert_eq!(interior, Vec3::new(3., -2., 1.));
+    let exterior = mesh_sdf_gradient(&field, Vec3::new(3., 0.25, 0.125));
+    assert!((exterior - Vec3::new(1., -2., 1.)).norm() < 1e-6);
 }
 
 impl MeshFrame {
@@ -558,24 +787,6 @@ pub(crate) struct MeshPolygon {
 
 fn vertex_key(point: &nalgebra::Point3<f64>) -> [u64; 3] {
     [point.x, point.y, point.z].map(|value| if value == 0. { 0 } else { value.to_bits() })
-}
-
-fn hull_triangles(vertices: &[Vec3]) -> Option<Vec<[u32; 3]>> {
-    let points: Vec<_> = vertices.iter().map(|&point| point.into()).collect();
-    let ids: BTreeMap<_, _> = points
-        .iter()
-        .enumerate()
-        .map(|(id, point)| (vertex_key(point), id as u32))
-        .collect();
-    let (points, mut faces) = try_convex_hull(&points).ok()?;
-    let remap = points
-        .iter()
-        .map(|point| ids.get(&vertex_key(point)).copied())
-        .collect::<Option<Vec<_>>>()?;
-    for face in &mut faces {
-        *face = face.map(|id| remap[id as usize]);
-    }
-    Some(faces)
 }
 
 pub(crate) fn mesh_polygons(mesh: &Mesh) -> Vec<MeshPolygon> {
@@ -766,15 +977,21 @@ fn triangle_area(a: Vec3, b: Vec3, c: Vec3) -> f64 {
 pub(super) struct MeshInertia {
     measure: f64,
     moments_per_mass: Vec3,
+    inertia_box: Vec3,
     pub shell: bool,
 }
 
 impl MeshInertia {
     pub(super) fn with_mass(&self, density: f64, mass: Option<f64>) -> Inertia {
         let mass = mass.unwrap_or(density * self.measure);
+        let inertia = Vec3::new(
+            mass * (self.inertia_box.y.powi(2) + self.inertia_box.z.powi(2)) / 3.,
+            mass * (self.inertia_box.x.powi(2) + self.inertia_box.z.powi(2)) / 3.,
+            mass * (self.inertia_box.x.powi(2) + self.inertia_box.y.powi(2)) / 3.,
+        );
         Inertia {
             mass,
-            tensor: Matrix3::from_diagonal(&(mass * self.moments_per_mass)),
+            tensor: Matrix3::from_diagonal(&inertia),
             ..Inertia::default()
         }
     }
@@ -831,7 +1048,7 @@ impl Mesh {
         let mut has_lines_or_points = false;
         let mut finished_first_shape = false;
         // OBJ geometry uses ASCII tokens. Comments and names may use legacy encodings.
-        for line in String::from_utf8_lossy(bytes).lines() {
+        for line in String::from_utf8_lossy(bytes).split(['\r', '\n']) {
             let mut words = line.split('#').next().unwrap().split_ascii_whitespace();
             match words.next() {
                 Some("v") => mesh.vertices.push(Vec3::from(
@@ -1123,12 +1340,8 @@ fn parse_obj_coordinates<const N: usize>(
     words: std::str::SplitAsciiWhitespace<'_>,
 ) -> Result<[f32; N], String> {
     let mut result = [0_f32; N];
-    let mut words = words;
-    for value in &mut result {
-        *value = words
-            .next()
-            .and_then(|word| word.parse().ok())
-            .ok_or("Invalid OBJ coordinate")?;
+    for (value, word) in result.iter_mut().zip(words) {
+        *value = word.parse().map_err(|_| "Invalid OBJ coordinate")?;
         if !value.is_finite() {
             return Err("Nonfinite OBJ coordinate".into());
         }

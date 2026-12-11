@@ -16,7 +16,7 @@ use crate::{
     view::{ContactRecord, DataView, Frame, GeomType, JointType, ModelView, ObjectKind},
 };
 
-const VERSION: c_int = 4_000_001;
+const VERSION: c_int = crate::native_ffi::mjVERSION_HEADER as c_int;
 
 type Advance = unsafe extern "C" fn(*const mjModel, *mut mjData);
 type Normalize = unsafe extern "C" fn(*const mjModel, *mut f64);
@@ -29,6 +29,8 @@ pub struct RawLibrary {
     _library: libloading::Library,
     forward: Advance,
     step: Advance,
+    step1: Advance,
+    step2: Advance,
     normalize: Normalize,
     name_to_id: NameToId,
     make_data: Allocate,
@@ -62,6 +64,8 @@ impl RawLibrary {
             Ok(Arc::new(Self {
                 forward: load(&library, b"mj_forward")?,
                 step: load(&library, b"mj_step")?,
+                step1: load(&library, b"mj_step1")?,
+                step2: load(&library, b"mj_step2")?,
                 normalize: load(&library, b"mj_normalizeQuat")?,
                 name_to_id: load(&library, b"mj_name2id")?,
                 make_data: load(&library, b"mj_makeData")?,
@@ -85,6 +89,7 @@ pub struct RawData {
     model: NonNull<mjModel>,
     ptr: NonNull<mjData>,
     owned: bool,
+    split_pending: bool,
 }
 
 unsafe fn view<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
@@ -130,6 +135,7 @@ impl RawModel {
             model: self.ptr,
             ptr,
             owned: false,
+            split_pending: false,
         })
     }
 
@@ -205,7 +211,7 @@ impl ModelView for RawModel {
     }
     fn geom_mesh_vertices(&self, geom: usize) -> Vec<[f64; 3]> {
         let m = self.m();
-        if self.geom_type(geom) != GeomType::Mesh {
+        if !matches!(self.geom_type(geom), GeomType::Mesh | GeomType::Sdf) {
             return Vec::new();
         }
         unsafe {
@@ -241,6 +247,7 @@ impl ModelView for RawModel {
             model: self.ptr,
             ptr,
             owned: true,
+            split_pending: false,
         })
     }
 }
@@ -322,11 +329,25 @@ impl DataView for RawData {
             .collect()
     }
     fn forward(&mut self) -> Result<(), String> {
+        self.split_pending = false;
         unsafe { (self.library.forward)(self.model.as_ptr(), self.ptr.as_ptr()) };
         Ok(())
     }
     fn step(&mut self) -> Result<(), String> {
+        self.split_pending = false;
         unsafe { (self.library.step)(self.model.as_ptr(), self.ptr.as_ptr()) };
+        Ok(())
+    }
+    fn step1(&mut self) -> Result<(), String> {
+        unsafe { (self.library.step1)(self.model.as_ptr(), self.ptr.as_ptr()) };
+        self.split_pending = true;
+        Ok(())
+    }
+    fn step2(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.split_pending) {
+            return Err("step2 requires a successful step1".into());
+        }
+        unsafe { (self.library.step2)(self.model.as_ptr(), self.ptr.as_ptr()) };
         Ok(())
     }
     fn normalize_quaternions(&mut self) {
@@ -346,21 +367,17 @@ impl DataView for RawData {
         let (Ok(start), Ok(count)) = (usize::try_from(start), usize::try_from(count)) else {
             return Err("Controller plugin has no state".into());
         };
-        if joints.len() > count {
-            return Err("Controller plugin state is smaller than its joint list".into());
-        }
-        let values: Vec<f64> = joints
-            .iter()
-            .map(|&joint| self.qpos()[self.joint_qpos(joint)])
-            .collect();
-        let state = unsafe { view_mut(d.plugin_state.add(start), count) };
-        state[..values.len()].copy_from_slice(&values);
-        Ok(())
-    }
-}
-
-impl RawData {
-    fn joint_qpos(&self, joint: usize) -> usize {
-        unsafe { *self.m().jnt_qposadr.add(joint) as usize }
+        let addresses = unsafe { view(m.jnt_qposadr, m.njnt as usize) };
+        let values = crate::view::controller_reference(self.qpos(), joints, |joint| {
+            usize::try_from(*addresses.get(joint)?).ok()
+        })?;
+        let state = unsafe { view_mut(d.plugin_state, m.npluginstate as usize) };
+        let end = start
+            .checked_add(count)
+            .ok_or("Invalid controller state range")?;
+        let slots = state
+            .get_mut(start..end)
+            .ok_or("Invalid controller state range")?;
+        crate::view::seed_reference(slots, &values)
     }
 }

@@ -142,6 +142,8 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
+    pub(crate) const MAX_COUNT: usize = 5;
+
     pub(crate) fn new(parameters: &[f64; 10], gain: &[f64; 10]) -> Self {
         let mut count = 0;
         let mut slot = |enabled: bool| {
@@ -163,10 +165,14 @@ impl Slots {
 }
 
 pub(crate) fn valid_inputs(spec: i32, parameters: &[f64; 10], gain: &[f64; 10]) -> bool {
+    let valid_controller = if spec & 7 != 0 {
+        gain[1] > 0.
+    } else {
+        gain[4..7] == [0.; 3] && parameters[7] <= 0.
+    };
     (1..=16).contains(&spec)
         && gain[0] > 0.
-        && (spec == 16 || gain[1] > 0.)
-        && (spec & 7 != 0 || [gain[4], gain[5], gain[6], parameters[7]] == [0.; 4])
+        && valid_controller
         && (gain[5] <= 0. || spec & 1 != 0)
         && (parameters[2] <= 0. || parameters[3] > 0.)
 }
@@ -188,6 +194,8 @@ pub(crate) struct Force {
     pub mechanical: f64,
     pub electrical_slope: f64,
     pub mechanical_slope: f64,
+    pub electrical_length_slope: f64,
+    pub mechanical_length_slope: f64,
 }
 
 pub(crate) fn evaluate(
@@ -240,6 +248,7 @@ pub(crate) fn evaluate(
     let constant = g[1];
     let mut voltage = terminal_voltage;
     let mut voltage_slope = 0.;
+    let mut voltage_length_slope = 0.;
     if actuator.control_spec & 7 != 0 {
         let torque =
             g[4] * (position - length) + g[6] * (speed - velocity) + g[5] * integral + feedforward;
@@ -249,6 +258,7 @@ pub(crate) fn evaluate(
         } else {
             voltage += command;
             voltage_slope = -g[6] * g[0] / constant + constant;
+            voltage_length_slope = -g[4] * g[0] / constant;
         }
     }
     let mut resistance = g[0];
@@ -260,12 +270,13 @@ pub(crate) fn evaluate(
             .map_or((voltage - constant * velocity) / resistance, |i| state[i]);
         rate[slot] = (resistance * current * current - temperature / p[2]) / p[3];
     }
-    let mut mechanical = actuator.bias[0] * (actuator.bias[1] * length + actuator.bias[2]).sin();
+    let angle = actuator.bias[1] * length + actuator.bias[2];
+    let mut mechanical = actuator.bias[0] * angle.sin();
     if let Some(slot) = slots.bristle {
         rate[slot] = bristle_decay(actuator, velocity) * state[slot] + velocity;
         mechanical -= p[5] * state[slot] + p[6] * rate[slot];
     }
-    let mut electrical_slope = constant * (voltage_slope - constant) / resistance.max(MIN_VALUE);
+    let mut sensitivity = constant / resistance.max(MIN_VALUE);
     let electrical = if let Some(slot) = slots.current {
         let raw_rate =
             (voltage / resistance - constant / resistance * velocity - state[slot]) / p[0];
@@ -275,7 +286,7 @@ pub(crate) fn evaluate(
             raw_rate
         };
         let scale = 1. - (-timestep / p[0].max(MIN_VALUE)).exp();
-        electrical_slope *= if p[1] > 0. && raw_rate.abs() >= p[1] {
+        sensitivity *= if p[1] > 0. && raw_rate.abs() >= p[1] {
             0.
         } else {
             scale
@@ -287,8 +298,10 @@ pub(crate) fn evaluate(
     Force {
         electrical,
         mechanical,
-        electrical_slope,
+        electrical_slope: sensitivity * (voltage_slope - constant),
         mechanical_slope: -p[6].max(0.),
+        electrical_length_slope: sensitivity * voltage_length_slope,
+        mechanical_length_slope: actuator.bias[0] * actuator.bias[1] * angle.cos(),
     }
 }
 
@@ -320,6 +333,70 @@ pub(crate) fn advance(
             if slots.integral == slot && p[8] > 0. {
                 *value = value.clamp(-p[8], p[8]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn discrete_dc_motor_includes_position_and_cogging_stiffness() {
+    use crate::{Assets, Model, State};
+
+    let template = r#"<mujoco>
+        <option integrator="discrete" timestep=".04" gravity="0 0 0"/>
+        <worldbody><body><joint name="j" type="slide" axis="1 0 0" JOINT_LIMIT/>
+            <geom size=".1" mass="1"/></body></worldbody>
+        <actuator><dcmotor joint="j" resistance="2" motorconst="1" MOTOR/></actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let cogging = r#"input="voltage" cogging="4 3 2" saturation=".5""#;
+    for (motor, limit, control, acceleration) in [
+        (
+            r#"input="pos" controller="30 0 2""#,
+            "",
+            0.1,
+            -5.886524822695035,
+        ),
+        (
+            r#"input="pos" controller="30 0 2" inductance="0 .1""#,
+            "",
+            0.1,
+            -2.100438421724432,
+        ),
+        (
+            r#"input="pos" controller="30 0 2 0 0 .1""#,
+            "",
+            0.1,
+            -0.1470588235294118,
+        ),
+        (cogging, "", 2., 1.3388264000446188),
+        (cogging, r#"actuatorfrcrange="-.4 .4""#, 2., 0.4),
+    ] {
+        let xml = template
+            .replace("MOTOR", motor)
+            .replace("JOINT_LIMIT", limit);
+        let source = Model::from_xml(&xml, &assets).unwrap();
+        let imported =
+            Model::from_bytes("motor.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+        macro_rules! check {
+            ($model:expr) => {{
+                let mut data = $model.make_data().unwrap();
+                data.set_state(State::Position, &[0.3]).unwrap();
+                data.set_state(State::Velocity, &[0.2]).unwrap();
+                data.set_state(State::Control, &[control]).unwrap();
+                data.step().unwrap();
+                let actual = data.qacc()[0];
+                assert!(
+                    (actual - acceleration).abs() < 1e-9,
+                    "{motor} {limit}: {actual}"
+                );
+            }};
+        }
+        check!(source);
+        check!(imported);
+        #[cfg(feature = "native-bindings")]
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+            check!(crate::backends::native::Model::from_xml(&xml, &assets).unwrap());
         }
     }
 }

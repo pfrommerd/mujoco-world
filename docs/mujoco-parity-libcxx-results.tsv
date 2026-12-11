@@ -1,0 +1,127 @@
+group	entry	first outcome	native source	Rust source	metadata	native MJB to Rust	Rust MJB to native	Rust source trajectory	native MJB trajectory	Rust MJB trajectory	runner
+upstream	adhesion/active_adhesion.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	adhesion/fridge_door.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	adhesion/sand_castle.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	arch/gothic.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qpos[0]: native -7.345231785541e-6, candidate -1.923924905454e-6	fail: checkpoint 10: qpos[0]: native -7.345231785541e-6, candidate -8.034497398043e-6	pass	-
+upstream	arch/hyperbolic.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	arch/roman.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qpos[0]: native 6.658578187556e-6, candidate 6.531474448572e-7	fail: checkpoint 10: qpos[0]: native 6.658578187556e-6, candidate 8.751061291760e-6	fail: checkpoint 10: qvel[2]: native 5.891548368247e-3, candidate 5.891731123038e-3	-
+upstream	balloons/balloons.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	car/car.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	cards/cards.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	cards/house_of_cards.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	cube/cube_3x3x3.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bag.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[0]: native -5.123264293382e-5, candidate -5.429218286183e-5	fail: checkpoint 100: qpos[0]: native -5.123264293382e-5, candidate -5.429218286184e-5	pass	-
+upstream	flex/bag_hoop.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[0]: native -7.781519824041e-3, candidate -7.781648255118e-3	fail: checkpoint 100: qpos[0]: native -7.781519824041e-3, candidate -7.781648255118e-3	pass	-
+upstream	flex/basket.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/belt.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[0]: native 2.374316632998e-5, candidate -2.490235468789e-6	fail: checkpoint 100: qpos[0]: native 2.374316632998e-5, candidate 3.041987062947e-5	fail: checkpoint 100: qpos[0]: native 2.374316632998e-5, candidate 3.537839318578e-5	-
+upstream	flex/bunny.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_multicell.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_quadratic.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_shell.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_with_uv.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/cable.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/cloth_sdf.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	flex/coil.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/curved_rods.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qacc[167]: native 8.387902458858e-8, candidate -1.845242817105e-8	fail: checkpoint 100: qacc[168]: native 1.245190767928e-7, candidate 2.040817134745e-9	fail: checkpoint 100: qacc[153]: native -3.805709828619e-8, candidate 1.103529544716e-7	-
+upstream	flex/drape.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[1]: native 5.181962995550e-5, candidate 5.170456944073e-5	fail: checkpoint 100: qpos[1]: native 5.181962995550e-5, candidate 5.170046692519e-5	fail: checkpoint 100: qvel[12]: native 7.419642646215e-2, candidate 7.419666565900e-2	-
+upstream	flex/flag.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/floppy.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper_2d.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper_trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/hollow_vs_solid.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/jelly.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mannequin.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/cantilever.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/dipper.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/slidercrank.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pancake.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pinch.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/plate.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/poncho.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/poncho_edgeequality.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/press.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pulley.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/quadratic.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/softbox.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_full.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_radial.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/strain.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/trampoline.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	hammock/hammock.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qvel[0]: native 1.445240450309e-2, candidate 1.445510098526e-2	fail: checkpoint 100: qvel[0]: native 1.445240450309e-2, candidate 1.445339404562e-2	fail: checkpoint 100: qvel[0]: native 1.445240450309e-2, candidate 1.445358531243e-2	-
+upstream	humanoid/100_humanoids.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	humanoid/22_humanoids.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	humanoid/humanoid.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	humanoid/humanoid100.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	mug/mug.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	plastic/clay.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qvel[3]: native 8.300085277507e-7, candidate 4.501786795778e-7	fail: checkpoint 100: qvel[3]: native 8.300085277507e-7, candidate 1.262777950176e-7	fail: checkpoint 100: qvel[36]: native 2.171096935865e-6, candidate 2.064990739561e-6	-
+upstream	plastic/foil.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	plastic/paper.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	plastic/roller.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qvel[0]: native 1.913806338059e-3, candidate 1.913633026585e-3	fail: checkpoint 10: qvel[0]: native 1.913806338059e-3, candidate 1.913633026585e-3	pass	-
+upstream	plastic/torsion.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qvel[0]: native 7.947761728673e-2, candidate 7.947814361754e-2	fail: checkpoint 10: qvel[0]: native 7.947761728673e-2, candidate 7.947703063001e-2	fail: checkpoint 10: qpos[0]: native 4.142200478676e-3, candidate 4.142062866367e-3	-
+upstream	plastic/wire.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	plugin/actuator/pid.xml	expected plugin rejection	expected plugin rejection: mujoco.pid	expected plugin rejection: mujoco.pid	-	-	-	-	-	-	-
+upstream	plugin/sdf/bowl.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.bowl	expected plugin rejection: mujoco.sdf.bowl	-	-	-	-	-	-	-
+upstream	plugin/sdf/cow.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	plugin/sdf/gear.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.gear	expected plugin rejection: mujoco.sdf.gear	-	-	-	-	-	-	-
+upstream	plugin/sdf/mesh.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	plugin/sdf/mug.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	plugin/sdf/nutbolt.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.nut	expected plugin rejection: mujoco.sdf.nut	-	-	-	-	-	-	-
+upstream	plugin/sdf/primitives.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	plugin/sdf/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	plugin/sdf/torus.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	plugin/sensor/touch_grid.xml	expected plugin rejection	expected plugin rejection: mujoco.sensor.touch_grid	expected plugin rejection: mujoco.sensor.touch_grid	-	-	-	-	-	-	-
+upstream	replicate/bowl.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/bunnies.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[0]: native -3.304376694682e-1, candidate -3.336431309465e-1	fail: checkpoint 100: qpos[0]: native -3.304376694682e-1, candidate -3.337185992910e-1	fail: checkpoint 100: qpos[0]: native -3.304376694682e-1, candidate -3.304837238778e-1	-
+upstream	replicate/container.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/cylinder.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/helix.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/leaves.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/newton_cradle.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/particle.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/particle_free.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/particle_free2d.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/stonehenge.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	replicate/tendon.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qvel[67]: native -7.104781112245e-2, candidate -7.104798256472e-2	fail: checkpoint 100: qvel[67]: native -7.104781112245e-2, candidate -7.104798256472e-2	pass	-
+upstream	sleep/100_humanoids.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	sleep/dominos.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	sleep/humanoid.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	slider_crank/slider_crank.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	speculative/chain.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	speculative/flipper.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qacc[5]: native 1.907042464135e-7, candidate -3.027784992634e-9	fail: checkpoint 100: qacc[5]: native 1.907042464135e-7, candidate -3.027784992634e-9	pass	-
+upstream	speculative/newton.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	surfacevel/carousel.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[7]: native -3.590323562372e-4, candidate -3.575546986002e-4	fail: checkpoint 100: qpos[7]: native -3.590323562372e-4, candidate -3.575546986001e-4	pass	-
+upstream	surfacevel/treadmill.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	tactile/tactile.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.gear	expected plugin rejection: mujoco.sdf.gear	-	-	-	-	-	-	-
+upstream	tendon_arm/arm26.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	welcome/welcome.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qacc[10]: native 6.318166614186e-2, candidate 6.318087899432e-2	fail: checkpoint 100: qacc[36]: native 5.480929499621e-2, candidate 5.480911785079e-2	fail: checkpoint 100: qacc[36]: native 5.480929499621e-2, candidate 5.480911646668e-2	-
+release	controllers/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	pusht/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	stock/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	panda/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor-catalog/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor-robot-smoke/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor-smoke/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	indoor/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	kitchen/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	robocasa/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[111]: native -6.260846346047e-6, candidate -9.172737072262e-6	fail: checkpoint 100: qpos[111]: native -6.260846346047e-6, candidate -8.005829919440e-6	fail: checkpoint 100: qpos[111]: native -6.260846346047e-6, candidate -7.945672591033e-6	-
+release	robomimic-can/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	robomimic-lift/model.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+release	robomimic-tool-hang/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[9]: native -5.646715501260e-2, candidate -5.630630418385e-2	fail: checkpoint 100: qpos[9]: native -5.646715501260e-2, candidate -5.629086223941e-2	fail: checkpoint 100: qpos[9]: native -5.646715501260e-2, candidate -5.647434343825e-2	-
+release	robomimic-transport/model.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[24]: native 1.679773717067e-3, candidate 1.679642704323e-3	fail: checkpoint 100: qpos[31]: native 2.781263637388e-3, candidate 2.781122580091e-3	fail: checkpoint 100: qvel[23]: native -8.471415579794e-2, candidate -8.471248384756e-2	-
+repro	arm.urdf	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	attached.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	box_margin.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	discrete_newton_contact.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	sloped_heightfield.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	compiler_include.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	statistic_include.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	position_dampratio.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	interpolated_mesh.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	option_include.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+repro	default_sections.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-

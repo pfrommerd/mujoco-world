@@ -13,7 +13,7 @@ impl Data {
         let weld = model.bodies[model.geoms[frame].body].weld;
         let mut seen = vec![false; model.geoms.len()];
         let mut opponents = Vec::new();
-        for contact in self.contact_loads.iter().flatten() {
+        for contact in &self.contact_loads {
             for side in 0..2 {
                 if model.bodies[contact.bodies[side]].weld == weld
                     && let Some(other) = contact.geoms[1 - side]
@@ -38,18 +38,27 @@ impl Data {
             for &other in &opponents {
                 let geom = &model.geoms[other];
                 let relative_point = self.geom_poses[other].inverse_transform_point(&point);
-                let depth = match geom.shape {
-                    Shape::Mesh(id) => {
+                let depth = match (geom.shape, &geom.sdf) {
+                    (Shape::Mesh(id), Some(field)) if field.plugin().is_some() => {
+                        let point = model.mesh_frames[id].pose.transform_point(&relative_point);
+                        -field.distance(point.coords)
+                    }
+                    (_, Some(field)) => -field.distance(relative_point.coords),
+                    (Shape::Mesh(id), None) => {
                         let octree = &model.mesh_frames[id].octree;
                         if octree.is_empty() {
                             continue;
                         }
                         -mesh_sdf_distance(octree, relative_point.coords)
                     }
-                    Shape::HeightField(_) => {
+                    (Shape::HeightField(_), None) => {
                         return Err("Tactile sensor cannot sample a heightfield contact".into());
                     }
-                    shape => -primitive_distance(shape, geom.size, relative_point.coords),
+                    (shape, None) => -crate::collision::sdf::primitive_distance(
+                        shape,
+                        geom.size,
+                        relative_point.coords,
+                    ),
                 };
                 if depth <= 0. {
                     continue;
@@ -71,46 +80,56 @@ impl Data {
     }
 }
 
-fn primitive_distance(shape: Shape, size: Vec3, point: Vec3) -> f64 {
-    match shape {
-        Shape::Plane => point.z,
-        Shape::Sphere => point.norm() - size.x,
-        Shape::Capsule => {
-            let z = point.z - point.z.clamp(-size.y, size.y);
-            Vec3::new(point.x, point.y, z).norm() - size.x
-        }
-        Shape::Ellipsoid => {
-            let scaled = point.component_div(&size);
-            let radius = scaled.norm();
-            let slope = scaled.component_div(&size).norm();
-            if slope < 1e-15 {
-                -size.min()
-            } else {
-                radius * (radius - 1.) / slope
-            }
-        }
-        Shape::Cylinder => {
-            let radial = point.x.hypot(point.y) - size.x;
-            let vertical = point.z.abs() - size.y;
-            radial.max(vertical).min(0.) + radial.max(0.).hypot(vertical.max(0.))
-        }
-        Shape::Box => {
-            let offset = point.abs() - size;
-            if offset.max() >= 0. {
-                offset.sup(&Vec3::zeros()).norm()
-            } else {
-                // Within the box, upstream uses a radial field instead of the nearest face.
-                let radial = size.component_div(&-offset).normalize();
-                -(-offset).component_div(&radial).min()
-            }
-        }
-        _ => unreachable!(),
-    }
-}
-
 #[cfg(all(test, feature = "native-bindings", not(target_arch = "wasm32")))]
 mod tests {
     use crate::{Assets, Model, State, mjb, mjcf, native::Library};
+
+    #[test]
+    fn tactile_plugin_uses_the_imported_mesh_reference_pose() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let xml = br#"<mujoco>
+            <extension><plugin plugin="mujoco.sdf.torus"><instance name="ring"/></plugin></extension>
+            <asset>
+                <mesh name="ring"><plugin instance="ring"/></mesh>
+                <mesh name="taxels" builtin="plate" params="2 2" scale=".01 .01 .01"/>
+            </asset>
+            <worldbody>
+                <geom type="sdf" mesh="ring"><plugin instance="ring"/></geom>
+                <body pos=".18 0 0">
+                    <freejoint/><geom size=".06"/>
+                    <geom name="pad" type="mesh" mesh="taxels" contype="0" conaffinity="0" density="0"/>
+                </body>
+            </worldbody>
+            <sensor><tactile geom="pad" mesh="taxels"/></sensor>
+        </mujoco>"#;
+        let source = library.load_bundle("tactile.xml", xml, &assets).unwrap();
+        let mut bytes = source.to_hermetic_mjb().unwrap();
+        let image = crate::mjb_bundle::File::read(&bytes).unwrap();
+        let positions = image.arrays["mesh_pos"];
+        let offset = positions.as_ptr() as usize - bytes.as_ptr() as usize;
+        let mut previous: Option<Vec<f64>> = None;
+        for translation in [0_f64, 0.03] {
+            bytes[offset..offset + 8].copy_from_slice(&translation.to_le_bytes());
+            let native = library.load_mjb(&bytes).unwrap();
+            let rust = Model::from_bytes("tactile.mjb", &bytes, &assets).unwrap();
+            let mut reference = native.make_data().unwrap();
+            let mut data = rust.make_data().unwrap();
+            reference.forward();
+            data.forward().unwrap();
+            assert!(reference.ncon() > 0);
+            for (actual, expected) in data.sensordata().iter().zip(reference.sensordata()) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+            }
+            let reading = reference.sensordata().to_vec();
+            if let Some(previous) = previous.replace(reading.clone()) {
+                assert_ne!(reading, previous);
+            }
+        }
+    }
 
     #[test]
     fn tactile_mesh_sdf_survives_native_mjb_transfer() {
@@ -135,6 +154,15 @@ mod tests {
             </worldbody>
             <sensor><tactile geom="surface" mesh="taxels"/></sensor>
         </mujoco>"#;
+        let noisy = std::str::from_utf8(xml)
+            .unwrap()
+            .replace("<tactile ", r#"<tactile noise=".1" "#);
+        assert!(mjcf::Model::from_xml(&noisy, &assets).is_err());
+        assert!(
+            library
+                .load_bundle("noisy.xml", noisy.as_bytes(), &assets)
+                .is_err()
+        );
         let mut model = mjcf::Model::from_bytes("tactile.xml", xml, &assets).unwrap();
         let scene = model.take_scene();
         let plane = |x, y, z| -0.095 + 0.1 * x - 0.2 * y + 0.3 * z;
@@ -169,8 +197,8 @@ mod tests {
             nodes
         };
         // A preceding tree exercises mesh-relative child ids in a nonzero MJB address range.
-        model.mesh_frames[0].octree = tree(false);
-        model.mesh_frames[1].octree = tree(true);
+        model.mesh_frames[0].octree = tree(false).into();
+        model.mesh_frames[1].octree = tree(true).into();
         let compiled = library
             .load_mjb(&mjb::write(&model, &scene).unwrap())
             .unwrap();

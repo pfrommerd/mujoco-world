@@ -11,10 +11,13 @@ impl Data {
         model: &Model,
         velocity: Option<&[f64]>,
     ) {
-        for flex in &model.flexes {
+        for (id, flex) in model.flexes.iter().enumerate() {
             let Some(start) = flex.elasticity.plastic_address else {
                 continue;
             };
+            if !self.updates_flex_plasticity(id) {
+                continue;
+            }
             if let Some(grid) = &flex.grid {
                 self.advance_grid_plasticity(
                     model,

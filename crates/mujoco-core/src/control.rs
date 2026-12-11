@@ -108,6 +108,91 @@ mod tests {
     }
 
     #[test]
+    fn split_step_exposes_contacts_before_force_sensing() {
+        use crate::view::DataView;
+        if cfg!(not(feature = "rust-engine")) && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+          <option timestep=".002" integrator="implicitfast"><flag energy="enable"/></option>
+          <worldbody>
+            <geom type="plane" size="1 1 .1"/>
+            <body pos="0 0 .095">
+              <joint type="slide" name="slide" range="-.1 .1" axis="0 0 1"/>
+              <geom type="sphere" size=".1" mass="1"/>
+              <site name="pad" size=".12"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <touch site="pad"/><jointvel joint="slide"/>
+            <contact data="found dist"/><contact data="found linvel"/>
+            <jointlimitpos joint="slide"/><jointlimitvel joint="slide"/>
+          </sensor>
+        </mujoco>"#;
+        let model = Model::from_xml(xml, &Assets::new()).unwrap();
+        let mut split = model.make_data().unwrap();
+        let mut single = model.make_data().unwrap();
+        for data in [&mut split, &mut single] {
+            data.qvel_mut()[0] = -0.2;
+        }
+        split.step1().unwrap();
+        assert_eq!(split.contacts().len(), 1);
+        assert!(!split.constraint_rows().is_empty());
+        assert!(!split.contacts()[0].exclude);
+        assert!(split.contacts()[0].dist < 0.);
+        let readings = split.sensordata();
+        assert_eq!(&readings[..3], &[0., -0.2, 1.]);
+        assert!((readings[3] + 0.005).abs() < 1e-12);
+        assert_eq!(&readings[4..8], &[1., -0.2, 0., 0.]);
+        let energy = split.energy();
+        assert!(energy[1] > 0.);
+        split.step2().unwrap();
+        single.step().unwrap();
+        assert!(split.sensordata()[0] > 0.);
+        assert_eq!(split.sensordata(), single.sensordata());
+        assert_eq!(split.qvel(), single.qvel());
+        assert_eq!(energy, single.energy());
+
+        let mut feedback = model.make_data().unwrap();
+        feedback.qvel_mut()[0] = -0.2;
+        feedback.set_control_callback(|ctx, output| {
+            output.applied_force[0] = ctx.sensordata[2] + ctx.sensordata[4];
+        });
+        for (height, expected) in [(0., 2.), (0.2, 0.), (0., 2.)] {
+            feedback.qpos_mut()[0] = height;
+            feedback.forward().unwrap();
+            let limit = if height > 0.1 { [-0.1, 0.2] } else { [0.; 2] };
+            assert_eq!(&feedback.sensordata()[8..], &limit);
+            assert_eq!(feedback.state(crate::State::AppliedForce), [expected]);
+        }
+    }
+
+    #[test]
+    fn split_step_observes_controls_only_after_first_phase() {
+        if cfg!(not(feature = "rust-engine")) && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let model = Model::from_xml(&XML.replace("METHOD", "Euler"), &Assets::new()).unwrap();
+        let mut data = model.make_data().unwrap();
+        assert!(data.step2().is_err());
+        data.qpos_mut()[0] = 0.16;
+        data.qvel_mut()[0] = -0.1;
+        data.step1().unwrap();
+        assert_eq!(data.time(), 0.);
+        assert_eq!(&data.sensordata()[..2], &[0.16, -0.1]);
+        data.ctrl_mut()[0] = 0.75;
+        data.set_state(State::AppliedForce, &[0.5]).unwrap();
+        data.step2().unwrap();
+        assert_eq!(data.sensordata()[3], 0.75);
+        assert!((data.qacc()[0] - (1.25 - 0.42 * 0.16 + 0.012) / 1.2).abs() < 1e-12);
+        assert_eq!(data.time(), 0.004);
+        assert!(data.step2().is_err());
+        data.step1().unwrap();
+        data.reset();
+        assert!(data.step2().is_err());
+    }
+
+    #[test]
     fn public_control_callback_receives_current_sensors_and_survives_reset() {
         if cfg!(not(feature = "rust-engine")) && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
             return;
@@ -226,6 +311,72 @@ mod tests {
         };
         use std::{cell::RefCell, rc::Rc};
 
+        #[test]
+        fn split_step_matches_native_across_integrators() {
+            if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+                return;
+            }
+            for method in ["Euler", "RK4", "implicit", "implicitfast", "discrete"] {
+                let xml = XML.replace("METHOD", method).replace(
+                    "</sensor>",
+                    r#"<user name="acc" dim="1" needstage="acc"/></sensor>"#,
+                );
+                let assets = Assets::new();
+                let mut rust = Model::from_xml(&xml, &assets).unwrap().make_data().unwrap();
+                let mut native = crate::backends::native::Model::from_xml(&xml, &assets)
+                    .unwrap()
+                    .make_data()
+                    .unwrap();
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let sample = calls.clone();
+                rust.set_user_sensor_callback(move |ctx, out| {
+                    sample.borrow_mut().push(ctx.stage);
+                    out[0] = ctx.qacc.map_or(0.1, |a| a[0]);
+                });
+                native.set_user_sensor_callback(|ctx, out| out[0] = ctx.qacc.map_or(0.1, |a| a[0]));
+                let count = Rc::new(std::cell::Cell::new(0));
+                let counter = count.clone();
+                rust.set_control_callback(move |ctx, out| {
+                    counter.set(counter.get() + 1);
+                    controller(ctx, out)
+                });
+                native.set_control_callback(controller);
+                rust.qpos_mut()[0] = 0.16;
+                native.qpos_mut()[0] = 0.16;
+                for i in 0..5 {
+                    calls.borrow_mut().clear();
+                    rust.step1().unwrap();
+                    native.step1().unwrap();
+                    assert_eq!(calls.borrow().as_slice(), &[crate::SensorStage::Position]);
+                    assert_eq!(rust.time(), native.time());
+                    assert_eq!(count.get(), i + 1);
+                    let compare = |a: &[f64], b: &[f64]| {
+                        assert_eq!(a.len(), b.len());
+                        for (x, y) in a.iter().zip(b) {
+                            assert!((x - y).abs() < 1e-10, "{method} step {i}: {a:?} vs {b:?}")
+                        }
+                    };
+                    compare(rust.sensordata(), native.sensordata());
+                    compare(rust.ctrl(), native.ctrl());
+                    rust.ctrl_mut()[0] += 0.7;
+                    native.ctrl_mut()[0] += 0.7;
+                    rust.step2().unwrap();
+                    native.step2().unwrap();
+                    assert_eq!(count.get(), i + 1);
+                    assert_eq!(
+                        calls.borrow().as_slice(),
+                        &[
+                            crate::SensorStage::Position,
+                            crate::SensorStage::Acceleration
+                        ]
+                    );
+                    compare(rust.sensordata(), native.sensordata());
+                    compare(rust.qacc(), native.qacc());
+                    compare(rust.qpos(), native.qpos());
+                    compare(rust.qvel(), native.qvel());
+                }
+            }
+        }
         #[test]
         fn feedback_controller_matches_native_through_mjb() {
             if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {

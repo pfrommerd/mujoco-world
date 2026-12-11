@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      full_parity:
+        description: Run the strict MuJoCo corpus audit
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,12 +83,47 @@ jobs:
           python crates/mujoco-world-web/tests/make_fixtures.py build/web-fixtures build/web-plugins/libmujoco_world_plugins.so
           MUJOCO_WORLD_WEB_FIXTURES="$PWD/build/web-fixtures" \
             cargo test --locked -p mujoco-world-web --test conformance
-          export MUJOCO_CORE_LIBRARY="$MUJOCO_ROOT/libmujoco.so.4.0.1"
-          export MUJOCO_CORE_PLUGINS="$PWD/build/web-plugins/libmujoco_world_plugins.so"
+          install -d "$PWD/build/mujoco-reference"
+          install -m 755 "$MUJOCO_ROOT/libmujoco.so.4.0.1" "$PWD/build/mujoco-reference/"
+          install -Dm755 "$MUJOCO_ROOT/plugin/libactuator.so" "$PWD/build/mujoco-reference/plugin/libactuator.so"
+          install -Dm755 "$MUJOCO_ROOT/plugin/libsdf_plugin.so" "$PWD/build/mujoco-reference/plugin/libsdf_plugin.so"
+          install -Dm755 "$MUJOCO_ROOT/plugin/libsensor.so" "$PWD/build/mujoco-reference/plugin/libsensor.so"
+          install -m 755 build/web-plugins/libmujoco_world_plugins.so "$PWD/build/mujoco-reference/"
+          export MUJOCO_CORE_LIBRARY="$PWD/build/mujoco-reference/libmujoco.so.4.0.1"
+          cargo test --locked -p mujoco-core
           cargo test --locked -p mujoco-core --no-default-features --features native-bindings
+          MUJOCO_PARITY_STRICT=1 cargo test --locked -p mujoco-core --features native-bindings
+          cargo test --locked -p mujoco-core --features native-bindings,native-qhull --lib anisotropic_mesh_scale_preserves_authored_polygon_groups
           MUJOCO_WORLD_WEB_FIXTURES="$PWD/build/web-fixtures" \
             cargo test --locked -p mujoco-world-web --no-default-features --features native-bindings \
-              --test conformance -- --skip portable_worlds_match_reference --skip pusht_block_settles_after_a_push
+              --test conformance
+      - name: Check out the pinned MuJoCo model corpus
+        if: inputs.full_parity
+        uses: actions/checkout@v4
+        with:
+          repository: google-deepmind/mujoco
+          ref: 4ed093a9f06b170bd1564942fa37e1bb907d93e3
+          path: build/mujoco-upstream
+          sparse-checkout: model
+      - name: Audit both engines against the full corpus
+        if: inputs.full_parity
+        env:
+          MUJOCO_PARITY_STRICT: '1'
+          MUJOCO_PARITY_TIMEOUT_SECONDS: '300'
+        run: |
+          export MUJOCO_CORE_LIBRARY="$PWD/build/mujoco-reference/libmujoco.so.4.0.1"
+          export MUJOCO_PARITY_UPSTREAM="$PWD/build/mujoco-upstream"
+          export MUJOCO_PARITY_RELEASE="$PWD/build/mujoco-repository-worlds"
+          export MUJOCO_PARITY_RESULTS="$PWD/build/mujoco-parity.tsv"
+          python crates/mujoco-core/tests/make_repository_fixtures.py "$MUJOCO_PARITY_RELEASE"
+          cargo test --locked --release -p mujoco-core --features native-bindings \
+            --lib parity_audit::audit_corpus -- --ignored
+      - name: Upload MuJoCo parity results
+        if: always() && inputs.full_parity
+        uses: actions/upload-artifact@v4
+        with:
+          name: mujoco-parity-results
+          path: build/mujoco-parity.tsv
       - run: |
           BINDGEN_VERSION="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
           cargo install --locked wasm-bindgen-cli --version "$BINDGEN_VERSION"

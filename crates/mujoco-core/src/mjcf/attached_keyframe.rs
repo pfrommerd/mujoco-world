@@ -137,12 +137,12 @@ impl AttachedKeyframe {
         self.bindings.is_empty()
     }
 
-    pub(super) fn attachment_name(&self, prefix: &str, name: &str) -> String {
+    pub(super) fn attachment_name(&self, prefix: &str, name: &str, suffix: &str) -> String {
         // MuJoCo keeps names that a nested attachment has already entered in its pending state.
         if self.pending_name {
             name.into()
         } else {
-            format!("{prefix}{name}")
+            format!("{prefix}{name}{suffix}")
         }
     }
 

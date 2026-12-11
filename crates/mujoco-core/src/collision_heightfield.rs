@@ -1,79 +1,17 @@
 //! Heightfield contacts against the finite triangular prisms used by MuJoCo 4.0.1.
 //! See engine_collision_convex.c in the Apache-2.0 upstream source.
 
-use nalgebra::Point3;
-use parry3d_f64::{
-    query::{self, PointQuery},
-    shape::{SupportMap, Triangle},
-};
-
 use crate::{
-    HeightField, Shape,
-    collision::{Contact, Ellipsoid, collider_pose},
-    mjcf::{Geom, Pose, Vec3},
+    HeightField,
+    collision::Contact,
+    mjcf::{Pose, Vec3},
 };
 
-pub(crate) fn collide(
-    field: &HeightField,
-    obj: &Geom,
-    terrain_pose: &Pose,
-    object_pose: &Pose,
-    margin: f64,
-    mut emit: impl FnMut(Vec3, Vec3, f64),
-) {
-    let ellipsoid = Ellipsoid(obj.size);
-    let support: &dyn SupportMap = if obj.shape == Shape::Ellipsoid {
-        &ellipsoid
-    } else if let Some(support) = obj
-        .collider
-        .as_ref()
-        .and_then(|shape| shape.as_support_map())
-    {
-        support
-    } else {
-        return;
-    };
-    let relative = terrain_pose.inv_mul(&collider_pose(obj, *object_pose));
-    let (min, max) = (
-        Vec3::from_fn(|axis, _| {
-            support.support_point(&relative, &-Vec3::ith(axis, 1.))[axis] - margin
-        }),
-        Vec3::from_fn(|axis, _| {
-            support.support_point(&relative, &Vec3::ith(axis, 1.))[axis] + margin
-        }),
-    );
-    collide_prisms(
-        field,
-        terrain_pose,
-        min,
-        max,
-        |prism| {
-            if obj.shape == Shape::Sphere {
-                let (point, normal, distance) =
-                    prism.sphere_contact(relative.translation.vector, obj.size.x)?;
-                Some(Contact {
-                    point,
-                    normal,
-                    distance,
-                })
-            } else {
-                let hit = query::details::contact_support_map_support_map(
-                    &relative,
-                    prism,
-                    support,
-                    margin.max(0.),
-                )?;
-                let second = relative.transform_point(&hit.point2).coords;
-                Some(Contact {
-                    point: 0.5 * (hit.point1.coords + second),
-                    normal: *hit.normal1,
-                    distance: hit.dist,
-                })
-            }
-            .filter(|contact| contact.distance < margin)
-        },
-        |contact| emit(contact.point, contact.normal, contact.distance),
-    );
+pub(crate) fn overlaps_geom_bound(field: &HeightField, center: Vec3, radius: f64) -> bool {
+    let [x, y, top, base] = field.size;
+    let lower = [-x, -y, -base];
+    let upper = [x, y, top];
+    (0..3).all(|i| center[i] - radius <= upper[i] && center[i] + radius >= lower[i])
 }
 
 pub(crate) fn collide_prisms(
@@ -129,7 +67,7 @@ pub(crate) struct Prism {
 }
 
 impl Prism {
-    pub(crate) fn legacy_vertices(&self) -> [Vec3; 6] {
+    pub(crate) fn ccd_vertices(&self) -> [Vec3; 6] {
         let ids = if self.triangle == 0 {
             [2, 0, 1]
         } else {
@@ -143,63 +81,5 @@ impl Prism {
         let [a, b, c] = self.surface;
         let lower = |p: Vec3| Vec3::new(p.x, p.y, -self.base);
         [a, b, c, lower(a), lower(b), lower(c)]
-    }
-
-    fn sphere_contact(&self, center: Vec3, radius: f64) -> Option<(Vec3, Vec3, f64)> {
-        let points = self.vertices();
-        let faces = [
-            [0, 1, 2],
-            [5, 4, 3],
-            [0, 3, 4],
-            [0, 4, 1],
-            [1, 4, 5],
-            [1, 5, 2],
-            [2, 5, 3],
-            [2, 3, 0],
-        ];
-        let mut inside = true;
-        let mut nearest = None;
-        let mut best_distance = f64::INFINITY;
-        for face in faces {
-            let [a, b, c] = face.map(|vertex| points[vertex]);
-            let normal = (b - a).cross(&(c - a)).try_normalize(1e-15)?;
-            inside &= (center - a).dot(&normal) <= 0.;
-            let point = Triangle::new(a.into(), b.into(), c.into())
-                .project_local_point(&center.into(), false)
-                .point
-                .coords;
-            let squared = (point - center).norm_squared();
-            if squared < best_distance {
-                best_distance = squared;
-                nearest = Some((point, normal));
-            }
-        }
-        let (point, face_normal) = nearest?;
-        let delta = center - point;
-        let orientation = if inside { -1. } else { 1. };
-        let normal = delta
-            .try_normalize(1e-15)
-            .map_or(face_normal, |normal| orientation * normal);
-        let sphere = center - radius * normal;
-        Some((
-            (point + sphere) * 0.5,
-            normal,
-            orientation * best_distance.sqrt() - radius,
-        ))
-    }
-}
-
-impl SupportMap for Prism {
-    fn local_support_point(&self, direction: &Vec3) -> Point3<f64> {
-        let points = if direction.z < 0. {
-            self.surface.map(|p| Vec3::new(p.x, p.y, -self.base))
-        } else {
-            self.surface
-        };
-        points
-            .into_iter()
-            .max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
-            .unwrap()
-            .into()
     }
 }

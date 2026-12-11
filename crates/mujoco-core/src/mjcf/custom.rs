@@ -109,13 +109,83 @@ pub(super) fn object_index(
     kind: ObjectType,
     name: &str,
 ) -> Option<usize> {
-    if name.is_empty() {
+    lookup(model, custom, None, kind, Lookup::Name(name)).map(|(id, _)| id)
+}
+
+enum Lookup<'a> {
+    Id(usize),
+    Name(&'a str),
+}
+
+impl Model {
+    pub(crate) fn name2id(
+        &self,
+        scene: &crate::scene::Scene,
+        kind: ObjectType,
+        name: &str,
+    ) -> Option<usize> {
+        lookup(self, &scene.custom, Some(scene), kind, Lookup::Name(name)).map(|(id, _)| id)
+    }
+
+    pub(crate) fn id2name<'a>(
+        &'a self,
+        scene: &'a crate::scene::Scene,
+        kind: ObjectType,
+        id: usize,
+    ) -> Option<&'a str> {
+        lookup(self, &scene.custom, Some(scene), kind, Lookup::Id(id))
+            .map(|(_, name)| name)
+            .filter(|name| !name.is_empty())
+    }
+
+    pub(crate) fn actuator_input_name(&self, id: usize, input: usize) -> Option<&'static str> {
+        use super::GainKind;
+        let actuator = self.actuators.get(id)?;
+        if input >= actuator.control_count() {
+            return None;
+        }
+        let spec = actuator.control_spec;
+        match actuator.gain_kind {
+            GainKind::So3 if spec == 2 => ["qw", "qx", "qy", "qz"].get(input).copied(),
+            GainKind::So3 => ["rx", "ry", "rz"].get(input).copied(),
+            GainKind::Pid | GainKind::DcMotor => ["pos", "vel", "ff", "voltage"]
+                .into_iter()
+                .enumerate()
+                .filter(|(bit, _)| spec & (1 << bit) != 0)
+                .nth(input)
+                .map(|(_, name)| name),
+            GainKind::Fixed | GainKind::Affine => match spec {
+                1 => Some("pos"),
+                2 => Some("vel"),
+                32 => Some("pressure"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+// During compilation the model still owns the skin and texture tables.
+// Once a scene has been extracted, queries must use the moved tables.
+fn lookup<'a>(
+    model: &'a Model,
+    custom: &'a CustomData,
+    scene: Option<&'a crate::scene::Scene>,
+    kind: ObjectType,
+    query: Lookup<'_>,
+) -> Option<(usize, &'a str)> {
+    if matches!(query, Lookup::Name("")) {
         return None;
     }
     macro_rules! named {
-        ($list:expr, $($field:tt)+) => {
-            $list.iter().position(|value| value.$($field)+ == name)
-        };
+        ($list:expr, $($field:tt)+) => {{
+            let list=&$list;
+            let id=match query {
+                Lookup::Id(id)=>id,
+                Lookup::Name(name)=>list.iter().position(|value|value.$($field)+ == name)?,
+            };
+            Some((id,list.get(id)?.$($field)+.as_str()))
+        }};
     }
     match kind {
         ObjectType::Body | ObjectType::XBody => named!(model.bodies, name),
@@ -126,9 +196,9 @@ pub(super) fn object_index(
         ObjectType::Light => named!(model.lights, name),
         ObjectType::Flex => named!(model.flexes, info.name),
         ObjectType::Mesh => named!(model.mesh_frames, name),
-        ObjectType::Skin => named!(model.skins, name),
+        ObjectType::Skin => named!(scene.map_or(&model.skins, |s| &s.skins), name),
         ObjectType::HeightField => named!(model.heightfields, name),
-        ObjectType::Texture => named!(model.textures, name),
+        ObjectType::Texture => named!(scene.map_or(&model.textures, |s| &s.textures), name),
         ObjectType::Material => named!(model.materials, name),
         ObjectType::Pair => named!(model.contacts.explicit, name),
         ObjectType::Exclude => named!(model.contacts.excludes, name),
@@ -140,7 +210,16 @@ pub(super) fn object_index(
         ObjectType::Text => named!(custom.text, 0),
         ObjectType::Tuple => named!(custom.tuples, 0),
         ObjectType::Keyframe => named!(model.keyframes, name),
-        ObjectType::Plugin => model.plugins.keys().position(|key| key == name),
+        ObjectType::Plugin => {
+            let id = match query {
+                Lookup::Id(id) => id,
+                Lookup::Name(name) => model.plugins.get_index_of(name)?,
+            };
+            Some((
+                id,
+                crate::builtin_plugins::instance_name(model.plugins.get_index(id)?.0),
+            ))
+        }
         _ => None,
     }
 }

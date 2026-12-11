@@ -1,5 +1,5 @@
 //! Convert material textures into tightly packed RGBA8 faces for GPU upload.
-use super::{Texture, TextureColorSpace, TextureKind};
+use mujoco_core::{Texture, TextureColorSpace, TextureKind};
 
 /// Texture mip levels, with cubemap faces in +X, -X, +Y, -Y, +Z, -Z order.
 pub struct TextureRgba8 {
@@ -11,11 +11,14 @@ pub struct TextureRgba8 {
     pub levels: Vec<Vec<u8>>,
 }
 
-impl Texture {
+pub(crate) trait UploadTexture {
+    fn rgba8(&self, max_dimension: u32) -> Option<TextureRgba8>;
+}
+impl UploadTexture for Texture {
     /// Decode the texture, subject to the GPU's maximum dimension.
     ///
     /// Supports raw MuJoCo pixels and KTX1 with unsigned-byte texels or BC1–3 blocks.
-    pub fn rgba8(&self, max_dimension: u32) -> Option<TextureRgba8> {
+    fn rgba8(&self, max_dimension: u32) -> Option<TextureRgba8> {
         if let Some(bytes) = self.ktx_bytes() {
             return decode_ktx1(bytes, max_dimension);
         }
@@ -35,11 +38,11 @@ impl Texture {
         }
         let row = (self.width as usize).checked_mul(layout.count())?;
         let length = row.checked_mul(self.height as usize)?;
-        if self.pixels.len() != length {
+        if self.pixels().len() != length {
             return None;
         }
         let mut pixels = reserve_pixels(self.width, height, faces as usize)?;
-        append_rows(&mut pixels, &self.pixels, row, row, layout);
+        append_rows(&mut pixels, self.pixels(), row, row, layout);
         if repeat {
             let face = pixels.len();
             for _ in 1..faces {
@@ -411,4 +414,39 @@ mod tests {
         assert!(!decoded.srgb);
         assert_eq!(decoded.levels[0], [255, 0, 0, 127].repeat(6));
     }
+}
+
+#[cfg(feature = "rust-engine")]
+#[test]
+fn compiled_ktx_upload() {
+    fn ktx_rgba() -> Vec<u8> {
+        let mut bytes = b"\xABKTX 11\xBB\r\n\x1A\n".to_vec();
+        let header = [
+            0x0403_0201_u32, // Little endian
+            0x1401,          // GL_UNSIGNED_BYTE
+            1,               // Component size
+            0x1908,          // GL_RGBA
+            0x8058,          // GL_RGBA8
+            0x1908,          // GL_RGBA
+            1,
+            1,
+            0, // Width, height, depth
+            0,
+            1,
+            1, // Array elements, faces, mip levels
+            0, // Key-value bytes
+            4, // Mip payload bytes
+        ];
+        bytes.extend(header.into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend_from_slice(&[0, 32, 172, 127]);
+        bytes
+    }
+
+    let assets = mujoco_core::Assets::from([("texture.ktx".into(), ktx_rgba())]);
+    let model=mujoco_core::Model::from_xml(r#"<mujoco><compiler passthrough="textures"/><asset><texture name="t" type="2d" file="texture.ktx" embed="true"/></asset></mujoco>"#,&assets).unwrap();
+    let texture = &model.textures()[0];
+    let image = texture.rgba8(8).unwrap();
+    assert_eq!((image.width, image.height, image.cube), (1, 1, false));
+    assert!(!image.srgb, "KTX uses the pixel encoding from its header");
+    assert_eq!(image.levels, [vec![0, 32, 172, 127]]);
 }

@@ -235,12 +235,7 @@ fn selected_backend_writes_reloadable_models_with_tasks() {
         return;
     };
     let root = Path::new(&root);
-    let names = if cfg!(feature = "rust-engine") || env::var_os("MUJOCO_CORE_PLUGINS").is_some() {
-        &["stock", "controllers", "pusht"][..]
-    } else {
-        &["stock"][..]
-    };
-    for name in names {
+    for name in ["stock", "controllers", "pusht"] {
         let path = root.join(name);
         let xml = fs::read_to_string(path.join("model.xml")).unwrap();
         let mut files = Assets::new();

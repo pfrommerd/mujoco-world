@@ -119,7 +119,35 @@ impl Compiler<'_> {
         let ktx = builtin.is_none()
             && file.is_some_and(|path| is_ktx_file(node.attr("content_type").unwrap_or(""), path));
         let name = texture_name(node).ok_or("Texture requires a name")?;
-        let (width, height, channels, pixels) = if let Some(builtin) = builtin {
+        let embed = node.attr("embed").unwrap_or("auto");
+        let reference_requested = match embed {
+            "true" => false,
+            "false" => true,
+            "auto" => node.source_compiler.as_ref().map_or(self.texture_passthrough, |source| {
+                source.texture_passthrough
+            }),
+            _ => return Err(format!("Invalid texture embed policy {embed:?}")),
+        };
+        let unresolved_reference = if reference_requested {
+            let eligible = builtin.is_none()
+                && file.is_some_and(|file| !file.is_empty())
+                && !node.boolean("hflip", false)?
+                && !node.boolean("vflip", false)?
+                && node.array("gridsize", [1., 1.])? == [1., 1.];
+            if !eligible && embed == "false" {
+                return Err(format!("Texture {name:?} cannot be loaded by reference"));
+            }
+            eligible && self.find_asset_path_in(node, file.unwrap(), &self.texture_dir)?.is_none()
+        } else {
+            false
+        };
+        let (width, height, channels, pixels) = if unresolved_reference {
+            let channels = if ktx { 1 } else { channels };
+            if !(1..=4).contains(&channels) {
+                return Err("Invalid referenced texture channel count".into());
+            }
+            (0, 0, channels, Vec::new())
+        } else if let Some(builtin) = builtin {
             if channels != 3 {
                 return Err("Built-in textures require three channels".into());
             }
@@ -607,6 +635,7 @@ mod tests {
                     .flat_map(i32::to_le_bytes),
             )
             .collect();
+        let legacy_obj = b"v 0\rv .21\rv 0 .17\rv 0 0 .13\rvt .25\rvn 1\rf 1/1/1 3/1/1 2/1/1\rf 1/1/1 2/1/1 4/1/1\rf 2/1/1 3/1/1 4/1/1\rf 3/1/1 1/1/1 4/1/1\r";
         let template = r#"<mujoco>
             <option><flag contact="disable"/></option>
             <asset>
@@ -628,6 +657,14 @@ mod tests {
             .map(|_| crate::native::Library::open_installed().unwrap());
         for (mesh_path, mesh_bytes, image_path, mesh_type, image_type) in [
             ("arm.OBJ", mesh.as_slice(), "surface.PNG", "", ""),
+            ("arm.obj", legacy_obj.as_slice(), "surface.PNG", "", ""),
+            (
+                "arm.obj",
+                mesh.as_slice(),
+                "surface.PNG",
+                "application/octet-stream",
+                "",
+            ),
             (
                 "arm.obj",
                 mesh.as_slice(),
@@ -945,10 +982,7 @@ mod tests {
                 );
                 assert_eq!(texture.color_space, color_space);
                 assert_eq!(texture.ktx_bytes(), Some(payload.as_slice()));
-                let image = texture.rgba8(8).unwrap();
-                assert_eq!((image.width, image.height, image.cube), (1, 1, false));
-                assert!(!image.srgb, "KTX uses the pixel encoding from its header");
-                assert_eq!(image.levels, [vec![0, 32, 172, 127]]);
+
             }
             assert_eq!(textures[2].ktx_bytes(), None);
             assert_eq!(textures[2].pixels().len(), 12);

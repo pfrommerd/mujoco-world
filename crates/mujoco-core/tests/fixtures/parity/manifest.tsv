@@ -117,6 +117,7 @@ release	robomimic-transport/model.xml	audit
 repro	arm.urdf	audit
 repro	attached.xml	audit
 repro	box_margin.xml	audit
+repro	discrete_newton_contact.xml	audit
 repro	sloped_heightfield.xml	audit
 repro	compiler_include.xml	audit
 repro	statistic_include.xml	audit
@@ -124,3 +125,4 @@ repro	position_dampratio.xml	audit
 repro	interpolated_mesh.xml	audit
 repro	option_include.xml	audit
 repro	default_sections.xml	audit
+repro	multi_input_actuators.xml	audit

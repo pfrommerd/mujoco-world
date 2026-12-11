@@ -22,6 +22,8 @@ const ACTUATOR_SHORTCUTS: &[&str] = &[
     "position",
     "velocity",
     "intvelocity",
+    "damper",
+    "cylinder",
     "muscle",
     "adhesion",
     "orientation",
@@ -29,9 +31,11 @@ const ACTUATOR_SHORTCUTS: &[&str] = &[
     "dcmotor",
 ];
 
+mod actuator_defaults;
 mod asset_instances;
 mod visual_pruning;
 use visual_pruning::{GeomUsage, VisualPruning};
+mod arena;
 mod attached_keyframe;
 mod attachment;
 mod bundle;
@@ -50,14 +54,17 @@ mod heightfield;
 mod mass;
 mod mesh;
 pub(crate) mod muscle;
+pub(crate) mod plugin_pid;
 mod same_frame;
+pub(crate) mod sdf;
+pub(crate) mod touch_grid;
 pub(crate) use same_frame::SameFrame;
 mod scene_settings;
 mod sleep;
 pub(crate) use sleep::SleepPolicy;
 mod skin;
 pub(crate) use mesh::{
-    MeshFrame, MeshPolygon, MeshSdfNode, MeshSupport, mesh_bounds, mesh_polygons,
+    MeshFrame, MeshPolygon, MeshRayNode, MeshRayNodeKind, MeshSdfNode, MeshSupport, mesh_bounds,
     mesh_sdf_distance, mesh_tangents,
 };
 mod tendon;
@@ -70,7 +77,6 @@ pub(crate) use contact::{
     DISABLE_FILTER_PARENT, ENABLE_OVERRIDE, ExplicitPair, FlexContact, body_signature,
     valid_dimension,
 };
-use mass::principal_rotation;
 pub(crate) use tendon::{SpatialWrap, Tendon, TendonPath, Transmission};
 use view::{CameraPlacement, LightPlacement, Placement, ViewMode};
 
@@ -159,6 +165,18 @@ impl Element {
         self.parse_integer(key, fallback)
     }
 
+    fn collision_mask(&self, key: &str) -> Result<u32, String> {
+        // MuJoCo exposes signed integers, with every bit usable as a mask.
+        let Some(value) = self.attr(key) else {
+            return Ok(1);
+        };
+        let value = value.trim();
+        value
+            .parse::<u32>()
+            .or_else(|_| value.parse::<i32>().map(|mask| mask as u32))
+            .map_err(|_| format!("Invalid <{}> {key}={value:?}", self.tag))
+    }
+
     fn parse_integer<T: std::str::FromStr>(&self, key: &str, fallback: T) -> Result<T, String> {
         self.attr(key).map_or(Ok(fallback), |value| {
             value
@@ -201,6 +219,13 @@ impl Element {
     }
 
     fn pose(&self, angle: f64, euler_sequence: [u8; 3]) -> Result<Pose, String> {
+        let radians = |value: f64| {
+            if angle == 1. {
+                value
+            } else {
+                value / 180. * std::f64::consts::PI
+            }
+        };
         let mut orientations = ORIENTATION_ATTRIBUTES
             .into_iter()
             .filter(|key| self.attr(key).is_some());
@@ -215,7 +240,7 @@ impl Element {
                 if q.norm_squared() < 1e-30 {
                     return Err("Zero MJCF quaternion".into());
                 }
-                UnitQuaternion::new_normalize(q)
+                frame::normalize_authored(q)
             }
             Some("euler") => {
                 let angles = self.array("euler", [0.; 3])?;
@@ -227,18 +252,18 @@ impl Element {
                         b'z' => Vec3::z_axis(),
                         _ => unreachable!("validated Euler sequence"),
                     };
-                    let step = UnitQuaternion::from_axis_angle(&direction, value * angle);
+                    let step = UnitQuaternion::from_axis_angle(&direction, radians(value));
                     if axis.is_ascii_lowercase() {
-                        orientation *= step;
+                        orientation = frame::compose_authored(orientation, step);
                     } else {
-                        orientation = step * orientation;
+                        orientation = frame::compose_authored(step, orientation);
                     }
                 }
-                orientation
+                frame::normalize_authored(orientation.into_inner())
             }
             Some("axisangle") => {
                 let [x, y, z, theta] = self.array("axisangle", [0.; 4])?;
-                UnitQuaternion::from_axis_angle(&unit(Vec3::new(x, y, z))?, theta * angle)
+                UnitQuaternion::from_axis_angle(&unit(Vec3::new(x, y, z))?, radians(theta))
             }
             Some("xyaxes") => {
                 let [x1, x2, x3, y1, y2, y3] = self.array("xyaxes", [0.; 6])?;
@@ -334,6 +359,13 @@ fn parse(xml: &str) -> Result<Element, String> {
                     let value = attr
                         .decode_and_unescape_value(reader.decoder())
                         .map_err(|e| e.to_string())?;
+                    if matches!(node.tag.as_str(), "geom" | "site")
+                        && (matches!(key, "size" | "pos" | "rgba" | "fromto")
+                            || ORIENTATION_ATTRIBUTES.contains(&key))
+                        && value.trim().is_empty()
+                    {
+                        continue;
+                    }
                     node.attrs.insert(key.into(), value.into_owned());
                 }
                 if open {
@@ -418,6 +450,28 @@ fn bundle_asset_path(
     strip_path: bool,
     file: &str,
 ) -> Result<String, String> {
+    find_bundle_asset_path(
+        assets,
+        model_dir,
+        declaration_dir,
+        asset_dir,
+        strip_path,
+        file,
+    )?
+    .ok_or_else(|| {
+        let file = if strip_path { basename(file) } else { file };
+        format!("Missing MJCF asset {file:?}")
+    })
+}
+
+fn find_bundle_asset_path(
+    assets: &Bundle<'_>,
+    model_dir: &str,
+    declaration_dir: &str,
+    asset_dir: &str,
+    strip_path: bool,
+    file: &str,
+) -> Result<Option<String>, String> {
     let file = if strip_path { basename(file) } else { file };
     if file.contains('\0') || asset_dir.contains('\0') || file.is_empty() {
         return Err(format!("Invalid MJCF asset path {file:?}"));
@@ -438,9 +492,10 @@ fn bundle_asset_path(
     };
     let primary = in_asset_dir(model_dir).ok();
     let relative = in_asset_dir(declaration_dir).ok();
-    bundle_resource(assets, file, primary.as_deref(), relative.as_deref())?
-        .map(|(_, key)| key.to_owned())
-        .ok_or_else(|| format!("Missing MJCF asset {file:?}"))
+    Ok(
+        bundle_resource(assets, file, primary.as_deref(), relative.as_deref())?
+            .map(|(_, key)| key.to_owned()),
+    )
 }
 
 fn expand_includes(
@@ -553,6 +608,7 @@ impl Mesh {
 
 #[derive(Clone, Debug)]
 pub struct Geom {
+    pub(crate) sdf: Option<sdf::Surface>,
     pub name: String,
     pub body: usize,
     pub pose: Pose,
@@ -576,6 +632,15 @@ pub struct Geom {
     pub(crate) collider: Option<SharedShape>,
     pub(crate) softness: Softness,
 }
+impl Geom {
+    pub(crate) fn mujoco_type(&self) -> i32 {
+        if self.sdf.is_some() {
+            8
+        } else {
+            self.shape.mujoco_type()
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Softness {
@@ -585,6 +650,18 @@ pub(crate) struct Softness {
 }
 
 impl Softness {
+    pub(crate) fn reference_is_mixed([first, second]: [f64; 2]) -> bool {
+        (first > 0.) != (second > 0.)
+    }
+
+    pub(crate) fn effective_reference(self) -> [f64; 2] {
+        if Self::reference_is_mixed(self.reference) {
+            [0.02, 1.]
+        } else {
+            self.reference
+        }
+    }
+
     fn read(node: &Element, limit: bool) -> Result<Self, String> {
         let reference =
             node.partial_array(if limit { "solreflimit" } else { "solref" }, [0.02, 1.])?;
@@ -592,9 +669,8 @@ impl Softness {
             if limit { "solimplimit" } else { "solimp" },
             [0.9, 0.95, 0.001, 0.5, 2.],
         )?;
-        if (reference[0] > 0.) != (reference[1] > 0.) || impedance[2] < 0. || impedance[4] < 1. {
-            return Err(format!("Invalid constraint parameters for <{}>", node.tag));
-        }
+        // The solver replaces mixed references and clamps impedance when
+        // using it. Preserve the authored values in the compiled model.
         Ok(Self {
             reference,
             impedance,
@@ -658,15 +734,25 @@ pub(crate) struct Inertia {
     pub center: Vec3,
     pub tensor: Matrix3<f64>,
     pub rotation: UnitQuaternion<f64>,
+    pub(crate) local_diagonal: Option<Vec3>,
 }
 
 impl Inertia {
+    pub(crate) fn principal_axes(&self) -> (UnitQuaternion<f64>, Vec3) {
+        self.local_diagonal.map_or_else(
+            || mass::principal_axes(self.tensor, 0.),
+            |moments| (self.rotation, moments),
+        )
+    }
+
     fn from_tensor(mass: f64, center: Vec3, tensor: Matrix3<f64>) -> Self {
+        let (rotation, local_diagonal) = mass::principal_axes(tensor, 0.);
         Self {
             mass,
             center,
             tensor,
-            rotation: principal_rotation(tensor),
+            rotation,
+            local_diagonal: Some(local_diagonal),
         }
     }
 }
@@ -678,6 +764,7 @@ impl Default for Inertia {
             center: Vec3::zeros(),
             tensor: Matrix3::zeros(),
             rotation: UnitQuaternion::identity(),
+            local_diagonal: None,
         }
     }
 }
@@ -711,6 +798,7 @@ pub(crate) struct Activation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub(crate) enum ActivationKind {
+    Plugin = 0,
     Integrator = 1,
     Filter = 2,
     FilterExact = 3,
@@ -783,6 +871,9 @@ pub(crate) struct Actuator {
     pub output_start: usize,
     pub control_start: usize,
     pub control_spec: i32,
+    pub inactive_control_ranges: [[f64; 2]; 4],
+    pub inactive_activation_range: [f64; 2],
+    pub inactive_force_range: [f64; 2],
     pub control_limits: [Option<[f64; 2]>; 4],
     pub sampling: Sampling,
     pub force_range: Option<[f64; 2]>,
@@ -796,41 +887,19 @@ pub(crate) struct Actuator {
     pub length_ranges: [[f64; 2]; 3],
     pub reference_acceleration: Option<f64>,
     pub instance: Option<String>,
+    pub plugin_pid: Option<plugin_pid::Pid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ActuatorTransmission {
-    Joint {
-        id: usize,
-        parent: bool,
-    },
-    Tendon(usize),
-    Body(usize),
-    BallOrientation(usize),
-    SiteOrientation {
-        site: usize,
-        reference: usize,
-    },
-    Site {
-        site: usize,
-        reference: Option<usize>,
-    },
-    SliderCrank {
-        crank: usize,
-        slider: usize,
-        length: f64,
-    },
-}
-
+pub(crate) use crate::ActuatorTransmission;
 impl ActuatorTransmission {
-    pub fn output_count(self) -> usize {
+    pub(crate) fn output_count(self) -> usize {
         match self {
             Self::BallOrientation(_) | Self::SiteOrientation { .. } => 3,
             _ => 1,
         }
     }
 
-    pub fn target(self) -> Option<Transmission> {
+    pub(crate) fn target(self) -> Option<Transmission> {
         match self {
             Self::Joint { id, .. } => Some(Transmission::Joint(id)),
             Self::Tendon(id) => Some(Transmission::Tendon(id)),
@@ -838,7 +907,7 @@ impl ActuatorTransmission {
         }
     }
 
-    pub fn limit(self, model: &Model) -> Option<[f64; 2]> {
+    pub(crate) fn limit(self, model: &Model) -> Option<[f64; 2]> {
         match self.target()? {
             Transmission::Joint(id) => model.joints[id].range,
             Transmission::Tendon(id) => model.tendons[id].range,
@@ -911,18 +980,7 @@ impl Actuator {
         self.gain_kind == GainKind::Muscle || self.bias_kind == BiasKind::Muscle
     }
 }
-#[derive(Clone, Debug)]
-pub(crate) struct Keyframe {
-    pub name: String,
-    pub time: f64,
-    pub qpos: Vec<f64>,
-    pub qvel: Vec<f64>,
-    pub act: Vec<f64>,
-    pub ctrl: Vec<f64>,
-    pub mocap_pos: Vec<f64>,
-    pub mocap_quat: Vec<f64>,
-    pub plastic: Vec<f64>,
-}
+pub(crate) use crate::Keyframe;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Equality {
@@ -1035,6 +1093,65 @@ impl LegacyArena {
             stack_words: count("nstack")?,
         })
     }
+
+    pub(crate) fn bytes(self, model: &Model) -> Result<usize, String> {
+        const CONTACT_BYTES: u128 = 608;
+        const NUM: u128 = 8;
+        const INT: u128 = 4;
+        const MEGABYTE: u128 = 1 << 20;
+        let contacts = self.contacts.unwrap_or(100) as u128;
+        let rows = self.constraint_rows.unwrap_or(500) as u128;
+        let nv = model.nv as u128;
+        let [flex_dofs, colliding_dofs, hessian, factor] = if self.stack_words.is_none() {
+            model.flex_arena_estimate(rows)
+        } else {
+            [0; 4]
+        };
+        let stack_words = self.stack_words.map_or_else(
+            || {
+                let wraps = model
+                    .tendons
+                    .iter()
+                    .map(|tendon| match &tendon.path {
+                        TendonPath::Fixed(path) => path.len() as u128,
+                        TendonPath::Spatial(path) => path.len() as u128,
+                    })
+                    .sum::<u128>();
+                let linear = [
+                    model.qpos0.len(),
+                    model.nv,
+                    model.nu,
+                    model.na,
+                    model.bodies.len(),
+                    model.joints.len(),
+                    model.geoms.len(),
+                    model.sites.len(),
+                    model.equalities.len(),
+                    model.tendons.len(),
+                ]
+                .into_iter()
+                .map(|count| count as u128)
+                .sum::<u128>()
+                    + wraps;
+                let quadratic = rows + model.equalities.len() as u128 + nv - flex_dofs;
+                (5 * quadratic * quadratic + 20 * linear).max(1000)
+            },
+            |words| words as u128,
+        );
+        let workspace = contacts * CONTACT_BYTES
+            + rows * (8 * INT + 14 * NUM)
+            + nv * 3 * INT
+            + rows * nv * (2 * INT + 2 * NUM)
+            + rows * rows * (INT + NUM);
+        let row_width = 2 * INT + 2 * NUM;
+        let factor_values = if model.contacts.elliptic { 2 } else { 1 };
+        let flex_bytes = hessian * (6 * INT + 5 * NUM) + factor * (3 * INT + factor_values * NUM);
+        let extra = flex_bytes.saturating_sub(rows * flex_dofs * row_width)
+            + flex_bytes / 2
+            + (rows * colliding_dofs * row_width).min(64 * MEGABYTE);
+        usize::try_from((stack_words * NUM + workspace + extra).next_multiple_of(MEGABYTE))
+            .map_err(|_| "MuJoCo arena size exceeds the platform limit".into())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1051,6 +1168,19 @@ impl FluidOptions {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct BodyBvh {
+    pub(crate) margin: f64,
+    pub(crate) nodes: Vec<BodyBvhNode>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BodyBvhNode {
+    pub(crate) bounds: [f64; 6],
+    pub(crate) children: [Option<usize>; 2],
+    pub(crate) geom: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Model {
     pub name: String,
     pub timestep: f64,
@@ -1064,14 +1194,21 @@ pub struct Model {
     pub(crate) textures: Vec<crate::Texture>,
     pub(crate) heightfields: Vec<HeightField>,
     pub(crate) flexes: Vec<crate::mjb::EdgeFlex>,
+    pub(crate) flex_factor_order: Option<Vec<i32>>,
     pub(crate) skins: Vec<crate::Skin>,
     pub cameras: Vec<Camera>,
     pub(crate) camera_placements: Vec<CameraPlacement>,
     pub lights: Vec<Light>,
     pub(crate) light_placements: Vec<LightPlacement>,
     pub(crate) bodies: Vec<Body>,
+    pub(crate) body_bvh: Vec<BodyBvh>,
+    pub(crate) imported_geom_bounds: Option<Vec<([f64; 6], f64)>>,
     pub(crate) joints: Vec<Joint>,
     pub(crate) dofs: Vec<DofParameters>,
+    pub(crate) compiled_dof_m0: Option<Vec<f64>>,
+    pub(crate) compiled_dof_invweight0: Option<Vec<f64>>,
+    pub(crate) compiled_body_invweight0: Option<Vec<[f64; 2]>>,
+    pub(crate) compiled_subtree_masses: Option<Vec<f64>>,
     pub(crate) qpos0: Vec<f64>,
     pub(crate) qpos_spring: Vec<f64>,
     pub(crate) nmocap: usize,
@@ -1087,10 +1224,12 @@ pub struct Model {
     pub(crate) actuators: Vec<Actuator>,
     pub(crate) tendons: Vec<Tendon>,
     pub(crate) controllers: Vec<Controller>,
-    pub(crate) plugins: BTreeMap<String, PluginDefinition>,
+    pub(crate) plugins: indexmap::IndexMap<String, PluginDefinition>,
     pub(crate) custom: crate::custom::CustomData,
     pub(crate) user_data: ObjectUserData,
     pub(crate) keyframes: Vec<Keyframe>,
+    // Data instances share runtime edits while names remain immutable.
+    pub(crate) keyframe_updates: std::cell::RefCell<BTreeMap<usize, Keyframe>>,
     pub(crate) equalities: Vec<Equality>,
     pub(crate) equalities_enabled: bool,
     pub(crate) constraints_enabled: bool,
@@ -1143,6 +1282,92 @@ pub struct Model {
 }
 
 impl Model {
+    #[cfg(test)]
+    pub(crate) fn mesh_polygon_normals_trace(&self, mesh: usize) -> Vec<[f64; 3]> {
+        self.mesh_frames[mesh]
+            .polygons
+            .iter()
+            .map(|polygon| [polygon.normal.x, polygon.normal.y, polygon.normal.z])
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mesh_vertex_polygons_trace(&self, mesh: usize) -> Vec<Vec<usize>> {
+        let frame = &self.mesh_frames[mesh];
+        let count = self.meshes[mesh].vertices.len();
+        (0..count)
+            .map(|vertex| {
+                frame
+                    .polygons
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(polygon, face)| {
+                        face.vertices.contains(&vertex).then_some(polygon)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(all(test, feature = "native-bindings"))]
+    pub(crate) fn collision_mesh_trace(&self) -> Vec<u64> {
+        let mut trace = Vec::new();
+        let push_f64 = |trace: &mut Vec<u64>, value: f64| trace.push(value.to_bits());
+        trace.push(self.meshes.len() as u64);
+        for mesh in self.meshes.iter() {
+            trace.push(mesh.vertices.len() as u64);
+            for vertex in &mesh.vertices {
+                for value in vertex.iter() {
+                    push_f64(&mut trace, *value);
+                }
+            }
+            trace.push(mesh.faces.len() as u64);
+            for face in &mesh.faces {
+                trace.extend(face.map(u64::from));
+            }
+        }
+        trace.push(self.mesh_frames.len() as u64);
+        for frame in &self.mesh_frames {
+            for value in frame
+                .pose
+                .translation
+                .vector
+                .iter()
+                .chain(frame.scale.iter())
+            {
+                push_f64(&mut trace, *value);
+            }
+            let q = frame.pose.rotation.quaternion();
+            for value in [q.w, q.i, q.j, q.k] {
+                push_f64(&mut trace, value);
+            }
+            trace.push(frame.polygons.len() as u64);
+            for polygon in &frame.polygons {
+                for value in polygon.normal.iter() {
+                    push_f64(&mut trace, *value);
+                }
+                trace.push(polygon.vertices.len() as u64);
+                trace.extend(polygon.vertices.iter().map(|&vertex| vertex as u64));
+            }
+            if let Some(support) = &frame.support {
+                trace.push(1);
+                trace.extend(support.graph.iter().map(|&value| value as u32 as u64));
+                trace.extend(support.extrema.map(|value| value as u32 as u64));
+            } else {
+                trace.push(0);
+            }
+            trace.push(frame.octree.len() as u64);
+            for node in frame.octree.iter() {
+                trace.push(node.depth as u32 as u64);
+                trace.extend(node.children.map(|value| value as u32 as u64));
+                for value in node.bounds.into_iter().chain(node.coefficients) {
+                    push_f64(&mut trace, value);
+                }
+            }
+        }
+        trace
+    }
+
     pub(crate) fn disables_actuator(&self, actuator: &Actuator) -> bool {
         (0..31).contains(&actuator.group)
             && self.disabled_actuator_groups & (1 << actuator.group) != 0
@@ -1219,7 +1444,7 @@ impl Model {
             {
                 continue;
             }
-            let columns = tendon.path.columns(self);
+            let columns = tendon.columns(self);
             for body in &mut self.bodies {
                 if body.simple != 0
                     && self.joints[body.joints.clone()]
@@ -1347,9 +1572,9 @@ impl Model {
                 .map(|equality| equality.name.clone())
                 .collect(),
             controller_names: self
-                .controllers
-                .iter()
-                .map(|controller| controller.name.clone())
+                .plugins
+                .keys()
+                .map(|name| crate::builtin_plugins::instance_name(name).to_owned())
                 .collect(),
             keyframe_names: self.keyframes.iter().map(|key| key.name.clone()).collect(),
             sensors: self
@@ -1378,6 +1603,23 @@ impl Model {
         let assets = Bundle::new(assets);
         let root = Self::parse_document(entry, bytes)?;
         Self::compile_document(root, &path, &assets)
+    }
+
+    pub(crate) fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_file_document(path, &bytes, &Assets::new())
+    }
+
+    pub(crate) fn from_file_document(
+        path: &std::path::Path,
+        bytes: &[u8],
+        supplied: &Assets,
+    ) -> Result<Self, String> {
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        let entry = path.to_str().ok_or("Expected a UTF-8 model filename")?;
+        let entry = entry.replace('\\', "/");
+        let assets = Bundle::new(supplied).with_filesystem();
+        Self::compile_document(Self::parse_document(&entry, bytes)?, &entry, &assets)
     }
 
     pub(crate) fn from_archive(
@@ -1486,10 +1728,26 @@ fn merge_sections(root: &mut Element) -> Result<(), String> {
                         flags.leaf(OPTION_FLAG_ATTRIBUTES)?;
                     }
                     if let Some(groups) = node.attr("actuatorgroupdisable") {
+                        if groups.split_ascii_whitespace().count() > 31 {
+                            return Err(
+                                "actuatorgroupdisable accepts at most 31 entries per option".into(),
+                            );
+                        }
                         actuator_groups(groups)?;
                     }
                 }
-                "size" => node.leaf(SIZE_ATTRIBUTES)?,
+                "size" => {
+                    node.leaf(SIZE_ATTRIBUTES)?;
+                    if node.attr("memory").is_some() {
+                        for legacy in ["nstack", "njmax"] {
+                            if node.attr(legacy).is_some() {
+                                return Err(format!(
+                                    "At most one of 'memory', '{legacy}' can be specified in <size>"
+                                ));
+                            }
+                        }
+                    }
+                }
                 "statistic" => node.leaf("meaninertia meanmass meansize extent center")?,
                 _ => node.check("")?,
             }
@@ -1563,7 +1821,8 @@ fn apply_attributes(attributes: &mut Attributes, authored: &Attributes) {
         let mut merged = value.clone();
         if matches!(
             key.as_str(),
-            "friction"
+            "size"
+                | "friction"
                 | "solref"
                 | "solimp"
                 | "solreffriction"
@@ -1572,6 +1831,10 @@ fn apply_attributes(attributes: &mut Attributes, authored: &Attributes) {
                 | "damping"
                 | "stiffness"
                 | "springdamper"
+                | "dynprm"
+                | "gainprm"
+                | "gear"
+                | "biasprm"
         ) && let Some(inherited) = attributes.get(key)
             && !value.trim().is_empty()
         {
@@ -1615,6 +1878,7 @@ struct Compiler<'a> {
     model_dir: String,
     mesh_dir: String,
     texture_dir: String,
+    texture_passthrough: bool,
     strip_path: bool,
     fuse_static: bool,
     no_body_fusion: BTreeSet<usize>,
@@ -1629,7 +1893,7 @@ struct Compiler<'a> {
     textures: BTreeMap<String, usize>,
     hulls: BTreeMap<usize, SharedShape>,
     explicit_contact_geoms: BTreeSet<String>,
-    inertia_groups: std::ops::RangeInclusive<u32>,
+    inertia_groups: std::ops::RangeInclusive<i32>,
     slide_scales: BTreeMap<usize, f64>,
     joint_springdampers: Vec<(usize, [f64; 2])>,
     containers: Containers,
@@ -1685,6 +1949,8 @@ impl<'a> Compiler<'a> {
                 integrator: Integrator::Euler,
                 solver: Solver::Newton,
                 jacobian_mode: JacobianMode::Auto,
+                body_bvh: Vec::new(),
+                imported_geom_bounds: None,
                 bodies: vec![Body {
                     name: "world".into(),
                     parent: 0,
@@ -1703,6 +1969,10 @@ impl<'a> Compiler<'a> {
                 qpos0: vec![],
                 qpos_spring: vec![],
                 dofs: vec![],
+                compiled_dof_m0: None,
+                compiled_dof_invweight0: None,
+                compiled_body_invweight0: None,
+                compiled_subtree_masses: None,
                 nmocap: 0,
                 nv: 0,
                 na: 0,
@@ -1721,6 +1991,7 @@ impl<'a> Compiler<'a> {
                 textures: vec![],
                 heightfields: vec![],
                 flexes: vec![],
+                flex_factor_order: None,
                 skins: vec![],
                 cameras: vec![],
                 camera_placements: vec![],
@@ -1729,10 +2000,11 @@ impl<'a> Compiler<'a> {
                 actuators: vec![],
                 tendons: vec![],
                 controllers: vec![],
-                plugins: BTreeMap::new(),
+                plugins: indexmap::IndexMap::new(),
                 custom: crate::custom::CustomData::default(),
                 user_data: ObjectUserData::default(),
                 keyframes: vec![],
+                keyframe_updates: Default::default(),
                 equalities: vec![],
                 equalities_enabled: true,
                 constraints_enabled: true,
@@ -1774,6 +2046,7 @@ impl<'a> Compiler<'a> {
             model_dir: root.directory.clone(),
             mesh_dir: String::new(),
             texture_dir: String::new(),
+            texture_passthrough: false,
             strip_path: false,
             fuse_static: false,
             no_body_fusion: BTreeSet::new(),
@@ -1809,7 +2082,7 @@ impl<'a> Compiler<'a> {
             autolimits: true,
             assets,
         };
-        let mut plugins = BTreeMap::new();
+        let mut plugins = indexmap::IndexMap::new();
         let mut length_range = muscle::LengthRangeOptions::default();
         let mut keyframe_slots = 0;
         let mut sections = BTreeMap::new();
@@ -1842,6 +2115,7 @@ impl<'a> Compiler<'a> {
                     if !matches!(node.attr("passthrough"), None | Some("none" | "textures")) {
                         return Err("Invalid compiler passthrough policy".into());
                     }
+                    compiler.texture_passthrough = node.attr("passthrough") == Some("textures");
                     if let Some(sequence) = node.attr("eulerseq") {
                         let axes = sequence.as_bytes();
                         if axes.len() != 3 || !axes.iter().all(|axis| b"xyzXYZ".contains(axis)) {
@@ -1914,17 +2188,16 @@ impl<'a> Compiler<'a> {
                 _ => return Err(format!("Unsupported MJCF section <{}>", node.tag)),
             }
         }
+        compiler.model.plugins = plugins;
         if sections
             .get("compiler")
             .map_or(Ok(false), |node| node.boolean("discardvisual", false))?
         {
             compiler.configure_visual_pruning(&sections)?;
         }
-        if let Some(node) = sections.get("asset") {
-            compiler.asset(node, sections.get("worldbody").copied())?;
-        }
         if let Some(section) = sections.get("contact") {
             for pair in section.children.iter().filter(|entry| entry.tag == "pair") {
+                let pair = compiler.with_defaults(pair, "")?;
                 compiler.explicit_contact_geoms.extend(
                     [pair.attr("geom1"), pair.attr("geom2")]
                         .into_iter()
@@ -1933,8 +2206,23 @@ impl<'a> Compiler<'a> {
                 );
             }
         }
+        if let Some(node) = sections.get("asset") {
+            compiler.asset(node, sections.get("worldbody").copied())?;
+        }
         if let Some(node) = sections.get("worldbody") {
             compiler.bodies(node)?;
+        }
+        for geom in &compiler.model.geoms {
+            let weld = compiler.model.bodies[geom.body].weld;
+            if geom.shape == Shape::Plane
+                && weld != 0
+                && compiler.model.bodies[weld].mocap_id.is_none()
+            {
+                return Err(format!(
+                    "Plane geom {:?} requires a static or mocap body",
+                    geom.name
+                ));
+            }
         }
         compiler.discard_inertia_meshes();
         if compiler.fuse_static {
@@ -2074,9 +2362,10 @@ impl<'a> Compiler<'a> {
         if state_layout_only {
             return Ok(compiler);
         }
+        compiler.model.validate_tendon_armatures()?;
         compiler.model.validate_flex_options()?;
-        compiler.model.controllers = Controller::compile(&compiler.model, plugins.clone())?;
-        compiler.model.plugins = plugins;
+        compiler.model.controllers =
+            Controller::compile(&compiler.model, compiler.model.plugins.clone())?;
         if let Some(node) = sections.get("equality") {
             compiler.equalities(node)?;
         }
@@ -2162,6 +2451,17 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        let model = &mut compiler.model;
+        let arena = match model.arena_memory {
+            Some(bytes) => bytes,
+            None => model.legacy_arena.bytes(model)?,
+        };
+        if arena == 0 {
+            return Err("Could not allocate MuJoCo data arena".into());
+        }
+        model.arena_memory = Some(arena);
+        model.check_rne_workspace(0)?;
+        model.body_bvh = crate::mjb::compile_body_bvhs(model);
         Ok(compiler)
     }
 
@@ -2323,16 +2623,7 @@ impl<'a> Compiler<'a> {
                     if !child.children.is_empty() {
                         return Err("Nested MJCF default element".into());
                     }
-                    apply_attributes(
-                        defaults.attributes.entry(child.tag.clone()).or_default(),
-                        &child.attrs,
-                    );
-                    let common = defaults.attributes.entry("actuator".into()).or_default();
-                    for key in ["nsample", "delay", "interp", "user"] {
-                        if let Some(value) = child.attrs.get(key) {
-                            common.insert(key.into(), value.clone());
-                        }
-                    }
+                    actuator_defaults::register(&mut defaults, inherited, child)?;
                 }
                 "joint" | "geom" | "site" | "camera" | "light" | "pair" | "tendon" => {
                     if !child.children.is_empty() {
@@ -2393,6 +2684,14 @@ impl<'a> Compiler<'a> {
         inherited: &str,
         default_tag: &str,
     ) -> Result<Element, String> {
+        let default_tag = if default_tag == "plugin" {
+            node.check(
+                "class name group joint jointinparent tendon site body refsite cranksite slidersite cranklength gear ctrlrange ctrllimited forcerange forcelimited actrange lengthrange damping armature nsample delay interp user instance plugin dyntype dynprm actlimited actearly actdim",
+            )?;
+            "general"
+        } else {
+            default_tag
+        };
         if default_tag == "camera" {
             view::validate_camera_attributes(node)?;
         }
@@ -2414,6 +2713,7 @@ impl<'a> Compiler<'a> {
         match default_tag {
             "texture" => texture::apply_texture_attributes(&mut attrs, node)?,
             "light" => apply_light_attributes(&mut attrs, node)?,
+            tag if ACTUATOR_SHORTCUTS.contains(&tag) => actuator_defaults::merge(&mut attrs, node)?,
             _ => apply_attributes(&mut attrs, &node.attrs),
         }
         if default_tag == "material" {
@@ -2427,23 +2727,16 @@ impl<'a> Compiler<'a> {
         Ok(resolved)
     }
 
-    fn plugins(section: &Element) -> Result<BTreeMap<String, PluginDefinition>, String> {
+    fn plugins(section: &Element) -> Result<indexmap::IndexMap<String, PluginDefinition>, String> {
         section.check("")?;
-        let mut plugins = BTreeMap::new();
+        let mut plugins = indexmap::IndexMap::new();
         for plugin in &section.children {
             if plugin.tag != "plugin" {
                 return Err(format!("Unsupported extension <{}>", plugin.tag));
             }
             plugin.check("plugin")?;
             let kind = plugin.required("plugin")?;
-            if !matches!(
-                kind,
-                "mujoco_world.osc"
-                    | "mujoco_world.parallel_gripper"
-                    | "mujoco_world.kinematic_position"
-            ) {
-                return Err(format!("Unsupported MuJoCo plugin {kind:?}"));
-            }
+            crate::builtin_plugins::check(kind)?;
             for instance in &plugin.children {
                 if instance.tag != "instance" {
                     return Err(format!("Unsupported plugin element <{}>", instance.tag));
@@ -2537,6 +2830,16 @@ impl<'a> Compiler<'a> {
     }
 
     fn asset_path_in(&self, node: &Element, file: &str, asset_dir: &str) -> Result<String, String> {
+        self.find_asset_path_in(node, file, asset_dir)?
+            .ok_or_else(|| format!("Missing MJCF asset {file:?}"))
+    }
+
+    fn find_asset_path_in(
+        &self,
+        node: &Element,
+        file: &str,
+        asset_dir: &str,
+    ) -> Result<Option<String>, String> {
         let (model_dir, asset_dir, strip_path) = node.source_compiler.as_ref().map_or(
             (self.model_dir.as_str(), asset_dir, self.strip_path),
             |source| {
@@ -2551,7 +2854,7 @@ impl<'a> Compiler<'a> {
                 )
             },
         );
-        bundle_asset_path(
+        find_bundle_asset_path(
             self.assets,
             model_dir,
             &node.directory,
@@ -2694,6 +2997,20 @@ impl<'a> Compiler<'a> {
             }
         }
         if body != 0 {
+            // MuJoCo falls back to the authored body pose before composing
+            // the enclosing frame when no inertia is supplied or inferred.
+            let inertia = if !geom_inertia.is_empty() {
+                combine_inertia(&geom_inertia)
+            } else if let Some(inertia) = explicit {
+                inertia
+            } else {
+                let pose = self.pose(node)?;
+                Inertia {
+                    center: body_frame.scale.point(pose.translation.vector),
+                    rotation: pose.rotation,
+                    ..Inertia::default()
+                }
+            };
             let parent = &self.model.bodies[self.model.bodies[body].parent];
             let can_fuse_parent = self.fuse_static && parent.weld == 0;
             let item = &mut self.model.bodies[body];
@@ -2727,15 +3044,7 @@ impl<'a> Compiler<'a> {
             if !item.joints.is_empty() || item.mocap_id.is_some() {
                 item.weld = body;
             }
-            item.inertia = if !geom_inertia.is_empty() {
-                combine_inertia(&geom_inertia)
-            } else {
-                explicit.unwrap_or_else(|| Inertia {
-                    center: item.pose.translation.vector,
-                    rotation: item.pose.rotation,
-                    ..Inertia::default()
-                })
-            };
+            item.inertia = inertia;
             if mass_options.adjust(&mut item.inertia)? {
                 self.adjusted_inertia.insert(body);
             }
@@ -2930,29 +3239,22 @@ impl<'a> Compiler<'a> {
         user_data::reorder(&mut self.light_targets, &order);
     }
 
-    fn range(
-        &self,
-        node: &Element,
-        key: &str,
-        limited: &str,
-        allow_equal: bool,
-    ) -> Result<Option<[f64; 2]>, String> {
-        let present = node.attr(key).is_some();
+    fn range(&self, node: &Element, key: &str, limited: &str) -> Result<Option<[f64; 2]>, String> {
+        let range = node.array(key, [0.; 2])?;
         let autolimits = node
             .source_compiler
             .as_ref()
             .map_or(self.autolimits, |options| options.autolimits);
         let enabled = match node.attr(limited).unwrap_or("auto") {
-            "auto" if present && !autolimits => {
+            "auto" if range != [0.; 2] && !autolimits => {
                 return Err(format!("<{}> {key} requires {limited}", node.tag));
             }
-            "auto" => present,
+            "auto" => range[0] < range[1],
             "true" => true,
             "false" => false,
             value => return Err(format!("Unsupported {limited}={value:?}")),
         };
-        let range = node.array(key, [0.; 2])?;
-        if enabled && (!present || range[0] > range[1] || (!allow_equal && range[0] == range[1])) {
+        if enabled && range[0] >= range[1] {
             return Err(format!("Invalid <{}> {key}", node.tag));
         }
         Ok(enabled.then_some(range))
@@ -2999,16 +3301,17 @@ impl<'a> Compiler<'a> {
         let scale_coefficients = |coefficients: [f64; 3]| {
             std::array::from_fn(|i| coefficients[i] * coefficient_scales[i])
         };
-        let range = self
-            .range(node, "range", "limited", false)?
-            .map(|range| range.map(|x| x * scale * coordinate_scale));
-        match (kind, range) {
-            (JointKind::Free, Some(_)) => return Err("A free joint cannot be limited".into()),
-            (JointKind::Ball, Some([lo, _])) if lo != 0. => {
-                return Err("A ball joint range must start at zero".into());
-            }
-            _ => {}
+        let authored_range = node.array("range", [0.; 2])?;
+        let range = match (kind, node.attr("limited")) {
+            (JointKind::Free, None | Some("auto" | "true" | "false")) => None,
+            (JointKind::Free, Some(value)) => return Err(format!("Unsupported limited={value:?}")),
+            (JointKind::Ball, Some("true")) => Some(authored_range),
+            _ => self.range(node, "range", "limited")?,
+        };
+        if kind == JointKind::Ball && range.is_some_and(|[lo, _]| lo != 0.) {
+            return Err("A ball joint range must start at zero".into());
         }
+        let range = range.map(|range| range.map(|x| x * scale * coordinate_scale));
         let mut softness = Softness::read(node, true)?;
         softness.margin *= scale * coordinate_scale;
         softness.impedance[2] *= coordinate_scale;
@@ -3052,14 +3355,12 @@ impl<'a> Compiler<'a> {
             },
             range,
             force_range: if kind.widths().1 == 1 {
-                self.range(node, "actuatorfrcrange", "actuatorfrclimited", false)?
+                self.range(node, "actuatorfrcrange", "actuatorfrclimited")?
                     .map(|range| range.map(|limit| limit * force_scale))
             } else {
                 None
             },
-            inactive_range: node
-                .array("range", [0.; 2])?
-                .map(|x| x * scale * coordinate_scale),
+            inactive_range: authored_range.map(|x| x * coordinate_scale),
             inactive_force_range: node
                 .array("actuatorfrcrange", [0.; 2])?
                 .map(|x| x * force_scale),
@@ -3080,9 +3381,6 @@ impl<'a> Compiler<'a> {
             },
             armature: node.number("armature", 0.)? * spring_scale,
         };
-        if dof_parameters.friction_loss < 0. || dof_parameters.armature < 0. {
-            return Err("Joint frictionloss and armature must be nonnegative".into());
-        }
         let spring_reference = node.number("springref", 0.)? * scale * coordinate_scale;
         match kind {
             JointKind::Slide | JointKind::Hinge => {
@@ -3123,10 +3421,19 @@ impl<'a> Compiler<'a> {
         body: usize,
         frame: Frame,
         inertias: &mut Vec<Inertia>,
-        inertia_groups: Option<&std::ops::RangeInclusive<u32>>,
+        inertia_groups: Option<&std::ops::RangeInclusive<i32>>,
         inertia_only: bool,
     ) -> Result<(), String> {
-        node.leaf("name type pos quat euler axisangle xyaxes zaxis fromto size rgba material group castshadow contype conaffinity condim friction mass density shellinertia mesh fitscale hfield margin gap priority solmix solref solimp adhesion surfacevel fluidshape fluidcoef user")?;
+        let mut sdf = if node.attr("type") == Some("sdf") && !node.children.is_empty() {
+            let (name, field) = self.field(node)?;
+            Some(sdf::Surface::Plugin(name, field))
+        } else {
+            if !node.children.is_empty() {
+                return Err("Unexpected geom child".into());
+            }
+            None
+        };
+        node.check("name type pos quat euler axisangle xyaxes zaxis fromto size rgba material group castshadow contype conaffinity condim friction mass density shellinertia mesh fitscale hfield margin gap priority solmix solref solimp adhesion surfacevel fluidshape fluidcoef user")?;
         let mesh = node
             .attr("mesh")
             .filter(|name| !name.is_empty())
@@ -3143,7 +3450,17 @@ impl<'a> Compiler<'a> {
             "ellipsoid" => Shape::Ellipsoid,
             "box" => Shape::Box,
             "cylinder" => Shape::Cylinder,
-            "mesh" => Shape::Mesh(mesh.ok_or("A mesh geom requires a mesh asset")?),
+            "mesh" | "sdf" => {
+                let id = mesh.ok_or("A mesh geom requires a mesh asset")?;
+                if node.attr("type") == Some("sdf") && sdf.is_none() {
+                    let frame = &mut self.model.mesh_frames[id];
+                    if frame.octree.is_empty() {
+                        sdf::Surface::mesh(&self.model.meshes[id])?.build_octree(frame);
+                    }
+                    sdf = Some(sdf::Surface::Octree(frame.octree.clone()));
+                }
+                Shape::Mesh(id)
+            }
             value => return Err(format!("Unsupported MJCF geom type {value:?}")),
         };
         if node.attr("hfield").is_some() && !matches!(shape, Shape::HeightField(_)) {
@@ -3175,7 +3492,13 @@ impl<'a> Compiler<'a> {
                 return Err("fromto cannot be used with a mesh geom".into());
             }
             let frame = &self.model.mesh_frames[id];
-            pose *= frame.pose;
+            // MuJoCo's mjuu_frameaccum transforms the mesh reference position
+            // with its quaternion matrix before adding it to the geom origin.
+            // Keep that arithmetic order here instead of Isometry3's generic
+            // composition, which can move boundary contacts by a few ulps.
+            pose.translation.vector +=
+                frame::rotate_authored(pose.rotation, frame.pose.translation.vector);
+            pose.rotation *= frame.pose.rotation;
             if matches!(shape, Shape::Mesh(_)) {
                 size = frame.extent().into();
             } else {
@@ -3188,8 +3511,7 @@ impl<'a> Compiler<'a> {
         let [x, y, z] = size;
         if (matches!(shape, Shape::Sphere) && x <= 0.)
             || (matches!(shape, Shape::Box | Shape::Ellipsoid) && x.min(y).min(z) <= 0.)
-            || (shape == Shape::Cylinder && x.min(y) <= 0.)
-            || (shape == Shape::Capsule && (x <= 0. || y < 0.))
+            || (matches!(shape, Shape::Cylinder | Shape::Capsule) && x.min(y) <= 0.)
             || (shape == Shape::Plane && z <= 0.)
         {
             return Err(format!("Invalid size of {:?} geom", node.name()));
@@ -3213,7 +3535,7 @@ impl<'a> Compiler<'a> {
         if density < 0. || mass.is_some_and(|m| m < 0.) {
             return Err("Negative geom density or mass".into());
         }
-        let group = node.integer("group", 0)?;
+        let group = node.parse_integer("group", 0_i32)?;
         if body != 0
             && shape != Shape::Plane
             && inertia_groups.is_some_and(|groups| groups.contains(&group))
@@ -3224,12 +3546,14 @@ impl<'a> Compiler<'a> {
                 Shape::Mesh(id) => self.mesh_inertias[id].with_mass(density, mass),
                 _ if shell => mass::primitive_shell_inertia(shape, size, density, mass),
                 Shape::Sphere => {
-                    let mass = mass.unwrap_or(density * 4. / 3. * std::f64::consts::PI * x.powi(3));
+                    let volume = 4. * std::f64::consts::PI * x * x * x / 3.;
+                    let mass = mass.unwrap_or(density * volume);
                     Inertia {
                         mass,
                         center: Vec3::zeros(),
-                        tensor: Matrix3::identity() * (0.4 * mass * x * x),
+                        tensor: Matrix3::identity() * (2. * mass * x * x / 5.),
                         rotation: UnitQuaternion::identity(),
+                        local_diagonal: None,
                     }
                 }
                 Shape::Ellipsoid => {
@@ -3243,24 +3567,28 @@ impl<'a> Compiler<'a> {
                             x * x + y * y,
                         )) * (mass / 5.),
                         rotation: UnitQuaternion::identity(),
+                        local_diagonal: None,
                     }
                 }
                 Shape::Box | Shape::HeightField(_) => {
-                    let mass = mass.unwrap_or(density * 8. * x * y * z);
+                    let mass = mass.unwrap_or(density * (x * y * z * 8.));
                     Inertia {
                         mass,
                         center: Vec3::zeros(),
                         tensor: Matrix3::from_diagonal(&Vec3::new(
-                            y * y + z * z,
-                            x * x + z * z,
-                            x * x + y * y,
-                        )) * (mass / 3.),
+                            mass * (y * y + z * z) / 3.,
+                            mass * (x * x + z * z) / 3.,
+                            mass * (x * x + y * y) / 3.,
+                        )),
                         rotation: UnitQuaternion::identity(),
+                        local_diagonal: None,
                     }
                 }
                 Shape::Cylinder => {
-                    let mass = mass.unwrap_or(density * std::f64::consts::PI * x * x * 2. * y);
-                    let radial = mass * (x * x / 4. + y * y / 3.);
+                    let height = 2. * y;
+                    let volume = std::f64::consts::PI * x * x * height;
+                    let mass = mass.unwrap_or(density * volume);
+                    let radial = mass * (3. * x * x + height * height) / 12.;
                     Inertia {
                         mass,
                         center: Vec3::zeros(),
@@ -3270,6 +3598,7 @@ impl<'a> Compiler<'a> {
                             mass * x * x / 2.,
                         )),
                         rotation: UnitQuaternion::identity(),
+                        local_diagonal: None,
                     }
                 }
                 Shape::Capsule => {
@@ -3292,10 +3621,12 @@ impl<'a> Compiler<'a> {
                             cylinder * x * x / 2. + sphere_inertia,
                         )),
                         rotation: UnitQuaternion::identity(),
+                        local_diagonal: None,
                     }
                 }
                 Shape::Plane => unreachable!(),
             };
+            inertia.local_diagonal = Some(inertia.tensor.diagonal().into_owned());
             inertia.center = pose.transform_point(&inertia.center.into()).coords;
             let rot = pose.rotation.to_rotation_matrix();
             inertia.tensor = rot.matrix() * inertia.tensor * rot.matrix().transpose();
@@ -3307,8 +3638,8 @@ impl<'a> Compiler<'a> {
         if inertia_only {
             return Ok(());
         }
-        let contype = node.integer("contype", 1)?;
-        let conaffinity = node.integer("conaffinity", 1)?;
+        let contype = node.collision_mask("contype")?;
+        let conaffinity = node.collision_mask("conaffinity")?;
         let collider = if matches!(shape, Shape::Ellipsoid | Shape::HeightField(_))
             || contype == 0
                 && conaffinity == 0
@@ -3386,6 +3717,7 @@ impl<'a> Compiler<'a> {
         softness.margin *= scale.length;
         softness.impedance[2] *= scale.length;
         self.model.geoms.push(Geom {
+            sdf,
             name: node.name(),
             body,
             pose,
@@ -3394,7 +3726,7 @@ impl<'a> Compiler<'a> {
             size: size.into(),
             rgba: node.array("rgba", [0.5, 0.5, 0.5, 1.])?.map(|x| x as f32),
             material: self.shape_material(node.attr("material"), mesh)?,
-            group,
+            group: group as u32,
             cast_shadow: node.boolean("castshadow", true)?,
             contype,
             conaffinity,
@@ -3457,7 +3789,7 @@ impl<'a> Compiler<'a> {
             shape,
             rgba: node.array("rgba", [0.5, 0.5, 0.5, 1.])?.map(|x| x as f32),
             material: self.shape_material(node.attr("material"), mesh)?,
-            group: node.integer("group", 0)?,
+            group: node.parse_integer("group", 0_i32)? as u32,
         });
         self.authored_user.push(UserKind::Site, node)?;
         Ok(())
@@ -3551,12 +3883,73 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn plugin_instance(&mut self, node: &Element, kind: &str) -> Result<String, String> {
+        if node.attr("plugin").is_some_and(|value| value != kind) {
+            return Err(format!("Expected plugin {kind:?}"));
+        }
+        if let Some(name) = node.attr("instance") {
+            if !node.children.is_empty()
+                || !self
+                    .model
+                    .plugins
+                    .get(name)
+                    .is_some_and(|plugin| plugin.kind == kind)
+            {
+                return Err(format!("Invalid {kind} instance {name:?}"));
+            }
+            return Ok(name.to_owned());
+        }
+        if node.required("plugin")? != kind {
+            return Err(format!("Expected {kind}"));
+        }
+        let mut anonymous = self
+            .model
+            .plugins
+            .keys()
+            .filter(|key| key.starts_with('\0'))
+            .count();
+        let name = crate::builtin_plugins::instance_key("", &mut anonymous);
+        let mut config = BTreeMap::new();
+        for child in &node.children {
+            if child.tag != "config" {
+                return Err("Invalid inline plugin element".into());
+            }
+            child.leaf("key value")?;
+            if config
+                .insert(
+                    child.required("key")?.to_owned(),
+                    child.required("value")?.to_owned(),
+                )
+                .is_some()
+            {
+                return Err("Duplicate plugin config".into());
+            }
+        }
+        if self
+            .model
+            .plugins
+            .insert(
+                name.clone(),
+                PluginDefinition {
+                    kind: kind.into(),
+                    config,
+                },
+            )
+            .is_some()
+        {
+            return Err("Duplicate inline plugin name".into());
+        }
+        Ok(name)
+    }
+
     fn actuator(&mut self, node: &Element) -> Result<(), String> {
         let mut node = self.with_defaults(node, "")?;
         let attributes = match node.tag.as_str() {
             "motor" => "kp kv",
-            "position" => "kp kv dampratio timeconst",
-            "intvelocity" => "kp kv dampratio actrange actlimited",
+            "position" => "kp kv dampratio timeconst inheritrange",
+            "intvelocity" => "kp kv dampratio actrange actlimited inheritrange",
+            "damper" => "kv",
+            "cylinder" => "timeconst area diameter bias",
             "velocity" => "kv",
             "muscle" => "timeconst tausmooth range force scale lmin lmax vmax fpmax fvmax",
             "adhesion" => "gain",
@@ -3566,19 +3959,43 @@ impl<'a> Compiler<'a> {
                 "resistance motorconst nominal saturation inductance cogging controller thermal lugre input"
             }
             "general" => {
-                "dyntype dynprm gaintype gainprm biastype biasprm actrange actlimited actearly actdim input posrange velrange ffrange"
+                "dyntype dynprm gaintype gainprm biastype biasprm actrange actlimited actearly actdim input inheritrange velrange ffrange"
             }
-            "plugin" => "instance",
+            "plugin" => {
+                "instance plugin dyntype dynprm gaintype gainprm biastype biasprm actrange actlimited actearly actdim input inheritrange velrange ffrange"
+            }
             kind => return Err(format!("Unsupported MJCF actuator <{kind}>")),
         };
+        if node.tag == "plugin" && node.attr("plugin") == Some("mujoco.pid") {
+            let name = self.plugin_instance(&node, "mujoco.pid")?;
+            node.children.clear();
+            node.attrs.insert("instance".into(), name);
+        }
         node.leaf(&format!(
-            "name group joint jointinparent tendon site body refsite cranksite slidersite cranklength gear ctrlrange ctrllimited forcerange forcelimited lengthrange damping armature nsample delay interp user {attributes}"
+            "name group joint jointinparent tendon site body refsite cranksite slidersite cranklength gear ctrlrange ctrllimited forcerange forcelimited actrange lengthrange damping armature nsample delay interp user {attributes}"
         ))?;
         let sampling = node.sampling()?;
         sampling.validate()?;
         let instance = (node.tag == "plugin")
             .then(|| node.required("instance").map(String::from))
             .transpose()?;
+        let plugin_pid = if let Some(name) = &instance {
+            let definition = self
+                .model
+                .plugins
+                .get(name)
+                .ok_or_else(|| format!("Unknown plugin instance {name:?}"))?;
+            if node
+                .attr("plugin")
+                .is_some_and(|kind| kind != definition.kind)
+            {
+                return Err("Actuator plugin kind does not match instance".into());
+            }
+            plugin_pid::Pid::parse(definition)?
+        } else {
+            None
+        };
+        let controller = instance.is_some() && plugin_pid.is_none();
         let site_id = |name: &str| {
             self.model
                 .site_id(name)
@@ -3599,7 +4016,7 @@ impl<'a> Compiler<'a> {
                     .model
                     .joint_id(name)
                     .ok_or_else(|| format!("Unknown actuator joint {name:?}"))?;
-                if instance.is_some() && self.model.joints[id].dofs().len() != 1 {
+                if controller && self.model.joints[id].dofs().len() != 1 {
                     return Err("Plugin actuator requires a scalar joint".into());
                 }
                 ActuatorTransmission::Joint {
@@ -3607,16 +4024,16 @@ impl<'a> Compiler<'a> {
                     parent: node.attr("jointinparent").is_some(),
                 }
             }
-            (None, None, Some(name), None, None, None) if instance.is_none() => {
+            (None, None, Some(name), None, None, None) if !controller => {
                 ActuatorTransmission::Tendon(self.scalar_target("tendon", name)?.index())
             }
-            (None, None, None, Some(site), None, None) if instance.is_none() => {
+            (None, None, None, Some(site), None, None) if !controller => {
                 ActuatorTransmission::Site {
                     site: site_id(site)?,
                     reference: node.attr("refsite").map(site_id).transpose()?,
                 }
             }
-            (None, None, None, None, Some(crank), None) if instance.is_none() => {
+            (None, None, None, None, Some(crank), None) if !controller => {
                 let length = node.number("cranklength", 0.)?;
                 if length <= 0. {
                     return Err("Actuator cranklength must be positive".into());
@@ -3627,7 +4044,7 @@ impl<'a> Compiler<'a> {
                     length,
                 }
             }
-            (None, None, None, None, None, Some(body)) if instance.is_none() => {
+            (None, None, None, None, None, Some(body)) if !controller => {
                 let id = self
                     .model
                     .bodies
@@ -3646,182 +4063,20 @@ impl<'a> Compiler<'a> {
         {
             return Err("Actuator site attributes require the matching transmission".into());
         }
-        let mut gain = [0.; 10];
-        gain[0] = 1.;
-        let mut parameters = gain;
-        let mut gain_kind = GainKind::Fixed;
-        let mut bias_kind = BiasKind::None;
-        let mut bias = [0.; 10];
-        let damping = node.partial_array("damping", [0.; 3])?;
+        if node.tag == "adhesion" && !matches!(transmission, ActuatorTransmission::Body(_)) {
+            return Err("Adhesion actuator requires a body transmission".into());
+        }
         let armature = node.number("armature", 0.)?;
-        let mut motor_force_range = None;
-        let kind = match node.tag.as_str() {
-            "adhesion" => {
-                if !matches!(transmission, ActuatorTransmission::Body(_)) {
-                    return Err("Adhesion actuator requires a body transmission".into());
-                }
-                gain[0] = node.number("gain", 1.)?;
-                None
-            }
-            "position" | "intvelocity" => {
-                gain[0] = node.number("kp", 1.)?;
-                bias_kind = BiasKind::Affine;
-                bias[1] = -gain[0];
-                let damping = node.number("kv", 0.)?;
-                let ratio = node.number("dampratio", 0.)?;
-                if damping < 0.
-                    || ratio < 0.
-                    || node.attr("kv").is_some() && node.attr("dampratio").is_some()
-                {
-                    return Err(
-                        "Position and integrated velocity require a nonnegative kv or dampratio"
-                            .into(),
-                    );
-                }
-                bias[2] = ratio - damping;
-                let timeconst = node.number("timeconst", 0.)?;
-                if timeconst < 0. {
-                    return Err("Actuator timeconst cannot be negative".into());
-                }
-                if node.tag == "intvelocity" {
-                    Some(ActivationKind::Integrator)
-                } else if timeconst > 0. {
-                    parameters[0] = timeconst;
-                    Some(ActivationKind::FilterExact)
-                } else {
-                    None
-                }
-            }
-            "velocity" => {
-                gain[0] = node.number("kv", 1.)?;
-                bias_kind = BiasKind::Affine;
-                bias[2] = -gain[0];
-                None
-            }
-            "muscle" => {
-                let [activation, deactivation] = node.array("timeconst", [0.01, 0.04])?;
-                let smoothing = node.number("tausmooth", 0.)?;
-                if smoothing < 0. {
-                    return Err("Muscle tausmooth cannot be negative".into());
-                }
-                parameters[0] = if activation >= 0. { activation } else { 0.01 };
-                parameters[1] = if deactivation >= 0. {
-                    deactivation
-                } else {
-                    0.04
-                };
-                parameters[2] = smoothing;
-                let range = node.array("range", [0.75, 1.05])?;
-                gain = [0.75, 1.05, -1., 200., 0.5, 1.6, 1.5, 1.3, 1.2, 0.];
-                for (value, authored) in gain.iter_mut().zip(range) {
-                    if authored >= 0. {
-                        *value = authored;
-                    }
-                }
-                for (index, key) in ["force", "scale", "lmin", "lmax", "vmax", "fpmax", "fvmax"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let value = &mut gain[index + 2];
-                    let authored = node.number(key, *value)?;
-                    if authored >= 0. {
-                        *value = authored;
-                    }
-                }
-                gain_kind = GainKind::Muscle;
-                bias_kind = BiasKind::Muscle;
-                bias = gain;
-                Some(ActivationKind::Muscle)
-            }
-            "orientation" => {
-                gain_kind = GainKind::So3;
-                bias_kind = BiasKind::So3;
-                gain[0] = node.number("kp", 1.)?;
-                bias[1] = -gain[0];
-                let damping = node.number("kv", 0.)?;
-                let ratio = node.number("dampratio", 0.)?;
-                if damping < 0.
-                    || ratio < 0.
-                    || node.attr("kv").is_some() && node.attr("dampratio").is_some()
-                {
-                    return Err("Orientation requires a nonnegative kv or dampratio".into());
-                }
-                bias[2] = ratio - damping;
-                None
-            }
-            "pid" => {
-                gain_kind = GainKind::Pid;
-                bias_kind = BiasKind::Affine;
-                gain[0] = node.number("ki", 0.)?;
-                bias[1] = -node.number("kp", 1.)?;
-                let damping = node.number("kv", 0.)?;
-                let ratio = node.number("dampratio", 0.)?;
-                if damping < 0.
-                    || ratio < 0.
-                    || node.attr("kv").is_some() && node.attr("dampratio").is_some()
-                {
-                    return Err("PID requires a nonnegative kv or dampratio".into());
-                }
-                bias[2] = ratio - damping;
-                parameters[0] = if gain[0] != 0. {
-                    node.number("imax", 0.)?
-                } else {
-                    0.
-                };
-                parameters[1] = node.number("slewmax", 0.)?;
-                (gain[0] != 0. || parameters[1] != 0.).then_some(ActivationKind::Pid)
-            }
-            "dcmotor" => {
-                let motor = dcmotor::Parameters::read(
-                    &node,
-                    node.attr("input") == Some("none"),
-                    damping[0],
-                )?;
-                gain = motor.gain;
-                bias = motor.bias;
-                parameters = motor.dynamics;
-                motor_force_range = motor.force_range;
-                gain_kind = GainKind::DcMotor;
-                bias_kind = BiasKind::DcMotor;
-                Some(ActivationKind::DcMotor)
-            }
-            "general" => {
-                gain = node.partial_array("gainprm", gain)?;
-                parameters = node.partial_array("dynprm", parameters)?;
-                gain_kind = match node.attr("gaintype").unwrap_or("fixed") {
-                    "fixed" => GainKind::Fixed,
-                    "affine" => GainKind::Affine,
-                    "muscle" => GainKind::Muscle,
-                    "dcmotor" => GainKind::DcMotor,
-                    "so3" => GainKind::So3,
-                    "pid" => GainKind::Pid,
-                    "user" => GainKind::User,
-                    value => return Err(format!("Unsupported actuator gain {value:?}")),
-                };
-                bias_kind = match node.attr("biastype").unwrap_or("none") {
-                    "none" => BiasKind::None,
-                    "affine" => BiasKind::Affine,
-                    "muscle" => BiasKind::Muscle,
-                    "dcmotor" => BiasKind::DcMotor,
-                    "so3" => BiasKind::So3,
-                    "user" => BiasKind::User,
-                    value => return Err(format!("Unsupported actuator bias {value:?}")),
-                };
-                bias = node.partial_array("biasprm", bias)?;
-                match node.attr("dyntype").unwrap_or("none") {
-                    "none" => None,
-                    "integrator" => Some(ActivationKind::Integrator),
-                    "filter" => Some(ActivationKind::Filter),
-                    "filterexact" => Some(ActivationKind::FilterExact),
-                    "muscle" => Some(ActivationKind::Muscle),
-                    "dcmotor" => Some(ActivationKind::DcMotor),
-                    "pid" => Some(ActivationKind::Pid),
-                    "user" => Some(ActivationKind::User),
-                    value => return Err(format!("Unsupported actuator dynamics {value:?}")),
-                }
-            }
-            _ => None,
-        };
+        let actuator_defaults::Parameters {
+            gain,
+            bias,
+            parameters,
+            gain_kind,
+            bias_kind,
+            kind,
+            damping,
+            motor_force_range,
+        } = actuator_defaults::Parameters::read(&node)?;
         if (damping != [0.; 3] || armature != 0.)
             && transmission.target().is_none()
             && gain_kind != GainKind::So3
@@ -3833,6 +4088,60 @@ impl<'a> Compiler<'a> {
         let mut control_spec = 0;
         let mut control_limits = [None; 4];
         let mut inherited_control_range = false;
+        let mut inherited_activation_range = false;
+        let inherit = node.number("inheritrange", 0.)?;
+        if inherit > 0.
+            && bias_kind == BiasKind::Affine
+            && ((gain_kind == GainKind::Fixed && gain[0] == -bias[1]) || gain_kind == GainKind::Pid)
+        {
+            let key = match kind {
+                None | Some(ActivationKind::FilterExact | ActivationKind::Pid) => {
+                    inherited_control_range = true;
+                    "ctrlrange"
+                }
+                Some(ActivationKind::Integrator) => {
+                    inherited_activation_range = true;
+                    "actrange"
+                }
+                _ => return Err("Unsupported dynamics for inheritrange".into()),
+            };
+            if node.tag != "general"
+                && (node.array(key, [0.; 2])? != [0.; 2]
+                    || node.array("posrange", [0.; 2])? != [0.; 2])
+            {
+                return Err(format!("{key} and inheritrange cannot both be defined"));
+            }
+            // A target may supply servo bounds while its own constraint is disabled.
+            let [low, high] = match transmission {
+                ActuatorTransmission::Joint { id, parent: false }
+                    if matches!(
+                        self.model.joints[id].kind,
+                        JointKind::Slide | JointKind::Hinge
+                    ) =>
+                {
+                    self.model.joints[id].inactive_range
+                }
+                ActuatorTransmission::Tendon(id) => self.model.tendons[id].inactive_range,
+                _ => return Err("inheritrange requires a hinge, slide or tendon".into()),
+            };
+            if low == high {
+                return Err("inheritrange requires a transmission range".into());
+            }
+            let center = (low + high) * 0.5;
+            let radius = (high - low) * 0.5 * inherit;
+            node.attrs.remove("posrange");
+            node.attrs.insert(
+                key.into(),
+                format!("{} {}", center - radius, center + radius),
+            );
+        }
+        let mut inactive_control_ranges = [node.array("ctrlrange", [0.; 2])?; 4];
+        let input = node.attr("input").filter(|value| !value.trim().is_empty());
+        let scalar_input = match input {
+            Some("expmap") => Some("pos"),
+            Some("quat") => Some("vel"),
+            other => other.map(str::trim),
+        };
         let control_count = if gain_kind == GainKind::So3 {
             transmission = match transmission {
                 ActuatorTransmission::Joint { id, parent: false }
@@ -3849,17 +4158,17 @@ impl<'a> Compiler<'a> {
             if bias_kind != BiasKind::So3 || gain[0] != -bias[1] {
                 return Err("Orientation requires matching SO3 gain and bias parameters".into());
             }
-            let (spec, count) = match (node.attr("input").unwrap_or("expmap"), kind) {
-                ("expmap", None | Some(ActivationKind::Integrator)) => (1, 3),
-                ("quat", None) => (2, 4),
+            let (spec, count) = match (scalar_input.unwrap_or("pos"), kind) {
+                ("pos", None | Some(ActivationKind::Integrator)) => (1, 3),
+                ("vel", None) => (2, 4),
                 _ => return Err("Invalid orientation actuator input or dynamics".into()),
             };
             control_spec = spec;
-            control_limits.fill(self.range(&node, "ctrlrange", "ctrllimited", false)?);
+            control_limits.fill(self.range(&node, "ctrlrange", "ctrllimited")?);
             count
         } else if gain_kind == GainKind::Pid {
             let mut previous = 0;
-            for input in node.attr("input").unwrap_or("pos vel").split_whitespace() {
+            for input in input.unwrap_or("pos vel").split_whitespace() {
                 let flag = match input {
                     "pos" => 1,
                     "vel" => 2,
@@ -3886,44 +4195,24 @@ impl<'a> Compiler<'a> {
             if let Some(position) = node.attrs.get("posrange").cloned() {
                 node.attrs.insert("ctrlrange".into(), position);
             }
+            let position_limit = self.range(&node, "ctrlrange", "ctrllimited")?;
             let mut slot = 0;
             for (flag, range) in [(1, "ctrlrange"), (2, "velrange"), (4, "ffrange")] {
                 if control_spec & flag == 0 {
                     continue;
                 }
                 let values = node.array(range, [0.; 2])?;
-                let inherit = if flag == 1 {
-                    node.number("inheritrange", 0.)?
+                inactive_control_ranges[slot] = values;
+                control_limits[slot] = if flag == 1 {
+                    position_limit
                 } else {
-                    0.
-                };
-                control_limits[slot] = if inherit > 0. {
-                    if values != [0.; 2] {
-                        return Err("PID posrange and inheritrange cannot both be defined".into());
-                    }
-                    let [low, high] = transmission
-                        .limit(&self.model)
-                        .ok_or("PID inheritrange requires a transmission range")?;
-                    let center = (low + high) * 0.5;
-                    let radius = (high - low) * 0.5 * inherit;
-                    inherited_control_range = true;
-                    Some([center - radius, center + radius])
-                } else if values == [0.; 2] && node.attr("ctrllimited") != Some("true") {
-                    None
-                } else if flag == 1 {
-                    self.range(&node, range, "ctrllimited", false)?
-                } else if values[0] < values[1] {
-                    Some(values)
-                } else if values == [0.; 2] {
-                    None
-                } else {
-                    return Err(format!("Invalid PID {range}"));
+                    (values[0] < values[1]).then_some(values)
                 };
                 slot += 1;
             }
             slot
         } else if gain_kind == GainKind::DcMotor {
-            let input = node.attr("input").unwrap_or("voltage");
+            let input = input.unwrap_or("voltage");
             if input == "none" {
                 control_spec = 16;
             } else {
@@ -3949,27 +4238,38 @@ impl<'a> Compiler<'a> {
             {
                 return Err("Invalid DC motor parameters or inputs".into());
             }
-            control_limits.fill(self.range(&node, "ctrlrange", "ctrllimited", false)?);
+            control_limits.fill(self.range(&node, "ctrlrange", "ctrllimited")?);
             (control_spec & 15).count_ones() as usize
         } else {
             if matches!(kind, Some(ActivationKind::Pid | ActivationKind::DcMotor))
                 || matches!(bias_kind, BiasKind::DcMotor | BiasKind::So3)
-                || node.attr("input").is_some()
+                || (input.is_some() && !matches!(gain_kind, GainKind::Fixed | GainKind::Affine))
             {
                 return Err("Unsupported actuator input signature or PID dynamics".into());
             }
-            control_limits[0] = if node.tag == "adhesion" {
+            control_limits[0] = if matches!(node.tag.as_str(), "adhesion" | "damper") {
                 let [lower, upper] = node.array("ctrlrange", [0.; 2])?;
                 if lower < 0. || lower >= upper {
-                    return Err("Adhesion requires a nonnegative increasing ctrlrange".into());
+                    return Err(format!(
+                        "{} requires a nonnegative increasing ctrlrange",
+                        node.tag
+                    ));
                 }
                 Some([lower, upper])
             } else {
-                self.range(&node, "ctrlrange", "ctrllimited", false)?
+                self.range(&node, "ctrlrange", "ctrllimited")?
             };
             control_spec = match node.tag.as_str() {
                 "position" => 1,
                 "velocity" | "intvelocity" => 2,
+                "cylinder" => 32,
+                "general" | "plugin" => match scalar_input {
+                    None => 0,
+                    Some("pos") => 1,
+                    Some("vel") => 2,
+                    Some("pressure") => 32,
+                    Some(input) => return Err(format!("Invalid scalar actuator input {input:?}")),
+                },
                 _ => 0,
             };
             1
@@ -3994,32 +4294,49 @@ impl<'a> Compiler<'a> {
             .unwrap_or("-1")
             .parse::<i32>()
             .map_err(|_| "Invalid actuator actdim")?;
-        let range = if node.tag == "intvelocity" {
-            let [low, high] = node.array("actrange", [0.; 2])?;
-            if !self.autolimits && [low, high] != [0.; 2] {
-                return Err("<intvelocity> actrange requires autolimits".into());
+        let inactive_activation_range = node.array("actrange", [0.; 2])?;
+        // Shortcut conversion retains the range and assigns its own limit mode.
+        match node.tag.as_str() {
+            "dcmotor" => {
+                node.attrs.insert("actlimited".into(), "false".into());
             }
-            (low < high).then_some([low, high])
-        } else if node.array("actrange", [0.; 2])? == [0.; 2]
-            && node.attr("actlimited").unwrap_or("auto") == "auto"
+            "general" | "plugin" => {}
+            _ => {
+                node.attrs.remove("actlimited");
+            }
+        }
+        let range = if gain_kind == GainKind::So3
+            && kind == Some(ActivationKind::Integrator)
+            && inactive_activation_range == [0.; 2]
+            && node.attr("actlimited") == Some("true")
         {
             None
         } else {
-            self.range(&node, "actrange", "actlimited", false)?
+            self.range(&node, "actrange", "actlimited")?
         };
-        let activation_count = kind.map_or(0, |kind| {
-            if gain_kind == GainKind::So3 {
-                3
-            } else if kind == ActivationKind::User && actdim >= 0 {
-                actdim as usize
-            } else {
-                Activation::state_count(kind, &parameters, &gain)
-            }
-        });
-        if (actdim >= 0 && actdim != activation_count as i32)
-            || (kind.is_some() && kind != Some(ActivationKind::DcMotor) && activation_count == 0)
+        let activation_count = if let Some(pid) = plugin_pid {
+            pid.activation_count(kind)?
+        } else {
+            kind.map_or(0, |kind| {
+                if gain_kind == GainKind::So3 {
+                    3
+                } else if kind == ActivationKind::User && actdim >= 0 {
+                    actdim as usize
+                } else {
+                    Activation::state_count(kind, &parameters, &gain)
+                }
+            })
+        };
+        let kind = kind.or_else(|| (activation_count > 0).then_some(ActivationKind::Plugin));
+        let allows_empty_activation = kind == Some(ActivationKind::DcMotor)
+            || plugin_pid.is_some() && kind.is_some_and(plugin_pid::Pid::shares_target_slot);
+        // Upstream derives these activation blocks before validating their dimensions.
+        let inferred_actdim = actdim == 0
+            && (kind == Some(ActivationKind::Pid)
+                || (gain_kind == GainKind::So3 && kind == Some(ActivationKind::Integrator)));
+        if (actdim >= 0 && !inferred_actdim && actdim != activation_count as i32)
+            || (kind.is_some() && !allows_empty_activation && activation_count == 0)
             || (kind.is_none() && range.is_some())
-            || (kind == Some(ActivationKind::DcMotor) && range.is_some())
         {
             return Err("Invalid actuator activation dimensions or range".into());
         }
@@ -4047,12 +4364,13 @@ impl<'a> Compiler<'a> {
         let force_range = if node.tag == "dcmotor" && node.attr("saturation").is_some() {
             motor_force_range
         } else {
-            self.range(&node, "forcerange", "forcelimited", true)?
+            self.range(&node, "forcerange", "forcelimited")?
         };
         if gain_kind == GainKind::So3 && force_range.is_some_and(|[min, _]| min != 0.) {
             return Err("Orientation force range must start at zero".into());
         }
         let mut actuator = Actuator {
+            plugin_pid,
             output_start: self.model.output_count(),
             name: node.name(),
             group: node
@@ -4066,6 +4384,9 @@ impl<'a> Compiler<'a> {
             control_start,
             control_spec,
             control_limits,
+            inactive_control_ranges,
+            inactive_activation_range,
+            inactive_force_range: node.array("forcerange", [0.; 2])?,
             sampling,
             force_range,
             activation,
@@ -4079,7 +4400,11 @@ impl<'a> Compiler<'a> {
             reference_acceleration: None,
             instance,
         };
-        self.scale_actuator(&mut actuator, inherited_control_range)?;
+        self.scale_actuator(
+            &mut actuator,
+            inherited_control_range,
+            inherited_activation_range,
+        )?;
         if let Some(target) = node.keyframe_target {
             self.keyframe_targets.insert(
                 target,
@@ -4095,6 +4420,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         actuator: &mut Actuator,
         inherited_control_range: bool,
+        inherited_activation_range: bool,
     ) -> Result<(), String> {
         let has_linear_gear = actuator.gear[..3] != [0.; 3];
         let (scale, linear, coordinate, scale_rotational_gear) = match actuator.transmission {
@@ -4183,6 +4509,7 @@ impl<'a> Compiler<'a> {
                 .iter_mut()
                 .for_each(|gear| *gear *= scale.length);
         }
+        actuator.inactive_force_range = actuator.inactive_force_range.map(|v| v * force);
         actuator.force_range = actuator.force_range.map(|range| range.map(|v| v * force));
         for (order, damping) in actuator.damping.iter_mut().enumerate() {
             *damping *= scale.force(force_power - (order as i32 + 1) * linear);
@@ -4206,19 +4533,31 @@ impl<'a> Compiler<'a> {
         let mut activation_factor = 1.;
         match actuator.gain_kind {
             GainKind::Fixed | GainKind::Affine => {
-                let tracks_coordinate = matches!(actuator.control_spec, 1 | 2);
-                let input_power = if tracks_coordinate { linear } else { 0 };
-                actuator.gain[0] *= scale.force(force_power - input_power);
+                // Pressure has dimensions mass / length / time². Geometry-only
+                // scaling changes coordinate inputs but leaves pressure unchanged.
+                let (input_scale, gain_scale) = match actuator.control_spec {
+                    1 | 2 => (coordinate, spring),
+                    32 => (
+                        scale.force(-1),
+                        scale.force(force_power + 1) / scale.force(0),
+                    ),
+                    _ => (1., force),
+                };
+                actuator.gain[0] *= gain_scale;
                 if actuator.gain_kind == GainKind::Affine {
-                    let factor = scale.force(force_power - input_power - linear);
+                    let factor = gain_scale * scale.force(-linear) / scale.force(0);
                     actuator.gain[1] *= factor;
                     actuator.gain[2] *= factor;
                 }
-                if tracks_coordinate && coordinate != 1. {
-                    let limit = &mut actuator.control_limits[0];
-                    *limit = limit.map(|range| range.map(|v| v * coordinate));
+                if input_scale != 1. {
+                    if !inherited_control_range {
+                        actuator.inactive_control_ranges[0] =
+                            actuator.inactive_control_ranges[0].map(|v| v * input_scale);
+                        let limit = &mut actuator.control_limits[0];
+                        *limit = limit.map(|range| range.map(|v| v * input_scale));
+                    }
                     self.actuator_input_scales
-                        .insert(actuator.control_start, coordinate);
+                        .insert(actuator.control_start, input_scale);
                     if let Some(activation) = &actuator.activation
                         && matches!(
                             activation.kind,
@@ -4227,7 +4566,7 @@ impl<'a> Compiler<'a> {
                                 | ActivationKind::FilterExact
                         )
                     {
-                        activation_factor = coordinate;
+                        activation_factor = input_scale;
                     }
                 }
             }
@@ -4293,6 +4632,8 @@ impl<'a> Compiler<'a> {
                 } else {
                     1.
                 };
+                actuator.inactive_control_ranges[slot] =
+                    actuator.inactive_control_ranges[slot].map(|v| v * limit_factor);
                 let limit = &mut actuator.control_limits[slot];
                 *limit = limit.map(|range| range.map(|v| v * limit_factor));
             }
@@ -4300,9 +4641,14 @@ impl<'a> Compiler<'a> {
         if activation_factor != 1.
             && let Some(activation) = &mut actuator.activation
         {
-            activation.range = activation
-                .range
-                .map(|range| range.map(|v| v * activation_factor));
+            if !inherited_activation_range {
+                actuator.inactive_activation_range = actuator
+                    .inactive_activation_range
+                    .map(|v| v * activation_factor);
+                activation.range = activation
+                    .range
+                    .map(|range| range.map(|v| v * activation_factor));
+            }
             for index in activation.index..activation.index + activation.count {
                 self.actuator_state_scales.insert(index, activation_factor);
             }
@@ -4606,7 +4952,11 @@ impl<'a> Compiler<'a> {
             let kind = SensorKind::from_tag(&node.tag)
                 .ok_or_else(|| format!("Unsupported sensor <{}>", node.tag))?;
             let meta = kind.metadata();
-            let general = "name cutoff noise user nsample interval delay interp";
+            let general = if kind == SensorKind::Tactile {
+                "name cutoff user nsample interval delay interp"
+            } else {
+                "name cutoff noise user nsample interval delay interp"
+            };
             let attributes = match meta.target {
                 Target::Single(_, attribute) => format!("{general} {attribute}"),
                 Target::Pair((_, object), (_, reference)) => {
@@ -4626,7 +4976,20 @@ impl<'a> Compiler<'a> {
                     "name cutoff noise user objtype objname dim needstage datatype".into()
                 }
             };
-            node.leaf(&attributes)?;
+            let touch_grid = if kind == SensorKind::TouchGrid {
+                node.check("name cutoff user objtype objname reftype refname plugin instance")?;
+                if node.required("objtype")? != "site" {
+                    return Err("Touch grid requires a site".into());
+                }
+                let name = self.plugin_instance(node, touch_grid::KIND)?;
+                Some(touch_grid::TouchGrid::parse(
+                    &name,
+                    &self.model.plugins[&name],
+                )?)
+            } else {
+                node.leaf(&attributes)?;
+                None
+            };
             let sampling = node.sampling()?;
             let object = |kind, name: &str| -> Result<Object, String> {
                 use ObjectType::*;
@@ -4760,7 +5123,9 @@ impl<'a> Compiler<'a> {
                     .site_scale(target.id)
                     .force(if kind == SensorKind::Torque { 2 } else { 1 });
             }
-            let (dimension, user_spec) = if kind == SensorKind::User {
+            let (dimension, user_spec) = if let Some(grid) = &touch_grid {
+                (grid.dimension(), None)
+            } else if kind == SensorKind::User {
                 let dimension = node
                     .required("dim")?
                     .parse::<i32>()
@@ -4789,6 +5154,7 @@ impl<'a> Compiler<'a> {
                 (dimension, None)
             };
             let sensor = Sensor {
+                touch_grid,
                 name,
                 kind,
                 object: target,
@@ -4932,8 +5298,14 @@ fn key_plastic(key: &Element, default: &[f64]) -> Result<(Vec<f64>, usize), Stri
 
 fn normalize_key_mocap(quaternions: &mut [f64]) {
     for quat in quaternions.chunks_exact_mut(4) {
-        let norm = quat.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-15 {
+        let norm_squared = quat.iter().map(|x| x * x).sum::<f64>();
+        // Keyframe mocap and plastic rotations use the compiler's vector
+        // normalization, which leaves near-zero and near-unit values intact.
+        if norm_squared < 1e-14 {
+            continue;
+        }
+        let norm = norm_squared.sqrt();
+        if (norm - 1.).abs() > 1e-14 {
             quat.iter_mut().for_each(|x| *x /= norm);
         }
     }
@@ -5049,23 +5421,84 @@ fn combine_inertia(parts: &[Inertia]) -> Inertia {
     if let [only] = parts {
         return only.clone();
     }
-    let mass = parts.iter().map(|part| part.mass).sum::<f64>();
+    let mut mass = 0.;
+    let mut center = [0.; 3];
+    for part in parts {
+        mass += part.mass;
+        center[0] += part.mass * part.center.x;
+        center[1] += part.mass * part.center.y;
+        center[2] += part.mass * part.center.z;
+    }
     if mass == 0. {
         return Inertia::default();
     }
-    let center = parts
-        .iter()
-        .map(|part| part.center * part.mass)
-        .sum::<Vec3>()
-        / mass;
-    let tensor = parts
-        .iter()
-        .map(|part| {
-            let delta = part.center - center;
-            part.tensor
-                + part.mass
-                    * (Matrix3::identity() * delta.norm_squared() - delta * delta.transpose())
-        })
-        .sum();
+    for coordinate in &mut center {
+        *coordinate /= mass;
+    }
+    let center = Vec3::from(center);
+    let mut total = [0.; 6];
+    for part in parts {
+        let local = if let Some(diagonal) = part.local_diagonal {
+            let q = part.rotation.quaternion();
+            let (w, x, y, z) = (q.w, q.i, q.j, q.k);
+            let (q00, q01, q02, q03) = (w * w, w * x, w * y, w * z);
+            let (q11, q12, q13) = (x * x, x * y, x * z);
+            let (q22, q23, q33) = (y * y, y * z, z * z);
+            let rotation = [
+                q00 + q11 - q22 - q33,
+                2. * (q12 - q03),
+                2. * (q13 + q02),
+                2. * (q12 + q03),
+                q00 - q11 + q22 - q33,
+                2. * (q23 - q01),
+                2. * (q13 - q02),
+                2. * (q23 + q01),
+                q00 - q11 - q22 + q33,
+            ];
+            let tmp = [
+                rotation[0] * diagonal.x,
+                rotation[3] * diagonal.x,
+                rotation[6] * diagonal.x,
+                rotation[1] * diagonal.y,
+                rotation[4] * diagonal.y,
+                rotation[7] * diagonal.y,
+                rotation[2] * diagonal.z,
+                rotation[5] * diagonal.z,
+                rotation[8] * diagonal.z,
+            ];
+            [
+                rotation[0] * tmp[0] + rotation[1] * tmp[3] + rotation[2] * tmp[6],
+                rotation[3] * tmp[1] + rotation[4] * tmp[4] + rotation[5] * tmp[7],
+                rotation[6] * tmp[2] + rotation[7] * tmp[5] + rotation[8] * tmp[8],
+                rotation[0] * tmp[1] + rotation[1] * tmp[4] + rotation[2] * tmp[7],
+                rotation[0] * tmp[2] + rotation[1] * tmp[5] + rotation[2] * tmp[8],
+                rotation[3] * tmp[2] + rotation[4] * tmp[5] + rotation[5] * tmp[8],
+            ]
+        } else {
+            [
+                part.tensor[(0, 0)],
+                part.tensor[(1, 1)],
+                part.tensor[(2, 2)],
+                part.tensor[(0, 1)],
+                part.tensor[(0, 2)],
+                part.tensor[(1, 2)],
+            ]
+        };
+        let delta = part.center - center;
+        let correction = [
+            part.mass * (delta.y * delta.y + delta.z * delta.z),
+            part.mass * (delta.x * delta.x + delta.z * delta.z),
+            part.mass * (delta.x * delta.x + delta.y * delta.y),
+            -part.mass * delta.x * delta.y,
+            -part.mass * delta.x * delta.z,
+            -part.mass * delta.y * delta.z,
+        ];
+        for index in 0..6 {
+            total[index] = total[index] + local[index] + correction[index];
+        }
+    }
+    let tensor = Matrix3::new(
+        total[0], total[3], total[4], total[3], total[1], total[5], total[4], total[5], total[2],
+    );
     Inertia::from_tensor(mass, center, tensor)
 }

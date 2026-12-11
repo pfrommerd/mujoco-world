@@ -1,0 +1,16 @@
+<mujoco model="multi-input actuators">
+  <worldbody>
+    <body pos="-1 0 0">
+      <joint name="slide" type="slide" axis="1 0 0"/>
+      <geom size=".1" mass="1"/>
+    </body>
+    <body pos="1 0 0">
+      <joint name="ball" type="ball"/>
+      <geom type="ellipsoid" size=".1 .12 .15" mass="1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <pid joint="slide" input="pos vel ff" kp="4" kv="1" ki=".1" ffrange="-.05 .05"/>
+    <orientation joint="ball" input="quat" kp="1" kv=".1"/>
+  </actuator>
+</mujoco>

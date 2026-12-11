@@ -153,6 +153,7 @@ impl Data {
             } else {
                 Vector4::zeros()
             };
+            let mut damping_weight = Vector4::zeros();
             if damping != 0. {
                 let mut rate = Vector4::zeros();
                 for (i, &vertex) in vertices.iter().enumerate() {
@@ -161,7 +162,8 @@ impl Data {
                         self.flex_vertex_velocity(model, flex, vertex, point, &self.qvel);
                     rate += terms.jacobian[i] * velocity;
                 }
-                weight += damping * terms.damping * rate;
+                damping_weight = damping * terms.damping * rate;
+                weight += damping_weight;
             }
             for (i, &vertex) in vertices.iter().enumerate() {
                 self.add_flex_vertex_force(
@@ -169,6 +171,7 @@ impl Data {
                     flex,
                     vertex,
                     -terms.jacobian[i].transpose() * weight,
+                    -terms.jacobian[i].transpose() * damping_weight,
                 );
             }
         }
@@ -255,16 +258,53 @@ impl Bend<2> {
 }
 
 pub(super) fn binormal([a, b, c]: [Vec3; 3]) -> Option<(Vec3, [Matrix3<f64>; 3])> {
-    let [left, right] = [b - a, c - b];
-    let [l0, l1] = [left.norm(), right.norm()];
-    let denominator = l0 * l1 + left.dot(&right);
+    let e0 = b - a;
+    let e1 = c - b;
+    let norm3 = |vector: &Vec3| {
+        ((vector[0] * vector[0] + vector[1] * vector[1]) + vector[2] * vector[2]).sqrt()
+    };
+    let [l0, l1] = [norm3(&e0), norm3(&e1)];
+    let dot = (e0[0] * e1[0] + e0[1] * e1[1]) + e0[2] * e1[2];
+    let denominator = l0 * l1 + dot;
     if l0.min(l1).min(denominator) < MIN_LENGTH {
         return None;
     }
-    let bend = 2. * left.cross(&right) / denominator;
-    let dl =
-        (-2. * right.cross_matrix() - bend * ((l1 / l0) * left + right).transpose()) / denominator;
-    let dr =
-        (2. * left.cross_matrix() - bend * ((l0 / l1) * right + left).transpose()) / denominator;
-    Some((bend, [-dl, dl - dr, dr]))
+    // Keep mj_rodHinge's scalar operation order: scale the cross product by
+    // 2/denom, then form the denominator gradients before differentiating kb.
+    let cross = Vec3::new(
+        e0.y * e1.z - e0.z * e1.y,
+        e0.z * e1.x - e0.x * e1.z,
+        e0.x * e1.y - e0.y * e1.x,
+    );
+    let scale = 2. / denominator;
+    let bend = cross * scale;
+    let g0 = (l1 / l0) * e0 + e1;
+    let g1 = (l0 / l1) * e1 + e0;
+    let mut a0 = Matrix3::zeros();
+    let mut a1 = Matrix3::zeros();
+    for row in 0..3 {
+        for column in 0..3 {
+            let cross0 = match (row, column) {
+                (0, 1) => e1.z,
+                (0, 2) => -e1.y,
+                (1, 0) => -e1.z,
+                (1, 2) => e1.x,
+                (2, 0) => e1.y,
+                (2, 1) => -e1.x,
+                _ => 0.,
+            };
+            let cross1 = match (row, column) {
+                (0, 1) => -e0.z,
+                (0, 2) => e0.y,
+                (1, 0) => e0.z,
+                (1, 2) => -e0.x,
+                (2, 0) => -e0.y,
+                (2, 1) => e0.x,
+                _ => 0.,
+            };
+            a0[(row, column)] = (2. * cross0 - bend[row] * g0[column]) / denominator;
+            a1[(row, column)] = (2. * cross1 - bend[row] * g1[column]) / denominator;
+        }
+    }
+    Some((bend, [-a0, a0 - a1, a1]))
 }

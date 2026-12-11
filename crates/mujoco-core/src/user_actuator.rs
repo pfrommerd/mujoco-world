@@ -118,6 +118,84 @@ mod tests {
     }
 
     #[test]
+    fn direct_actuation_only_invokes_actuator_callbacks() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let model = Model::from_xml(&XML.replace("INTEGRATOR", "Euler"), &Assets::new()).unwrap();
+        let mut data = model.make_data().unwrap();
+        data.forward().unwrap();
+        data.ctrl_mut().copy_from_slice(&[0.24, -0.6]);
+        data.set_state(State::Activation, &[0.4, 0.3, 0.2]).unwrap();
+        let mut full = data.try_clone().unwrap();
+        full.set_user_actuator_callback(controller);
+        full.forward().unwrap();
+        let initial = data.state(crate::StateMask::INTEGRATION);
+        let smooth = data.qfrc_smooth().to_vec();
+        data.set_control_callback(|_, _| panic!("unexpected control"));
+        data.set_user_sensor_callback(|_, _| panic!("unexpected sensor"));
+        data.set_user_actuator_callback(controller);
+        data.fwd_actuation().unwrap();
+        assert_eq!(data.act_dot(), full.act_dot());
+        assert_eq!(data.actuator_force(), full.actuator_force());
+        assert_eq!(data.qfrc_actuator(), full.qfrc_actuator());
+        assert_eq!(data.qfrc_smooth(), smooth);
+        data.set_user_actuator_callback(|_, _| panic!("unexpected reevaluation"));
+        data.fwd_acceleration().unwrap();
+        data.fwd_constraint().unwrap();
+        assert_eq!(data.qacc(), full.qacc());
+        assert_eq!(data.state(crate::StateMask::INTEGRATION), initial);
+    }
+
+    #[test]
+    fn staged_contact_solve_matches_forward_and_preserves_split_step() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        for integrator in ["Euler", "implicitfast", "discrete"] {
+            let xml = format!(
+                r#"<mujoco><option integrator="{integrator}" tolerance="1e-12"/>
+              <worldbody><geom type="plane" size="1 1 .1"/>
+                <body pos="0 0 .09"><joint type="slide" name="z" damping=".1"/>
+                <geom size=".1" mass="1"/></body></worldbody>
+              <actuator><motor joint="z"/></actuator></mujoco>"#
+            );
+            let model = Model::from_xml(&xml, &Assets::new()).unwrap();
+            let mut data = model.make_data().unwrap();
+            // step1 leaves the discrete effective metric unfactored until step2.
+            let split = integrator != "discrete";
+            if split {
+                data.step1().unwrap();
+            } else {
+                data.forward().unwrap();
+            }
+            for force in [1., -2.] {
+                data.ctrl_mut()[0] = force;
+                data.qfrc_applied_mut()[0] = force * 0.5;
+                let mut full = model.make_data().unwrap();
+                full.ctrl_mut()[0] = force;
+                full.qfrc_applied_mut()[0] = force * 0.5;
+                full.forward().unwrap();
+                let old = data.qacc().to_vec();
+                data.fwd_actuation().unwrap();
+                data.fwd_acceleration().unwrap();
+                assert_eq!(data.qacc(), old);
+                assert_eq!(data.qfrc_smooth(), full.qfrc_smooth());
+                assert_eq!(data.qacc_smooth(), full.qacc_smooth());
+                data.fwd_constraint().unwrap();
+                assert!(!data.efc_force().is_empty());
+                assert_eq!(data.efc_force(), full.efc_force(), "{integrator}");
+                assert_eq!(data.qacc(), full.qacc());
+                assert_eq!(data.time(), 0.);
+            }
+            if split {
+                data.step2().unwrap();
+                assert_eq!(data.time(), model.timestep());
+            }
+        }
+    }
+
+    #[test]
     fn public_actuator_callback_is_local_and_survives_reset() {
         if cfg!(not(feature = "rust-engine")) && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
             return;

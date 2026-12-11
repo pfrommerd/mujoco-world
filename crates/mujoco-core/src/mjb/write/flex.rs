@@ -29,7 +29,7 @@ pub(super) fn write(image: &mut Image, model: &Model) -> Result<(), String> {
             .iter()
             .map(|&(body, offset)| poses[body].transform_point(&offset.into()).coords)
             .collect::<Vec<_>>();
-        bvh_nodes += bvh::write_flex(image, flex, &positions, bvh_nodes);
+        bvh_nodes += bvh::write_flex(image, &flex.collision_bvh, bvh_nodes);
         let (min, max) = positions
             .iter()
             .fold((positions[0], positions[0]), |(min, max), position| {
@@ -42,9 +42,14 @@ pub(super) fn write(image: &mut Image, model: &Model) -> Result<(), String> {
         let elasticity = &flex.elasticity;
         let grid = flex.grid.as_ref();
         let has_grid_bending = grid.is_some_and(|grid| !grid.bending.is_empty());
+        let grid_flaps = (info.dimension == 2 && has_grid_bending)
+            .then(|| source.edge_flaps(&flex.elements, info.edges.len()));
+        // Native allocates a continuum stiffness record for bending-only
+        // non-interpolated shells, even though their stretch coefficients are zero.
         let has_stiffness = grid.is_some_and(|grid| grid.has_stretch() || grid.strain)
             || elasticity.stretch.is_some()
-            || elasticity.shell_thickness > 0.;
+            || elasticity.shell_thickness > 0.
+            || (grid.is_none() && info.dimension == 2 && !elasticity.bending.is_empty());
         let has_jacobian = grid.is_none()
             && (has_equality
                 || flex.stiffness != 0.
@@ -256,7 +261,9 @@ pub(super) fn write(image: &mut Image, model: &Model) -> Result<(), String> {
                 (edge.rest_length, edge.inverse_weight)
             };
             image.integers("flex_edge", &endpoints.map(|vertex| vertex as i32));
-            let mut opposite = [-1; 2];
+            let mut opposite = grid_flaps
+                .as_ref()
+                .map_or([-1; 2], |flaps| flaps[edge].map(|vertex| vertex.map_or(-1, |id| id as i32)));
             if let Some(hinge) = elasticity.bending.get(edge) {
                 opposite = hinge
                     .opposite

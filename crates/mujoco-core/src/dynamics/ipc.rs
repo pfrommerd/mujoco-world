@@ -1,6 +1,6 @@
 //! Discrete IPC integration over the effective inertia and published contact rows.
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parry3d_f64::{
@@ -11,8 +11,8 @@ use parry3d_f64::{
 use crate::{SensorStage, collision::Ellipsoid, user_sensor::UserSensorCallback};
 
 use super::{
-    Constraint, ConstraintKind, Data, JointKind, Model, Pose, Shape, Vec3,
-    dual::read_primal_forces, integrate_positions,
+    Constraint, ConstraintKind, Data, JointKind, Model, Pose, Shape, Solver, Vec3,
+    dual::read_primal_forces, integrate_positions, mujoco_dot,
 };
 
 mod flex_contact;
@@ -22,6 +22,7 @@ const BAND: f64 = 0.003;
 const STANDOFF: f64 = 0.001;
 const STIFFNESS_PER_MASS: f64 = 5e7;
 
+#[derive(Clone)]
 pub(super) struct IpcState {
     pub(super) smooth_acceleration: Vec<f64>,
     multiplier: Vec<f64>,
@@ -36,6 +37,28 @@ impl IpcState {
             multiplier: vec![0.; count],
             age: vec![0; count],
         }
+    }
+}
+
+impl Data {
+    #[cfg(test)]
+    pub(crate) fn ipc_trace_state(&self) -> (Vec<f64>, Vec<i32>) {
+        self.ipc.as_ref().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |ipc| (ipc.multiplier.clone(), ipc.age.clone()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ipc_trace_state(&mut self, multiplier: &[f64], age: &[i32]) {
+        let Some(ipc) = self.ipc.as_mut() else {
+            assert!(multiplier.is_empty() && age.is_empty());
+            return;
+        };
+        assert_eq!(ipc.multiplier.len(), multiplier.len());
+        assert_eq!(ipc.age.len(), age.len());
+        ipc.multiplier.copy_from_slice(multiplier);
+        ipc.age.copy_from_slice(age);
     }
 }
 
@@ -71,13 +94,44 @@ struct Vertex {
     free: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ContactKey {
     Surface(usize, usize),
     VertexTriangle([usize; 4]),
     EdgeEdge([usize; 4]),
     CornerTriangle(usize, usize, [usize; 3]),
     StaticEdgeEdge(usize, usize, [usize; 2]),
+}
+
+impl ContactKey {
+    fn canonical(self) -> Self {
+        match self {
+            Self::Surface(geom, vertex) => Self::Surface(geom, vertex),
+            Self::VertexTriangle([vertex, a, b, c]) => {
+                let mut triangle = [a, b, c];
+                triangle.sort_unstable();
+                Self::VertexTriangle([vertex, triangle[0], triangle[1], triangle[2]])
+            }
+            Self::EdgeEdge([a, b, c, d]) => {
+                let mut first = [a, b];
+                let mut second = [c, d];
+                first.sort_unstable();
+                second.sort_unstable();
+                if second < first {
+                    std::mem::swap(&mut first, &mut second);
+                }
+                Self::EdgeEdge([first[0], first[1], second[0], second[1]])
+            }
+            Self::CornerTriangle(geom, corner, mut triangle) => {
+                triangle.sort_unstable();
+                Self::CornerTriangle(geom, corner, triangle)
+            }
+            Self::StaticEdgeEdge(geom, edge, mut flex_edge) => {
+                flex_edge.sort_unstable();
+                Self::StaticEdgeEdge(geom, edge, flex_edge)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,7 +240,11 @@ impl ContactPair {
         } else {
             (-self.age - 6).max(0)
         };
-        self.stiffness * 0.9_f64.powi(quiet)
+        let mut coefficient = self.stiffness;
+        for _ in 0..quiet {
+            coefficient *= 0.9;
+        }
+        coefficient
     }
 
     fn residual(&self, displacement: &[Vec3]) -> f64 {
@@ -238,7 +296,11 @@ impl ContactPair {
         }
     }
 
-    fn near_sweep(&self, vertices: &[Vertex], from: &[Vec3], to: &[Vec3]) -> bool {
+    fn near_sweep(&self, vertices: &[Vertex], from: &[Vec3], to: &[Vec3], _initial: bool) -> bool {
+        // MuJoCo uses a wider threshold while querying BVHs, then filters each
+        // pair against its per-contact band here. `band` is already capped by
+        // the thinnest participating flex radius; multiplying it by three
+        // here admits candidates that the native narrow filter rejects.
         let points = self.vertices.map(|id| vertices[id].point + from[id]);
         let gap = self.sample(points, false).0;
         if self.count == self.split {
@@ -265,7 +327,6 @@ impl ContactPair {
         let points = self.vertices.map(|id| vertices[id].point + from[id]);
         let movement = self.vertices.map(|id| to[id] - from[id]);
         let gap = self.sample(points, true).0;
-        let (first, second) = movement[..self.count].split_at(self.split);
         let same_flex = self.geometry.is_none()
             && vertices[self.vertices[0]].flex == vertices[self.vertices[self.split]].flex;
         let mean = if same_flex {
@@ -273,12 +334,16 @@ impl ContactPair {
         } else {
             Vec3::zeros()
         };
-        let max_travel = |side: &[Vec3]| {
-            side.iter()
-                .map(|motion| (motion - mean).norm())
-                .fold(0., f64::max)
-        };
-        let bound = max_travel(first) + max_travel(second);
+        let motion: Vec<_> = movement[..self.count]
+            .iter()
+            .map(|motion| motion - mean)
+            .collect();
+        // MuJoCo's CCD uses one maximum travel bound for a vertex/geom,
+        // corner/triangle, or geom-edge/flex-edge pair. Only the two
+        // flex-flex pair types have two independently moving sides whose
+        // bounds are added. Static feature pairs still have two geometric
+        // sides, but only one side moves.
+        let bound = ccd_travel_bound(&motion, self.split);
         if gap <= 0. || bound <= (0.8 * gap).max(1e-12) {
             return (gap, None);
         }
@@ -296,6 +361,85 @@ impl ContactPair {
             }
         }
         (gap, Some(time))
+    }
+}
+
+fn ccd_travel_bound(movement: &[Vec3], split: usize) -> f64 {
+    let max_travel = |side: &[Vec3]| side.iter().map(Vec3::norm).fold(0., f64::max);
+    if movement.len() == 4 {
+        max_travel(&movement[..split]) + max_travel(&movement[split..])
+    } else {
+        max_travel(movement)
+    }
+}
+
+#[cfg(test)]
+fn ipc_candidate_threshold(initial: bool, static_geometry: bool, pair_band: f64) -> f64 {
+    if static_geometry {
+        if initial { BAND } else { 3. * BAND }
+    } else {
+        // MuJoCo narrows the flex-flex detection margin to the thinnest
+        // participating flex radius, including on the initial candidate pass.
+        3. * pair_band
+    }
+}
+
+#[cfg(test)]
+mod ccd_bound_tests {
+    use super::{BAND, ContactKey, Vec3, ccd_travel_bound, ipc_candidate_threshold};
+
+    #[test]
+    fn candidate_threshold_matches_upstream_initial_and_iterative_sweeps() {
+        assert_eq!(ipc_candidate_threshold(true, true, 0.001), BAND);
+        assert_eq!(ipc_candidate_threshold(true, false, BAND), 3. * BAND);
+        assert_eq!(ipc_candidate_threshold(false, true, 0.001), 3. * BAND);
+        assert_eq!(ipc_candidate_threshold(false, false, BAND), 3. * BAND);
+        assert_eq!(ipc_candidate_threshold(true, false, 0.0002), 3. * 0.0002);
+        assert_eq!(ipc_candidate_threshold(false, false, 0.0002), 3. * 0.0002);
+    }
+
+    #[test]
+    fn contact_identity_uses_upstream_role_aware_canonicalization() {
+        assert_eq!(
+            ContactKey::VertexTriangle([8, 5, 3, 7]).canonical(),
+            ContactKey::VertexTriangle([8, 3, 5, 7]).canonical()
+        );
+        assert_eq!(
+            ContactKey::EdgeEdge([9, 4, 2, 6]).canonical(),
+            ContactKey::EdgeEdge([6, 2, 4, 9]).canonical()
+        );
+        assert_eq!(
+            ContactKey::CornerTriangle(1, 4, [9, 2, 6]).canonical(),
+            ContactKey::CornerTriangle(1, 4, [6, 9, 2]).canonical()
+        );
+        assert_ne!(
+            ContactKey::VertexTriangle([8, 5, 3, 7]).canonical(),
+            ContactKey::VertexTriangle([5, 8, 3, 7]).canonical()
+        );
+    }
+
+    #[test]
+    fn static_feature_pairs_use_one_moving_side_bound() {
+        let corner_triangle = [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 2., 0.),
+            Vec3::new(0., 0., 3.),
+        ];
+        assert_eq!(ccd_travel_bound(&corner_triangle, 3), 3.);
+
+        let static_edge_edge = [Vec3::new(1., 0., 0.), Vec3::new(0., 2., 0.)];
+        assert_eq!(ccd_travel_bound(&static_edge_edge, 2), 2.);
+    }
+
+    #[test]
+    fn flex_flex_pairs_add_both_side_bounds() {
+        let movement = [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 2., 0.),
+            Vec3::new(0., 0., 3.),
+            Vec3::new(4., 0., 0.),
+        ];
+        assert_eq!(ccd_travel_bound(&movement, 2), 6.);
     }
 }
 
@@ -462,18 +606,18 @@ impl Data {
         callback: Option<&mut UserSensorCallback>,
     ) -> Result<(), String> {
         let mut ipc = self.ipc.take().expect("IPC state");
-        let result = self.ipc_endpoint(model, &mut ipc);
+        let mut contact_force = vec![0.; model.nv];
+        let result = self.ipc_endpoint(model, &mut ipc, &mut contact_force);
         self.ipc = Some(ipc);
         let velocity = result?;
         let time = self.time;
         let dt = model.timestep;
-
         for ((acceleration, &before), &after) in self.qacc.iter_mut().zip(&self.qvel).zip(&velocity)
         {
             *acceleration = (after - before) / dt;
         }
+        self.dual_force.resize(self.constraints.len(), 0.);
         if !self.constraints.is_empty() {
-            self.dual_force.resize(self.constraints.len(), 0.);
             read_primal_forces(
                 &self.constraints,
                 &self.rows,
@@ -481,7 +625,27 @@ impl Data {
                 &mut self.dual_force,
             );
         }
+        self.refresh_constraint_force();
+        for (force, contact) in self
+            .generalized_constraint_force
+            .iter_mut()
+            .zip(contact_force)
+        {
+            *force += contact;
+        }
+        #[cfg(test)]
+        {
+            // `ipc_endpoint` may rebuild and then truncate the active set after
+            // `forward_with_callbacks` captured its trace. Keep the force trace
+            // aligned with the constraints and primal forces retained by IPC.
+            self.constraint_force_trace.clear();
+            if !self.constraints.is_empty() {
+                self.constraint_force_trace
+                    .extend_from_slice(&self.dual_force);
+            }
+        }
         if model.has_ipc_sheet() && model.sensors_enabled && !model.sensors.is_empty() {
+            self.post_constraint.take();
             self.update_sensors(
                 model,
                 self.energy[1],
@@ -503,11 +667,16 @@ impl Data {
         self.check_state()?;
         self.advance_plasticity(model, None);
         self.time += dt;
-        self.kinematics(model);
+        self.position_frames(model, false);
         Ok(())
     }
 
-    fn ipc_endpoint(&mut self, model: &Model, ipc: &mut IpcState) -> Result<Vec<f64>, String> {
+    fn ipc_endpoint(
+        &mut self,
+        model: &Model,
+        ipc: &mut IpcState,
+        contact_force: &mut [f64],
+    ) -> Result<Vec<f64>, String> {
         if self.qvel.is_empty() {
             return Ok(Vec::new());
         }
@@ -539,18 +708,120 @@ impl Data {
         }
         let topology =
             flex_contact::Topology::new(model, &vertices, &self.geom_poses, contacts_enabled);
-        let candidates = |from: &[Vec3], to: &[Vec3]| {
-            let mut candidates = topology.candidates(model, &vertices, from, to);
-            candidates.extend(
-                surfaces
-                    .iter()
-                    .filter(|pair| pair.near_sweep(&vertices, from, to))
-                    .cloned(),
-            );
+        #[cfg(test)]
+        let trace_candidate_sets = std::env::var_os("MUJOCO_PARITY_TRACE_CANDIDATES").is_some()
+            && (self.time / model.timestep).round() as usize + 1 == 13;
+        #[cfg(test)]
+        let mut candidate_sweep = 0usize;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut candidates = |from: &[Vec3], to: &[Vec3], initial: bool| {
+            let mut candidates: Vec<_> = surfaces
+                .iter()
+                .filter(|pair| pair.near_sweep(&vertices, from, to, initial))
+                .cloned()
+                .collect();
+            candidates.extend(topology.candidates(model, &vertices, from, to, initial));
+            #[cfg(test)]
+            if trace_candidate_sets {
+                if candidate_sweep == 0 {
+                    for (flex_id, flex) in model.flexes.iter().enumerate() {
+                        if flex.info.dimension == 2 {
+                            println!(
+                                "PARITY_CAND_FLEX\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                flex_id,
+                                flex.info.name,
+                                flex.info.vertices.start,
+                                flex.info.vertices.end,
+                                flex.info.radius,
+                                flex.contact.masks[0],
+                                flex.contact.masks[1]
+                            );
+                        }
+                    }
+                    for id in [0usize, 462, 463, 487] {
+                        let vertex = &vertices[id];
+                        println!(
+                            "PARITY_CAND_VERTEX\t{}\tglobal={}\tflex={}\tbody={:?}\tfree={}\tmass={:.17e}",
+                            id, vertex.id, vertex.flex, vertex.body, vertex.free, vertex.mass
+                        );
+                    }
+                }
+                println!(
+                    "PARITY_CAND_CALL\tstep=13\tsweep={}\tinitial={}\tcount={}",
+                    candidate_sweep,
+                    initial,
+                    candidates.len()
+                );
+                for pair in &candidates {
+                    let (kind, idx, geom) = match pair.key {
+                        ContactKey::VertexTriangle(idx) => (0, idx, -1),
+                        ContactKey::EdgeEdge(idx) => (1, idx, -1),
+                        ContactKey::Surface(geom, vertex) => (2, [vertex, 0, 0, 0], geom as i32),
+                        ContactKey::CornerTriangle(geom, corner, [a, b, c]) => {
+                            (3, [corner, a, b, c], geom as i32)
+                        }
+                        ContactKey::StaticEdgeEdge(geom, edge, [a, b]) => {
+                            (4, [edge, a, b, 0], geom as i32)
+                        }
+                    };
+                    println!(
+                        "PARITY_CAND\t{kind}\t{}\t{}\t{}\t{}\t{geom}\t{}\t{}",
+                        idx[0],
+                        idx[1],
+                        idx[2],
+                        idx[3],
+                        vertices[pair.vertices[0]].flex,
+                        vertices[pair.vertices[pair.split]].flex
+                    );
+                    let (gap, normal, weights) =
+                        pair.sample(pair.vertices.map(|id| vertices[id].point + from[id]), false);
+                    let travel = if pair.count == pair.split {
+                        pair.participants()
+                            .iter()
+                            .map(|&id| (to[id] - from[id]).norm())
+                            .fold(0., f64::max)
+                    } else {
+                        let (first, second) = pair.participants().split_at(pair.split);
+                        first
+                            .iter()
+                            .flat_map(|&a| {
+                                second
+                                    .iter()
+                                    .map(move |&b| ((to[a] - from[a]) - (to[b] - from[b])).norm())
+                            })
+                            .fold(0., f64::max)
+                    };
+                    println!(
+                        "PARITY_CAND_GAP\t{kind}\t{}\t{}\t{}\t{}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}",
+                        idx[0],
+                        idx[1],
+                        idx[2],
+                        idx[3],
+                        gap,
+                        pair.detection_offset,
+                        ipc_candidate_threshold(initial, pair.geometry.is_some(), pair.band),
+                        travel,
+                        normal.x,
+                        normal.y,
+                        normal.z,
+                        weights[0],
+                        weights[1],
+                        weights[2],
+                        weights[3]
+                    );
+                }
+                candidate_sweep += 1;
+            }
             candidates
         };
 
         let dt = model.timestep;
+        #[cfg(test)]
+        let trace_ipc_iterations = std::env::var_os("MUJOCO_PARITY_TRACE_EVERY_STEP").is_some()
+            && std::env::var("MUJOCO_PARITY_TRACE_DETAIL_STEP")
+                .ok()
+                .and_then(|step| step.parse::<usize>().ok())
+                == Some((self.time / dt).round() as usize + 1);
         let predictor: Vec<_> = self
             .qvel
             .iter()
@@ -561,13 +832,18 @@ impl Data {
         let n = self.qvel.len();
         let native_rows = self.constraints.len();
         let mut committed = vec![Vec3::zeros(); vertices.len()];
-        let mut active: BTreeMap<_, _> = candidates(&committed, &predicted)
-            .into_iter()
-            .map(|mut pair| {
+        // MuJoCo retains the broad-phase order in its persistent active set:
+        // old pairs stay in place and newly admitted pairs are appended. Keep
+        // that order through each solver proposal because contact row order
+        // affects the floating-point reduction sequence.
+        let mut active = Vec::new();
+        let mut active_keys = HashSet::new();
+        for mut pair in candidates(&committed, &predicted, true) {
+            if active_keys.insert(pair.key.canonical()) {
                 pair.seed(ipc, &vertices);
-                (pair.key, pair)
-            })
-            .collect();
+                active.push(pair);
+            }
+        }
         let mut velocity = vec![0.; n];
         let mut swept_roots = vec![false; n];
         for vertex in &vertices {
@@ -583,8 +859,8 @@ impl Data {
         let mut stalled = 0;
         let warmstart = self.warmstart.clone();
 
-        for _ in 0..1024 {
-            for pair in active.values_mut() {
+        for _iteration in 0..1024 {
+            for pair in &mut active {
                 pair.linearize(&vertices, &committed);
             }
             let result = self.ipc_proposal(
@@ -594,9 +870,26 @@ impl Data {
                 &predicted,
                 &velocity,
                 native_rows,
+                &ipc.smooth_acceleration,
             );
+            // Preserve the last proposal's IPC force before restoring the native rows.
+            if result.is_ok() {
+                contact_force.fill(0.);
+                for (row, &force) in self
+                    .dual_force
+                    .iter()
+                    .take(self.constraints.len())
+                    .enumerate()
+                    .skip(native_rows)
+                {
+                    for &dof in &self.constraint_structural_columns[row] {
+                        contact_force[dof] += self.rows[row * n + dof] * force;
+                    }
+                }
+            }
             self.constraints.truncate(native_rows);
             self.rows.truncate(native_rows * n);
+            self.constraint_structural_columns.truncate(native_rows);
             self.warmstart.copy_from_slice(&warmstart);
             let proposal = result?;
             let direction: Vec<_> = proposal
@@ -622,7 +915,7 @@ impl Data {
             velocity = trial;
             let position = displacements(&vertices, &velocity, dt);
 
-            for pair in active.values_mut() {
+            for pair in &mut active {
                 let gap = pair.offset(&position) - pair.standoff();
                 if gap > pair.multiplier / pair.stiffness {
                     pair.multiplier = 0.;
@@ -636,11 +929,13 @@ impl Data {
                     pair.age = if pair.age == 0 || pair.age > 5 { 0 } else { -1 };
                 }
             }
-            active.retain(|_, pair| !(pair.age > 25 || (pair.multiplier <= 0. && pair.age < -44)));
+            active.retain(|pair| !(pair.age > 25 || (pair.multiplier <= 0. && pair.age < -44)));
+            active_keys.clear();
+            active_keys.extend(active.iter().map(|pair| pair.key.canonical()));
             for vertex in &vertices {
                 ipc.multiplier[vertex.id] = 0.;
             }
-            for pair in active.values() {
+            for pair in &active {
                 for &participant in pair.participants() {
                     let id = vertices[participant].id;
                     ipc.multiplier[id] = ipc.multiplier[id].max(pair.multiplier);
@@ -658,8 +953,9 @@ impl Data {
             }
 
             let fraction = merge_swept_contacts(
-                candidates(&committed, &position),
+                candidates(&committed, &position, false),
                 &mut active,
+                &mut active_keys,
                 ipc,
                 &vertices,
                 &committed,
@@ -674,10 +970,42 @@ impl Data {
             }
             committed = displacements(&vertices, &accepted, dt);
             progress += (1. - progress) * fraction;
-            if progress >= 1. - 1e-6 && (alpha >= 1. - 1e-9 || converged) {
+            let complete = progress >= 1. - 1e-6 && (alpha >= 1. - 1e-9 || converged);
+            stalled = if fraction > 1e-6 { 0 } else { stalled + 1 };
+            #[cfg(test)]
+            if trace_ipc_iterations
+                && (_iteration < 64 || complete || stalled >= 64 || _iteration == 1023)
+            {
+                let max_direction = direction.iter().map(|entry| entry.abs()).fold(0., f64::max);
+                let max_multiplier = active.iter().map(|pair| pair.multiplier).fold(0., f64::max);
+                println!(
+                    "PARITY_IPC_ITER\tstep={}\titeration={}\tpairs={}\talpha={:.17e}\tconverged={}\tproposal={:.17e}\tfraction={:.17e}\tprogress={:.17e}\tstalled={}\tmax_direction={:.17e}\tmax_multiplier={:.17e}\tproposal_qvel0={:.17e}\tproposal_qvel2017={:.17e}\tproposal_qacc0={:.17e}\tproposal_qacc2017={:.17e}",
+                    (self.time / dt).round() as usize + 1,
+                    _iteration,
+                    active.len(),
+                    alpha,
+                    converged,
+                    objective,
+                    fraction,
+                    progress,
+                    stalled,
+                    max_direction,
+                    max_multiplier,
+                    velocity.first().copied().unwrap_or_default(),
+                    velocity.get(2017).copied().unwrap_or_default(),
+                    velocity
+                        .first()
+                        .zip(self.qvel.first())
+                        .map_or(0., |(&v, &old)| (v - old) / dt),
+                    velocity
+                        .get(2017)
+                        .zip(self.qvel.get(2017))
+                        .map_or(0., |(&v, &old)| (v - old) / dt)
+                );
+            }
+            if complete {
                 break;
             }
-            stalled = if fraction > 1e-6 { 0 } else { stalled + 1 };
             if stalled >= 64 {
                 break;
             }
@@ -777,22 +1105,62 @@ impl Data {
         &mut self,
         model: &Model,
         vertices: &[Vertex],
-        pairs: &BTreeMap<ContactKey, ContactPair>,
+        pairs: &[ContactPair],
         predictor: &[Vec3],
         velocity: &[f64],
         native_rows: usize,
+        smooth_acceleration: &[f64],
     ) -> Result<Vec<f64>, String> {
         let n = self.qvel.len();
         let dt = model.timestep;
         let here = displacements(vertices, velocity, dt);
         let mut working: Vec<_> = pairs
-            .values()
+            .iter()
             .map(|pair| pair.residual(predictor) < 0. || pair.residual(&here) < 0.)
             .collect();
+        #[cfg(test)]
+        let trace_working_set = std::env::var("MUJOCO_PARITY_TRACE_DETAIL_STEP")
+            .ok()
+            .and_then(|step| step.parse::<usize>().ok())
+            == Some((self.time / dt).round() as usize + 1);
+        #[cfg(test)]
+        let mut working_round = 0;
+        #[cfg(test)]
+        if trace_working_set {
+            for index in 0..native_rows {
+                let constraint = &self.constraints[index];
+                let values = self.rows[index * n..(index + 1) * n]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value != 0.)
+                    .map(|(column, value)| format!("\t{column}\t{value:.17e}"))
+                    .collect::<String>();
+                println!(
+                    "PARITY_BASE_ROW\t{index}\t{:.17e}\t{:.17e}\t{:.17e}{}",
+                    constraint.inverse_regularizer,
+                    constraint.regularizer,
+                    constraint.acceleration,
+                    values
+                );
+            }
+        }
         loop {
+            #[cfg(test)]
+            if trace_working_set {
+                println!(
+                    "PARITY_IPC_WORKING_SET\tstep={}\tround={}\tpairs={}\tworking={}\tnative_rows={}",
+                    (self.time / dt).round() as usize + 1,
+                    working_round,
+                    pairs.len(),
+                    working.iter().filter(|&&enabled| enabled).count(),
+                    native_rows
+                );
+                working_round += 1;
+            }
             self.constraints.truncate(native_rows);
             self.rows.truncate(native_rows * n);
-            for (pair, &enabled) in pairs.values().zip(&working) {
+            self.constraint_structural_columns.truncate(native_rows);
+            for (pair, &enabled) in pairs.iter().zip(&working) {
                 if !enabled {
                     continue;
                 }
@@ -811,12 +1179,65 @@ impl Data {
                         - pair.origin_gap
                         - dt * motion,
                     inverse_regularizer: pair.coefficient() / (dt * dt),
+                    regularizer: (dt * dt) / pair.coefficient(),
                     reference_scale: 1.,
+                    position_gain: 0.,
+                    velocity_gain: 0.,
+                    surface_velocity: 0.,
+                    spatial_bias: None,
+                    approximate_weight: None,
+                    adhesion_reference: 0.,
+                    position: 0.,
+                    velocity: 0.,
+                    reference_velocity: 0.,
+                    impedance: 0.,
+                    source: crate::ConstraintSource::Internal,
+                    #[cfg(test)]
+                    contact_id: None,
                     kind: ConstraintKind::FrictionlessContact,
                     structural_trees: [0; 2],
                 });
+                let mut structural = pair
+                    .jacobian
+                    .iter()
+                    .map(|&(dof, _)| dof)
+                    .collect::<Vec<_>>();
+                structural.sort_unstable();
+                structural.dedup();
+                self.constraint_structural_columns.push(structural);
+                #[cfg(test)]
+                if trace_working_set {
+                    let row = self.constraints.last().unwrap();
+                    let values = self.rows[row_start..row_start + n]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, value)| **value != 0.)
+                        .map(|(column, value)| format!("\t{column}\t{value:.17e}"))
+                        .collect::<String>();
+                    println!(
+                        "PARITY_IPC_ROW\t{}\t{:.17e}\t{:.17e}\t{:.17e}{}",
+                        self.constraints.len() - native_rows - 1,
+                        row.inverse_regularizer,
+                        row.regularizer,
+                        row.acceleration,
+                        values
+                    );
+                }
             }
-            self.solve_discrete_rows(model, true)?;
+            // Every proposal uses the step's original effective metric and
+            // smooth force. Only the constraint rows change.
+            let smooth =
+                (model.solver != Solver::ProjectedGaussSeidel).then_some(smooth_acceleration);
+            self.solve_discrete_rows(model, true, smooth)?;
+            #[cfg(test)]
+            if trace_working_set {
+                println!(
+                    "PARITY_IPC_SOLVE_DONE\tqacc0={:.17e}\tqacc2017={:.17e}\titerations={:?}",
+                    self.acceleration.first().copied().unwrap_or_default(),
+                    self.acceleration.get(2017).copied().unwrap_or_default(),
+                    self.solver_iterations_trace()
+                );
+            }
             let proposal: Vec<_> = self
                 .qvel
                 .iter()
@@ -825,7 +1246,7 @@ impl Data {
                 .collect();
             let points = displacements(vertices, &proposal, dt);
             let mut added = false;
-            for (pair, enabled) in pairs.values().zip(&mut working) {
+            for (pair, enabled) in pairs.iter().zip(&mut working) {
                 if !*enabled && pair.residual(&points) < -1e-8 {
                     *enabled = true;
                     added = true;
@@ -842,7 +1263,7 @@ impl Data {
         &self,
         model: &Model,
         ipc: &IpcState,
-        pairs: &BTreeMap<ContactKey, ContactPair>,
+        pairs: &[ContactPair],
         vertices: &[Vertex],
         velocity: &[f64],
     ) -> f64 {
@@ -858,18 +1279,41 @@ impl Data {
             .map(|(&a, &b)| a - b)
             .collect();
         let metric = self.discrete_metric.as_ref().unwrap();
-        let inertia = 0.5
-            * delta
-                .iter()
-                .zip(metric.row_iter())
-                .map(|(&a, row)| a * row.iter().zip(&delta).map(|(&m, &b)| m * b).sum::<f64>())
-                .sum::<f64>();
+        let mut metric_delta = vec![0.; delta.len()];
+        for (row, product) in metric_delta.iter_mut().enumerate() {
+            let mut lanes = [0.; 4];
+            let mut index = 0;
+            while index + 4 <= delta.len() {
+                for lane in 0..4 {
+                    lanes[lane] += metric[(row, index + lane)] * delta[index + lane];
+                }
+                index += 4;
+            }
+            *product = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+            match delta.len() - index {
+                3 => {
+                    *product += metric[(row, index)] * delta[index]
+                        + metric[(row, index + 1)] * delta[index + 1]
+                        + metric[(row, index + 2)] * delta[index + 2]
+                }
+                2 => {
+                    *product += metric[(row, index)] * delta[index]
+                        + metric[(row, index + 1)] * delta[index + 1]
+                }
+                1 => *product += metric[(row, index)] * delta[index],
+                _ => {}
+            }
+        }
+        let inertia = 0.5 * dt * dt * mujoco_dot(&delta, &metric_delta);
         let points = displacements(vertices, velocity, dt);
         let contact = pairs
-            .values()
-            .map(|pair| 0.5 * pair.coefficient() * pair.residual(&points).min(0.).powi(2))
+            .iter()
+            .map(|pair| {
+                let residual = pair.residual(&points).min(0.);
+                0.5 * pair.coefficient() * residual * residual
+            })
             .sum::<f64>();
-        (inertia + self.constraint_cost(&acceleration)) * dt * dt + contact
+        inertia + dt * dt * self.constraint_cost(&acceleration) + contact
     }
 }
 
@@ -888,7 +1332,8 @@ fn displacements(vertices: &[Vertex], velocity: &[f64], dt: f64) -> Vec<Vec3> {
 
 fn merge_swept_contacts(
     candidates: Vec<ContactPair>,
-    active: &mut BTreeMap<ContactKey, ContactPair>,
+    active: &mut Vec<ContactPair>,
+    active_keys: &mut HashSet<ContactKey>,
     ipc: &IpcState,
     vertices: &[Vertex],
     from: &[Vec3],
@@ -913,10 +1358,10 @@ fn merge_swept_contacts(
                 .iter()
                 .any(|&id| time <= first[id] + 1e-12)
         }) {
-            active.entry(pair.key).or_insert_with(|| {
+            if active_keys.insert(pair.key.canonical()) {
                 pair.seed(ipc, vertices);
-                pair
-            });
+                active.push(pair);
+            }
         }
     }
     first.into_iter().fold(1., f64::min)
@@ -925,6 +1370,57 @@ fn merge_swept_contacts(
 #[cfg(all(test, feature = "native-bindings", not(target_arch = "wasm32")))]
 mod tests {
     use crate::{Assets, Model, native::Library};
+
+    #[test]
+    fn ipc_warmstart_restores_smooth_acceleration_for_unconstrained_trees() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+          <option integrator="discrete" timestep=".002" gravity="1 0 -9.81">
+            <flag ipc="enable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="0 0 .05"/>
+            <body name="limited" pos="0 0 .2">
+              <joint name="limited_x" type="slide" axis="1 0 0" range="0 .1"/>
+              <geom type="box" size=".02 .02 .02" mass="1"/>
+            </body>
+            <body name="free" pos="1 0 1">
+              <freejoint/>
+              <geom type="sphere" size=".05" mass=".05"/>
+            </body>
+          </worldbody>
+        </mujoco>"#;
+        let library = Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let native = library
+            .load_bundle("warmstart.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let exported = library.load_mjb(&rust.to_hermetic_mjb().unwrap()).unwrap();
+        let imported =
+            Model::from_bytes("warmstart.mjb", &native.to_hermetic_mjb().unwrap(), &assets)
+                .unwrap();
+        for (native, rust) in [(&native, &rust), (&exported, &rust), (&native, &imported)] {
+            let mut native = native.make_data().unwrap();
+            let mut rust = rust.make_data().unwrap();
+            native.qpos_mut()[0] = 0.12;
+            rust.qpos_mut()[0] = 0.12;
+            native.qvel_mut()[0] = 0.2;
+            rust.qvel_mut()[0] = 0.2;
+            native.forward();
+            rust.forward().unwrap();
+            assert!((native.qacc()[3] + 9.81).abs() < 1e-10);
+            assert!((rust.qacc()[3] - rust.smooth_acceleration_trace()[3]).abs() < 1e-10);
+            assert!(
+                (rust.qacc()[3] - native.qacc()[3]).abs() < 1e-10,
+                "native free-body z acceleration {}, Rust {}",
+                native.qacc()[3],
+                rust.qacc()[3]
+            );
+        }
+    }
 
     #[test]
     fn ipc_interpolated_shell_matches_native() {
@@ -1206,10 +1702,20 @@ mod tests {
                     native.qvel_mut()[dof] = speed;
                     rust.qvel_mut()[dof] = speed;
                 }
+                let mut had_reaction = false;
                 for step in 0..20 {
                     native.step();
                     rust.step().unwrap();
+                    let actual_force = rust.qfrc_constraint();
+                    let expected_force = native.qfrc_constraint();
+                    had_reaction |= expected_force.iter().any(|force| force.abs() > 0.1);
                     for (field, actual, expected, tolerance) in [
+                        (
+                            "constraint force",
+                            actual_force.as_slice(),
+                            expected_force.as_slice(),
+                            1e-4,
+                        ),
                         ("position", rust.qpos(), native.qpos(), 1e-8),
                         ("velocity", rust.qvel(), native.qvel(), 1e-6),
                         (
@@ -1227,6 +1733,7 @@ mod tests {
                         }
                     }
                 }
+                assert!(had_reaction);
                 assert!(native.qpos()[2] > -0.012);
             }
         }

@@ -12,7 +12,9 @@ pub(super) fn capsule_triangle(
     // First test the two caps, then the triangle vertices against the
     // interior of the axis. This keeps MuJoCo's contact multiplicity.
     for endpoint in endpoints {
-        if let Some(contact) = sphere_simplex(endpoint, radii[0], &vertices, radii[1], margin) {
+        if let Some(contact) =
+            sphere_simplex(endpoint, radii[0], &vertices, radii[1], margin, Vec3::x())
+        {
             add(contact);
         }
     }

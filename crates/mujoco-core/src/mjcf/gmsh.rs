@@ -28,10 +28,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<GmshMesh, String> {
         b"1" => true,
         _ => return Err("Invalid Gmsh file encoding".into()),
     };
-    let width = format.ascii_usize()?;
-    if !matches!(width, 4 | 8) || (version == b"2.2" && width != 8) {
-        return Err("Unsupported Gmsh data width".into());
-    }
+    let declared_width = format.ascii_usize()?;
     let mut little_endian = true;
     if binary {
         format.end_line()?;
@@ -44,6 +41,15 @@ pub(super) fn read(bytes: &[u8]) -> Result<GmshMesh, String> {
     format.end(b"$EndMeshFormat")?;
     let mut nodes = section(bytes, b"$Nodes")?;
     let mut elements = section(bytes, b"$Elements")?;
+    // MuJoCo uses 64-bit size fields in binary 4.1 regardless of the header.
+    // Keep accepting 32-bit files when their first two fields identify them:
+    // the required single-block count followed by a nonzero node count.
+    let width = if binary && version == b"4.1" && declared_width == 4 {
+        let mut header = Input { binary, little_endian, ..nodes };
+        if header.read_u64()? == 1 { 8 } else { 4 }
+    } else {
+        8
+    };
     for input in [&mut nodes, &mut elements] {
         input.binary = binary;
         input.little_endian = little_endian;

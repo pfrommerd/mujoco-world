@@ -1,8 +1,5 @@
 //! Resolve named repository plugins against the current native registry.
-use std::{
-    borrow::Cow,
-    ffi::{CStr, CString},
-};
+use std::{borrow::Cow, ffi::CStr};
 
 use crate::mjb_bundle::{File, PLUGIN_TEXT, invalid};
 
@@ -23,13 +20,10 @@ impl Library {
                 Err(error) => Some(Err(error)),
             })
             .transpose()?;
-        let registered = unsafe { (self.plugin_count)() };
         let Some(manifest) = manifest else {
             for index in 0..count {
                 let slot = image.int("plugin", index)?;
-                if !(0..registered).contains(&slot) {
-                    return Err(format!("MuJoCo MJB plugin slot {slot} is not registered"));
-                }
+                self.plugin_name_at_slot(slot)?;
             }
             return Ok(Cow::Borrowed(bytes));
         };
@@ -43,21 +37,18 @@ impl Library {
         // libraries were loaded first, even when the plugin instances are identical.
         let offset = image.arrays["plugin"].as_ptr() as usize - bytes.as_ptr() as usize;
         let mut remapped = None;
+        let mut anonymous = 0;
         for index in 0..count {
             let instance = name(&image, "name_pluginadr", index)?;
             let kind = plugins
-                .get(instance)
+                .get(&crate::builtin_plugins::instance_key(
+                    instance,
+                    &mut anonymous,
+                ))
                 .and_then(|plugin| plugin.get("kind"))
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| invalid(PLUGIN_TEXT))?;
-            let kind_c = CString::new(kind).map_err(|_| invalid(PLUGIN_TEXT))?;
-            let mut slot = -1;
-            let plugin = unsafe { (self.find_plugin)(kind_c.as_ptr(), &mut slot) };
-            if plugin.is_null() {
-                return Err(format!(
-                    "MuJoCo plugin {kind:?} for {instance:?} is not registered"
-                ));
-            }
+            let slot = self.plugin_slot(kind)?;
             if slot != image.int("plugin", index)? {
                 let output = remapped.get_or_insert_with(|| bytes.to_vec());
                 let start = offset + index * 4;
@@ -65,6 +56,16 @@ impl Library {
             }
         }
         Ok(remapped.map_or(Cow::Borrowed(bytes), Cow::Owned))
+    }
+
+    pub(super) fn plugin_name_at_slot(&self, slot: i32) -> Result<&str, String> {
+        let plugin = unsafe { (self.plugin_at_slot)(slot).as_ref() }
+            .ok_or_else(|| format!("MuJoCo MJB plugin slot {slot} is not registered"))?;
+        let name = unsafe { CStr::from_ptr(plugin.name) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
+        crate::builtin_plugins::check(name)?;
+        Ok(name)
     }
 }
 

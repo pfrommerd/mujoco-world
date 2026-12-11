@@ -139,6 +139,7 @@ sensors! {
     KineticEnergy, "e_kinetic", 44, 1, 1, 0, Single(Unknown, "");
     Clock, "clock", 45, 1, 1, 0, Single(Unknown, "");
     Tactile, "tactile", 46, 2, 0, 0, Pair((Mesh, "mesh"), (Geom, "geom"));
+    TouchGrid, "plugin", 47, 3, 0, 0, Single(Site, "objname");
     User, "user", 48, 3, 0, 0, User;
 }
 
@@ -161,6 +162,7 @@ pub(crate) struct Sensor {
     pub sampling: Sampling,
     pub int_parameters: [i32; 3],
     pub user_spec: Option<UserSensorSpec>,
+    pub touch_grid: Option<crate::mjcf::touch_grid::TouchGrid>,
 }
 
 impl SensorKind {
@@ -285,7 +287,12 @@ impl Sensor {
                 || object == Object::UNATTACHED
         };
         let valid_type = match self.kind.metadata().target {
-            Target::Single(kind, _) => self.object.kind == kind && self.reference.is_none(),
+            Target::Single(kind, _) => {
+                self.object.kind == kind
+                    && self.reference.is_none_or(|reference| {
+                        self.kind == SensorKind::TouchGrid && reference.is_frame()
+                    })
+            }
             Target::Pair((kind, _), (reference, _)) => {
                 self.object.kind == kind
                     && self
@@ -362,16 +369,16 @@ impl Sensor {
             let shape = model.sites[self.reference.unwrap().id].shape;
             let compact =
                 |shape| !matches!(shape, crate::Shape::Plane | crate::Shape::HeightField(_));
+            let compact_geom = |geom: &crate::mjcf::Geom| geom.sdf.is_none() && compact(geom.shape);
             let valid = match self.object.kind {
-                Geom => compact(model.geoms[self.object.id].shape),
+                Geom => compact_geom(&model.geoms[self.object.id]),
                 Site => compact(model.sites[self.object.id].shape),
                 Body | XBody => {
                     let mut geoms = model
                         .geoms
                         .iter()
                         .filter(|geom| self.object.matches_body(model, geom.body));
-                    geoms.next().is_some_and(|first| compact(first.shape))
-                        && geoms.all(|geom| compact(geom.shape))
+                    geoms.next().is_some_and(compact_geom) && geoms.all(compact_geom)
                 }
                 _ => false,
             };

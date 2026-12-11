@@ -287,6 +287,12 @@ impl Lattice {
 }
 
 impl FlexGrid {
+    pub(crate) fn visit_arena_stencils(&self, mut visit: impl FnMut(&[usize])) {
+        for (nodes, _, _) in self.lattice.stencils() {
+            visit(&nodes);
+        }
+    }
+
     pub(crate) fn cells(&self) -> [usize; 3] {
         self.lattice.cells
     }
@@ -481,6 +487,10 @@ impl FlexGrid {
             .into_iter()
             .filter(|&(_, weight)| weight != 0.)
             .collect()
+    }
+
+    pub(crate) fn first_collision_cell(&self, vertex: usize) -> [usize; 3] {
+        self.cell_ranges[vertex].0
     }
 
     pub(crate) fn neighboring_cells(&self, first: &[usize], second: &[usize]) -> bool {

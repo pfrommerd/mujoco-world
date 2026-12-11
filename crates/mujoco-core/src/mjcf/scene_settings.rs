@@ -126,6 +126,16 @@ impl Model {
         Ok(stats)
     }
 
+    pub(crate) fn geom_bounds(&self, id: usize) -> ([f64; 6], f64) {
+        self.imported_geom_bounds.as_ref().map_or_else(
+            || {
+                let geom = &self.geoms[id];
+                (crate::mjb::geom_aabb(self, geom), self.geom_radius(geom))
+            },
+            |bounds| bounds[id],
+        )
+    }
+
     pub(crate) fn geom_radius(&self, geom: &Geom) -> f64 {
         match geom.shape {
             Shape::Plane => 0.,

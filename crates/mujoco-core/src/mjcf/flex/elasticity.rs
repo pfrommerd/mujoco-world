@@ -74,16 +74,17 @@ pub(super) fn compile(
             if b <= 0. {
                 return Err("1D flex box section requires positive sectionsize".into());
             }
-            let weak = 4. * a * b.powi(3) / 3.;
-            let strong = 4. * b * a.powi(3) / 3.;
-            let twist = a * b.powi(3) * (16. / 3. - 3.36 * (b / a) * (1. - (b / a).powi(4) / 12.));
+            let weak = 4. * a * b * b * b / 3.;
+            let strong = 4. * b * a * a * a / 3.;
+            let ratio = b / a;
+            let twist = a * b * b * b * (16. / 3. - 3.36 * ratio * (1. - ratio.powi(4) / 12.));
             (
-                [young * weak, young * (strong - weak), shear * twist],
+                [young * weak, young * strong, shear * twist],
                 if width < height { -b } else { b },
             )
         } else {
             let inertia = std::f64::consts::FRAC_PI_4 * radius.powi(4);
-            ([young * inertia, 0., 2. * shear * inertia], 0.)
+            ([young * inertia, young * inertia, 2. * shear * inertia], 0.)
         };
         return Ok(FlexElasticity {
             rod: compile_rod(
@@ -130,7 +131,7 @@ pub(super) fn compile(
 fn compile_rod(
     points: &[Vec3],
     edges: &[[usize; 2]],
-    [bending, anisotropy, torsion]: [f64; 3],
+    [weak_bending, strong_bending, torsion]: [f64; 3],
     signed_half_size: f64,
     preferred_start: Option<usize>,
 ) -> Result<Vec<RodBend>, String> {
@@ -158,8 +159,8 @@ fn compile_rod(
         hinges[center] = Some(RodBend {
             vertices: [a, center, b],
             kind: RodBendKind::Single {
-                stiffness: bending / (l0 + l1),
-                anisotropy: anisotropy / (l0 + l1),
+                stiffness: weak_bending / (l0 + l1),
+                anisotropy: (strong_bending - weak_bending) / (l0 + l1),
                 curvature: curvatures[center],
                 torsion: torsion / (l0 + l1),
                 next_joint: None,
@@ -357,20 +358,9 @@ fn compile_bending(
     positions: &[Vec3],
     rigidity: f64,
 ) -> Result<Vec<ShellBend>, String> {
-    let mut opposite_vertices = vec![[None; 2]; edges.len()];
-    for (vertices, edge_ids) in vertices
-        .chunks_exact(3)
-        .zip(topology.element_edges.chunks_exact(3))
-    {
-        for (&vertex, &edge) in vertices.iter().zip(edge_ids) {
-            let opposite = &mut opposite_vertices[edge];
-            let slot = usize::from(opposite[0].is_some());
-            opposite[slot] = Some(vertex);
-        }
-    }
     edges
         .iter()
-        .zip(opposite_vertices)
+        .zip(topology.edge_flaps(vertices, edges.len()))
         .map(|(&[a, b], opposite)| {
             let coefficients = match opposite {
                 [Some(c), Some(d)] => {

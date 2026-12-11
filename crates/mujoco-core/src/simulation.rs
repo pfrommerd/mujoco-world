@@ -2,895 +2,122 @@
 //! Cargo features are enabled, including in builds that compare the backends.
 
 use std::rc::Rc;
+#[derive(Clone, Copy)]
+pub(crate) enum IntegrationMethod {
+    Euler,
+    Rk4,
+    Implicit,
+}
+
+mod constraints;
+#[cfg(test)]
+mod integrator_tests;
+mod keyframe;
+pub use keyframe::Keyframe;
+mod history;
+pub(crate) use history::validate_buffer_timestamps;
+mod warnings;
+pub(crate) use history::HistoryTarget;
+pub use history::{HistoryInfo, Interpolation};
+pub use warnings::{WarningKind, WarningStat};
+mod islands;
+pub use islands::{
+    ConstraintIsland, KinematicTree, SleepPolicy, SleepState, SleepStatus, SolverIteration,
+    SolverStats,
+};
+mod contact;
+pub use constraints::{
+    ConeHessian, ConstraintRow, ConstraintSource, ConstraintState, ConstraintUpdate,
+};
+#[macro_use]
+mod jacobian;
+#[cfg(test)]
+mod force_tests;
+#[cfg(test)]
+mod inertia_tests;
+#[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
+mod name_tests;
+#[cfg(test)]
+mod query_tests;
+pub use contact::{ContactInfo, ContactSide, ContactSpec};
+mod inverse;
+pub use inverse::InverseDerivatives;
+mod transition;
+pub use transition::Transition;
+
+/// Last completed stage to reuse in forward or inverse dynamics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum DynamicsSkip {
+    /// Evaluate all stages.
+    #[default]
+    None = 0,
+    /// Reuse position results such as rigid contacts after a velocity change.
+    Position = 1,
+    /// Reuse position and velocity results after a control or force change.
+    Velocity = 2,
+}
+
+#[cfg(feature = "rust-engine")]
+impl DynamicsSkip {
+    pub(crate) fn first_sensor_stage(self) -> crate::SensorStage {
+        match self {
+            Self::None => crate::SensorStage::Position,
+            Self::Position => crate::SensorStage::Velocity,
+            Self::Velocity => crate::SensorStage::Acceleration,
+        }
+    }
+}
+
+/// Stage selection for forward dynamics.
+pub use DynamicsSkip as ForwardSkip;
+
+/// World-oriented spatial quantities at the root subtree center of mass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyDynamics {
+    /// Angular then linear spatial acceleration, including negative gravity.
+    pub acceleration: [f64; 6],
+    /// Interaction with the parent, in torque then force order.
+    pub internal: [f64; 6],
+    /// External loads, in torque then force order.
+    pub external: [f64; 6],
+}
+
+/// World-space quantities for one body and all of its descendants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubtreeMotion {
+    pub center_of_mass: [f64; 3],
+    /// Velocity of the center of mass.
+    pub linear_velocity: [f64; 3],
+    /// Angular momentum about the subtree center of mass.
+    pub angular_momentum: [f64; 3],
+}
+
+fn derivative_matrix(rows: usize, cols: usize) -> Result<Vec<f64>, String> {
+    let n = rows
+        .checked_mul(cols)
+        .ok_or("Derivative matrix size overflow")?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(n)
+        .map_err(|_| "Cannot allocate derivative matrix")?;
+    values.resize(n, 0.);
+    Ok(values)
+}
 
 use crate::{
-    Assets, Camera, ControlContext, ControlOutput, Drag, Geom, Light, Mesh, Pose, Site, State,
+    Assets, Camera, ControlContext, ControlOutput, Drag, Geom, Mesh, Pose, Site, State,
     StateMask, UserActuatorContext, UserSensorContext, control::ControlCallback, scene::Scene,
     user_actuator::UserActuatorCallback, user_sensor::UserSensorCallback,
 };
-
-#[cfg(not(feature = "rust-engine"))]
-use crate::native as backend;
-#[cfg(feature = "rust-engine")]
-use crate::{dynamics::Data as RustData, mjcf::Model as RustModel};
 
 #[derive(Default)]
 pub(crate) struct EvaluationCallbacks<'a> {
     pub control: Option<&'a mut ControlCallback>,
     pub sensor: Option<&'a mut UserSensorCallback>,
     pub actuator: Option<&'a mut UserActuatorCallback>,
-}
-
-pub struct Model {
-    #[cfg(feature = "rust-engine")]
-    inner: Rc<RustModel>,
-    #[cfg(feature = "rust-engine")]
-    original_mjb: Option<Vec<u8>>,
-    #[cfg(not(feature = "rust-engine"))]
-    inner: Rc<backend::Model>,
-    scene: Scene,
-}
-
-impl Model {
-    pub fn from_xml(xml: &str, assets: &Assets) -> Result<Self, String> {
-        Self::from_bytes("model.xml", xml.as_bytes(), assets)
-    }
-
-    pub fn from_bytes(entry: &str, bytes: &[u8], assets: &Assets) -> Result<Self, String> {
-        if let Some((_, extension)) = entry.rsplit_once('.')
-            && (extension.eq_ignore_ascii_case("mjz") || extension.eq_ignore_ascii_case("zip"))
-        {
-            return Self::from_archive(entry, bytes, assets);
-        }
-        let binary = entry
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mjb"));
-        let embedded = binary
-            .then(|| crate::mjb_bundle::embed_textures(entry, bytes, assets))
-            .transpose()?;
-        let bytes = embedded.as_deref().unwrap_or(bytes);
-        #[cfg(feature = "rust-engine")]
-        let (inner, scene) = {
-            let mut model = RustModel::from_bytes(entry, bytes, assets)?;
-            let scene = model.take_scene();
-            (Rc::new(model), scene)
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        let inner = {
-            let library = backend::Library::open_installed()?;
-            if binary {
-                library.load_mjb(bytes)?
-            } else {
-                library.load_bundle(entry, bytes, assets)?
-            }
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        let scene = inner.scene();
-        Ok(Self {
-            inner,
-            scene,
-            #[cfg(feature = "rust-engine")]
-            original_mjb: embedded.map(std::borrow::Cow::into_owned),
-        })
-    }
-
-    fn from_archive(entry: &str, bytes: &[u8], assets: &Assets) -> Result<Self, String> {
-        let mut archive = crate::mjz::open_archive(entry, std::io::Cursor::new(bytes))?;
-        let root = crate::mjz::find_root(entry, &archive)?;
-        if root.ends_with(".mjb") {
-            let model = crate::mjz::read_binary(entry, &root, &mut archive, assets)?;
-            return Self::from_bytes(&root, &model, &Assets::new());
-        }
-        let xml = crate::mjz::read_named(entry, &mut archive, &root)?
-            .ok_or_else(|| format!("{entry}: missing XML model {root:?}"))?;
-        let aliases = crate::mjz::urdf_aliases(entry, &root, &mut archive, &xml, assets)?;
-        let mount = crate::mjz::mount_path(entry);
-        let document = format!("{mount}/{root}");
-        #[cfg(feature = "rust-engine")]
-        let (inner, scene) = {
-            let mut model =
-                RustModel::from_archive(&mount, &document, &xml, bytes, assets, &aliases)?;
-            let scene = model.take_scene();
-            (Rc::new(model), scene)
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        let inner = backend::Library::open_installed()?.load_archived_model(
-            &mount,
-            &document,
-            bytes,
-            assets.iter().chain(&aliases),
-        )?;
-        #[cfg(not(feature = "rust-engine"))]
-        let scene = inner.scene();
-        Ok(Self {
-            inner,
-            scene,
-            #[cfg(feature = "rust-engine")]
-            original_mjb: None,
-        })
-    }
-
-    pub fn make_data(&self) -> Result<Data, String> {
-        #[cfg(feature = "rust-engine")]
-        let userdata = {
-            let mut userdata = Vec::new();
-            userdata
-                .try_reserve_exact(self.inner.nuserdata)
-                .map_err(|error| format!("Could not allocate MuJoCo userdata: {error}"))?;
-            userdata.resize(self.inner.nuserdata, 0.);
-            userdata
-        };
-        #[cfg(feature = "rust-engine")]
-        let inner = RustData::new(&self.inner);
-        #[cfg(not(feature = "rust-engine"))]
-        let inner = self.inner.make_data()?;
-        Ok(Data {
-            inner,
-            body_mocap_ids: self.scene.body_mocap_ids.clone(),
-            drag: None,
-            user_sensor_callback: None,
-            user_actuator_callback: None,
-            control_callback: None,
-            #[cfg(feature = "rust-engine")]
-            model: self.inner.clone(),
-            #[cfg(feature = "rust-engine")]
-            userdata,
-        })
-    }
-
-    pub fn name(&self) -> &str {
-        &self.scene.name
-    }
-    pub fn timestep(&self) -> f64 {
-        self.scene.timestep
-    }
-    /// Global visualization settings associated with the compiled model.
-    pub fn visual(&self) -> &crate::VisualSettings {
-        &self.scene.visual
-    }
-    /// Scene bounds and scaling statistics at the model's reference pose.
-    pub fn statistics(&self) -> &crate::SceneStatistics {
-        &self.scene.statistics
-    }
-    pub fn geoms(&self) -> &[Geom] {
-        &self.scene.geoms
-    }
-    pub fn sites(&self) -> &[Site] {
-        &self.scene.sites
-    }
-    pub fn tendons(&self) -> &[crate::TendonInfo] {
-        &self.scene.tendons
-    }
-    pub fn meshes(&self) -> &[Mesh] {
-        &self.scene.meshes
-    }
-    /// Per-corner attributes in the same order as `meshes()`.
-    pub fn mesh_attributes(&self) -> &[crate::MeshAttributes] {
-        &self.scene.mesh_attributes
-    }
-    pub fn materials(&self) -> &[crate::Material] {
-        &self.scene.materials
-    }
-    pub fn textures(&self) -> &[crate::Texture] {
-        &self.scene.textures
-    }
-    pub fn heightfields(&self) -> &[crate::HeightField] {
-        &self.scene.heightfields
-    }
-    pub fn flexes(&self) -> &[crate::Flex] {
-        &self.scene.flexes
-    }
-
-    pub fn skins(&self) -> &[crate::Skin] {
-        &self.scene.skins
-    }
-    pub fn cameras(&self) -> &[Camera] {
-        &self.scene.cameras
-    }
-    pub fn lights(&self) -> &[Light] {
-        &self.scene.lights
-    }
-    pub fn actuator_names(&self) -> impl Iterator<Item = &str> {
-        self.scene.actuator_names.iter().map(String::as_str)
-    }
-    pub fn actuator_id(&self, name: &str) -> Option<usize> {
-        self.actuator_names().position(|value| value == name)
-    }
-    /// Control slots in `Data::ctrl()` for the given actuator, in MuJoCo input order.
-    pub fn actuator_controls(&self, id: usize) -> Option<std::ops::Range<usize>> {
-        self.scene
-            .actuator_controls
-            .get(id)
-            .map(|(range, _)| range.clone())
-    }
-    /// Force output slots in `Data::actuator_force()` for the given actuator.
-    pub fn actuator_outputs(&self, id: usize) -> Option<std::ops::Range<usize>> {
-        self.scene.actuator_outputs.get(id).cloned()
-    }
-    /// Labels in `Data::ctrl()` order.
-    pub fn control_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.actuator_names()
-            .zip(&self.scene.actuator_controls)
-            .enumerate()
-            .flat_map(|(id, (name, (slots, spec)))| {
-                let name = if name.is_empty() {
-                    format!("Actuator {}", id + 1)
-                } else {
-                    name.into()
-                };
-                let is_orientation = self.scene.actuator_outputs[id].len() == 3;
-                let labels = ["position", "velocity", "feedforward", "voltage", "pressure"];
-                let orientation: &[&str] = if *spec == 2 {
-                    &["w", "x", "y", "z"]
-                } else {
-                    &["x", "y", "z"]
-                };
-                let mut scalar_inputs = labels
-                    .into_iter()
-                    .enumerate()
-                    .filter(move |(index, _)| spec & (1 << index) != 0)
-                    .map(|(_, input)| input);
-                slots.clone().enumerate().map(move |(index, _)| {
-                    let input = if is_orientation {
-                        orientation.get(index).copied()
-                    } else if slots.len() > 1 {
-                        scalar_inputs.next()
-                    } else {
-                        None
-                    };
-                    if let Some(input) = input {
-                        format!("{name} {input}")
-                    } else {
-                        name.clone()
-                    }
-                })
-            })
-    }
-    pub fn joint_id(&self, name: &str) -> Option<usize> {
-        self.scene.joints.iter().position(|value| value.0 == name)
-    }
-    pub fn joint_qpos(&self, id: usize) -> Option<std::ops::Range<usize>> {
-        let (_, kind, start, _) = *self.scene.joints.get(id)?;
-        Some(start..start + kind.widths().0)
-    }
-    pub fn joint_dofs(&self, id: usize) -> Option<std::ops::Range<usize>> {
-        let (_, kind, _, start) = *self.scene.joints.get(id)?;
-        Some(start..start + kind.widths().1)
-    }
-    pub fn body_id(&self, name: &str) -> Option<usize> {
-        self.scene.bodies.iter().position(|value| value.0 == name)
-    }
-    pub fn body_can_move(&self, id: usize) -> bool {
-        self.scene.bodies.get(id).is_some_and(|body| body.1)
-    }
-    /// Index of the mocap pose that moves this body rigidly, if any.
-    pub fn body_mocap_id(&self, id: usize) -> Option<usize> {
-        self.scene.body_mocap_ids.get(id).copied().flatten()
-    }
-    pub fn geom_id(&self, name: &str) -> Option<usize> {
-        self.geoms().iter().position(|value| value.name == name)
-    }
-    pub fn site_id(&self, name: &str) -> Option<usize> {
-        self.sites().iter().position(|value| value.name == name)
-    }
-    pub fn camera_id(&self, name: &str) -> Option<usize> {
-        self.cameras().iter().position(|value| value.name == name)
-    }
-    pub fn keyframe_id(&self, name: &str) -> Option<usize> {
-        self.scene
-            .keyframe_names
-            .iter()
-            .position(|value| !name.is_empty() && value == name)
-    }
-    /// Index into `State::EqualityActive` for the named constraint.
-    pub fn equality_id(&self, name: &str) -> Option<usize> {
-        self.scene
-            .equality_names
-            .iter()
-            .position(|value| !name.is_empty() && value == name)
-    }
-
-    pub fn controller_id(&self, name: &str) -> Option<usize> {
-        self.scene
-            .controller_names
-            .iter()
-            .position(|value| value == name)
-    }
-
-    pub fn custom_text(&self, name: &str) -> Option<&str> {
-        self.scene
-            .custom
-            .text
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, text)| text.as_str())
-    }
-
-    /// The values of a named MJCF custom numeric array.
-    pub fn custom_numeric(&self, name: &str) -> Option<&[f64]> {
-        self.scene
-            .custom
-            .numeric
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, values)| values.as_slice())
-    }
-
-    /// The resolved objects and parameters of a named MJCF custom tuple.
-    pub fn custom_tuple(&self, name: &str) -> Option<&[crate::TupleElement]> {
-        self.scene
-            .custom
-            .tuples
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, elements)| elements.as_slice())
-    }
-
-    /// The compiled number of user values per object of this type.
-    pub fn object_user_width(&self, kind: crate::ObjectType) -> Option<usize> {
-        self.scene.user_data.width(kind)
-    }
-
-    /// The compiled user values for an object, including any zero padding.
-    pub fn object_user(&self, kind: crate::ObjectType, id: usize) -> Option<&[f64]> {
-        self.scene.user_data.row(kind, id)
-    }
-
-    pub fn sensors(&self) -> &[crate::SensorInfo] {
-        &self.scene.sensors
-    }
-
-    pub fn sensor_id(&self, name: &str) -> Option<usize> {
-        self.sensors()
-            .iter()
-            .position(|sensor| !name.is_empty() && sensor.name == name)
-    }
-
-    pub fn to_hermetic_mjb(&self) -> Result<Vec<u8>, String> {
-        #[cfg(feature = "rust-engine")]
-        return match &self.original_mjb {
-            Some(bytes) => Ok(bytes.clone()),
-            None => crate::mjb::write(&self.inner, &self.scene),
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.to_hermetic_mjb()
-    }
-}
-
-pub struct Data {
-    #[cfg(feature = "rust-engine")]
-    inner: RustData,
-    #[cfg(not(feature = "rust-engine"))]
-    inner: backend::Data,
-    #[cfg(feature = "rust-engine")]
-    model: Rc<RustModel>,
-    #[cfg(feature = "rust-engine")]
-    userdata: Vec<f64>,
-    body_mocap_ids: Rc<[Option<usize>]>,
-    user_sensor_callback: Option<UserSensorCallback>,
-    user_actuator_callback: Option<UserActuatorCallback>,
-    control_callback: Option<ControlCallback>,
-    pub drag: Option<Drag>,
-}
-
-impl Data {
-    /// Evaluate the model's user sensors during `forward` and `step`.
-    ///
-    /// The callback is invoked once per user sensor in stage and model order.
-    /// Each output slice starts at zero and uses the authored cutoff after the
-    /// callback returns. Registration survives resets of this simulation.
-    /// On builds with unwinding, a callback panic is returned as a simulation error.
-    /// The native backend requires the library's global sensor callback slot to
-    /// be available and reports a simulation error if another application owns it.
-    pub fn set_user_sensor_callback(
-        &mut self,
-        callback: impl FnMut(UserSensorContext<'_>, &mut [f64]) + 'static,
-    ) {
-        self.user_sensor_callback = Some(UserSensorCallback::new(callback));
-    }
-
-    /// Return user sensors to the default zero readings.
-    pub fn clear_user_sensor_callback(&mut self) {
-        self.user_sensor_callback = None;
-    }
-
-    /// Evaluate MJCF user actuator dynamics, gain, and bias during `forward` and `step`.
-    ///
-    /// The output contains one derivative per activation state for dynamics, or one
-    /// scalar for gain or bias. Outputs start at the native defaults of zero for
-    /// dynamics and bias and one for gain. Registration survives resets.
-    /// Native MuJoCo's application actuator callback slots must be available.
-    /// On builds with unwinding, a callback panic is returned as a simulation error.
-    pub fn set_user_actuator_callback(
-        &mut self,
-        callback: impl FnMut(UserActuatorContext<'_>, &mut [f64]) + 'static,
-    ) {
-        self.user_actuator_callback = Some(UserActuatorCallback::new(callback));
-    }
-
-    /// Restore the native default behavior for user actuators.
-    pub fn clear_user_actuator_callback(&mut self) {
-        self.user_actuator_callback = None;
-    }
-
-    /// Supply control inputs and generalized forces during `forward` and `step`.
-    ///
-    /// The callback runs after position and velocity sensors and before actuation.
-    /// It also runs during Runge–Kutta evaluations and is retained across resets.
-    /// On builds with unwinding, a panic discards that invocation's outputs and
-    /// is returned as a simulation error. The native callback slot must be available.
-    pub fn set_control_callback(
-        &mut self,
-        callback: impl FnMut(ControlContext<'_>, ControlOutput<'_>) + 'static,
-    ) {
-        self.control_callback = Some(ControlCallback::new(callback));
-    }
-
-    /// Restore controls and applied forces to application-managed values.
-    pub fn clear_control_callback(&mut self) {
-        self.control_callback = None;
-    }
-
-    pub fn step(&mut self) -> Result<(), String> {
-        let drag = self.drag.filter(|&drag| !self.apply_mocap_drag(drag));
-        let mut callbacks = EvaluationCallbacks {
-            sensor: self.user_sensor_callback.as_mut(),
-            actuator: self.user_actuator_callback.as_mut(),
-            control: self.control_callback.as_mut(),
-        };
-        #[cfg(feature = "rust-engine")]
-        let result = {
-            self.inner.drag = drag;
-            self.inner
-                .step_with_callbacks(&self.model, &mut self.userdata, &mut callbacks)
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        let result = self.inner.step_with_drag(drag, &mut callbacks);
-        self.finish_callback_evaluation(result)
-    }
-
-    pub fn forward(&mut self) -> Result<(), String> {
-        let drag = self.drag.filter(|&drag| !self.apply_mocap_drag(drag));
-        let mut callbacks = EvaluationCallbacks {
-            sensor: self.user_sensor_callback.as_mut(),
-            actuator: self.user_actuator_callback.as_mut(),
-            control: self.control_callback.as_mut(),
-        };
-        #[cfg(feature = "rust-engine")]
-        let result = {
-            self.inner.drag = drag;
-            self.inner
-                .forward_with_callbacks(&self.model, &mut callbacks)
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        let result = self.inner.forward_with_drag(drag, &mut callbacks);
-        self.finish_callback_evaluation(result)
-    }
-
-    fn finish_callback_evaluation(&mut self, result: Result<(), String>) -> Result<(), String> {
-        let sensor_result = self
-            .user_sensor_callback
-            .as_mut()
-            .map_or(Ok(()), UserSensorCallback::finish);
-        let actuator_result = self
-            .user_actuator_callback
-            .as_mut()
-            .map_or(Ok(()), UserActuatorCallback::finish);
-        let control_result = self
-            .control_callback
-            .as_mut()
-            .map_or(Ok(()), ControlCallback::finish);
-        result
-            .and(sensor_result)
-            .and(actuator_result)
-            .and(control_result)
-    }
-
-    fn apply_mocap_drag(&mut self, drag: Drag) -> bool {
-        let Some(id) = self.body_mocap_ids.get(drag.body).copied().flatten() else {
-            return false;
-        };
-        self.kinematics();
-        let point = self.body_poses()[drag.body].transform_point(&drag.local_point.into());
-        let offset = drag.target - point.coords;
-        for (coordinate, delta) in self.mocap_pos_mut()[3 * id..3 * id + 3]
-            .iter_mut()
-            .zip(offset.iter())
-        {
-            *coordinate += delta;
-        }
-        true
-    }
-
-    pub fn reset(&mut self) {
-        self.drag = None;
-        #[cfg(feature = "rust-engine")]
-        {
-            self.inner = RustData::new(&self.model);
-            self.userdata.fill(0.);
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.reset();
-    }
-
-    pub fn reset_keyframe(&mut self, index: usize) -> Result<(), String> {
-        #[cfg(feature = "rust-engine")]
-        {
-            self.inner.reset_keyframe(&self.model, index)?;
-            self.userdata.fill(0.);
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.reset_keyframe(index)?;
-        self.drag = None;
-        Ok(())
-    }
-
-    pub fn kinematics(&mut self) {
-        #[cfg(feature = "rust-engine")]
-        self.inner.kinematics(&self.model);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.kinematics();
-    }
-
-    pub fn normalize_quaternions(&mut self) {
-        #[cfg(feature = "rust-engine")]
-        self.inner.normalize_quaternions(&self.model);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.normalize_quaternions();
-    }
-
-    pub fn set_controller_reference(&mut self, index: usize) -> Result<(), String> {
-        #[cfg(feature = "rust-engine")]
-        {
-            if index >= self.model.controllers.len() {
-                return Err("Unknown controller".into());
-            }
-            self.inner.set_controller_reference(&self.model, index);
-            Ok(())
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.set_controller_reference(index)
-    }
-
-    pub fn time(&self) -> f64 {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.time;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.time()
-    }
-
-    pub fn body_poses(&self) -> &[Pose] {
-        &self.inner.body_poses
-    }
-    pub fn geom_poses(&self) -> &[Pose] {
-        &self.inner.geom_poses
-    }
-    pub fn site_poses(&self) -> &[Pose] {
-        &self.inner.site_poses
-    }
-    /// World-space vertex positions indexed by each compiled flex's vertex range.
-    pub fn flex_positions(&self) -> &[nalgebra::Vector3<f64>] {
-        &self.inner.flex_positions
-    }
-
-    /// Current boxes in element order for a rectangular rod. Other flexes have no boxes.
-    /// An element whose endpoints coincide has no current box.
-    pub fn flex_boxes(&self, id: usize) -> Vec<Option<crate::FlexBox>> {
-        #[cfg(feature = "rust-engine")]
-        {
-            self.model
-                .flexes
-                .get(id)
-                .map_or_else(Vec::new, |flex| self.inner.rod_boxes(&self.model, flex))
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.flex_boxes(id)
-    }
-
-    /// Current world-space path, with pulley markers separating branches.
-    /// Fixed tendons have an empty path.
-    pub fn tendon_path(&self, id: usize) -> Option<&[crate::TendonPoint]> {
-        self.inner.tendon_path(id)
-    }
-
-    /// Impedance of the most recent active limit row for this tendon.
-    pub fn tendon_limit_impedance(&self, id: usize) -> Option<f64> {
-        self.inner.tendon_limit_impedance(id)
-    }
-
-    /// Sample the hanging curve of an eligible two-site spatial tendon.
-    ///
-    /// Returns up to `points` world-space points, including endpoints. A near-vertical
-    /// tendon uses three points. The straight path remains available through `tendon_path`.
-    pub fn tendon_catenary(&self, id: usize, points: u16) -> Option<Vec<nalgebra::Vector3<f64>>> {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.tendon_catenary(&self.model, id, points);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.tendon_catenary(id, points)
-    }
-
-    /// Sensor values from the most recent forward pass. A time step samples the state
-    /// before integration, as in MuJoCo.
-    /// Potential and kinetic energy from MuJoCo's latest dynamics evaluation.
-    pub fn energy(&self) -> [f64; 2] {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.energy;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.energy()
-    }
-
-    /// L2 force differences from the last step with `fwdinv` enabled.
-    /// The first entry compares generalized constraint forces. The second
-    /// compares applied and inverse forces.
-    pub fn solver_fwdinv(&self) -> [f64; 2] {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.solver_fwdinv;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.solver_fwdinv()
-    }
-
-    pub fn sensordata(&self) -> &[f64] {
-        #[cfg(feature = "rust-engine")]
-        return &self.inner.sensordata;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.sensordata()
-    }
-
-    pub fn sensor(&self, id: usize) -> Option<&[f64]> {
-        #[cfg(feature = "rust-engine")]
-        let (address, size) = self
-            .model
-            .sensors
-            .get(id)
-            .map(|sensor| (sensor.address, sensor.dimension()))?;
-        #[cfg(not(feature = "rust-engine"))]
-        let (address, size) = self.inner.sensor_slots(id)?;
-        self.sensordata().get(address..address.checked_add(size)?)
-    }
-    pub fn camera_pose(&self, id: usize) -> Pose {
-        #[cfg(feature = "rust-engine")]
-        return self
-            .model
-            .camera_pose(&self.inner.body_poses, &self.inner.view_centers, id);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.camera_poses[id]
-    }
-
-    /// World position and unit direction of a light in `Model::lights()` order.
-    pub fn light_pose(&self, id: usize) -> (nalgebra::Vector3<f64>, nalgebra::Vector3<f64>) {
-        #[cfg(feature = "rust-engine")]
-        return self
-            .model
-            .light_pose(&self.inner.body_poses, &self.inner.view_centers, id);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.light_poses[id]
-    }
-
-    /// Number of scalars in the selected MuJoCo state.
-    pub fn state_size(&self, signature: impl Into<StateMask>) -> usize {
-        let signature = signature.into();
-        #[cfg(feature = "rust-engine")]
-        return signature
-            .components()
-            .map(|part| self.state_component_size(part))
-            .sum();
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.state_size(signature)
-    }
-
-    /// Pack state in the order used by MuJoCo's `mj_getState`.
-    pub fn state(&self, signature: impl Into<StateMask>) -> Vec<f64> {
-        let signature = signature.into();
-        #[cfg(feature = "rust-engine")]
-        {
-            let mut values = Vec::with_capacity(self.state_size(signature));
-            for component in signature.components() {
-                match component {
-                    State::History => self.inner.append_history_state(&mut values),
-                    State::EqualityActive => {
-                        values.extend(
-                            self.inner
-                                .equality_active
-                                .iter()
-                                .map(|value| f64::from(*value)),
-                        );
-                    }
-                    State::Plugin => {
-                        values.extend(self.inner.plugin_state.iter().flatten().copied())
-                    }
-                    _ => values.extend_from_slice(self.state_component_slice(component)),
-                }
-            }
-            values
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.state(signature)
-    }
-
-    /// Restore packed state for this compiled model. Call `forward` to update derived values.
-    /// Invalid input leaves the state unchanged.
-    pub fn set_state(
-        &mut self,
-        signature: impl Into<StateMask>,
-        values: &[f64],
-    ) -> Result<(), String> {
-        let signature = signature.into();
-        #[cfg(feature = "rust-engine")]
-        {
-            validate_state_mask(
-                signature,
-                self.state_size(signature),
-                values,
-                |component| self.state_component_size(component),
-                |history| self.inner.validate_history_state(history),
-            )?;
-            let mut remaining = values;
-            for component in signature.components() {
-                let (values, rest) = remaining.split_at(self.state_component_size(component));
-                self.restore_state_component(component, values);
-                remaining = rest;
-            }
-            Ok(())
-        }
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.set_state(signature, values)
-    }
-
-    #[cfg(feature = "rust-engine")]
-    fn state_component_size(&self, component: State) -> usize {
-        match component {
-            State::History => self.inner.history_state_size(),
-            State::EqualityActive => self.inner.equality_active.len(),
-            State::Plugin => self.inner.plugin_state.iter().map(Vec::len).sum(),
-            _ => self.state_component_slice(component).len(),
-        }
-    }
-
-    #[cfg(feature = "rust-engine")]
-    fn state_component_slice(&self, component: State) -> &[f64] {
-        match component {
-            State::Time => std::slice::from_ref(&self.inner.time),
-            State::Position => &self.inner.qpos,
-            State::Velocity => &self.inner.qvel,
-            State::Activation => &self.inner.act,
-            State::Plastic => &self.inner.plastic,
-            State::Warmstart => &self.inner.warmstart,
-            State::Control => &self.inner.ctrl,
-            State::AppliedForce => &self.inner.applied_force,
-            State::AppliedBodyWrench => self.inner.applied_body_wrenches.as_flattened(),
-            State::MocapPosition => &self.inner.mocap_pos,
-            State::MocapQuaternion => &self.inner.mocap_quat,
-            State::UserData => &self.userdata,
-            State::EqualityActive | State::Plugin | State::History => unreachable!(),
-        }
-    }
-
-    #[cfg(feature = "rust-engine")]
-    fn restore_state_component(&mut self, component: State, values: &[f64]) {
-        let target = match component {
-            State::Time => std::slice::from_mut(&mut self.inner.time),
-            State::Position => &mut self.inner.qpos,
-            State::Velocity => &mut self.inner.qvel,
-            State::Activation => &mut self.inner.act,
-            State::Plastic => &mut self.inner.plastic,
-            State::Warmstart => &mut self.inner.warmstart,
-            State::Control => &mut self.inner.ctrl,
-            State::AppliedForce => &mut self.inner.applied_force,
-            State::AppliedBodyWrench => self.inner.applied_body_wrenches.as_flattened_mut(),
-            State::MocapPosition => &mut self.inner.mocap_pos,
-            State::MocapQuaternion => &mut self.inner.mocap_quat,
-            State::UserData => &mut self.userdata,
-            State::History => return self.inner.restore_history_state(values),
-            State::EqualityActive => {
-                for (active, value) in self.inner.equality_active.iter_mut().zip(values) {
-                    *active = *value == 1.;
-                }
-                return;
-            }
-            State::Plugin => {
-                for (target, value) in self.inner.plugin_state.iter_mut().flatten().zip(values) {
-                    *target = *value;
-                }
-                return;
-            }
-        };
-        target.copy_from_slice(values);
-    }
-}
-
-macro_rules! state_slices {
-    ($(($read:ident, $write:ident)),*) => {
-        impl Data {
-            $(
-                pub fn $read(&self) -> &[f64] {
-                    #[cfg(feature = "rust-engine")]
-                    return &self.inner.$read;
-                    #[cfg(not(feature = "rust-engine"))]
-                    self.inner.$read()
-                }
-                pub fn $write(&mut self) -> &mut [f64] {
-                    #[cfg(feature = "rust-engine")]
-                    return &mut self.inner.$read;
-                    #[cfg(not(feature = "rust-engine"))]
-                    self.inner.$write()
-                }
-            )*
-        }
-    };
-}
-
-state_slices!(
-    (qpos, qpos_mut),
-    (qvel, qvel_mut),
-    (ctrl, ctrl_mut),
-    (mocap_pos, mocap_pos_mut),
-    (mocap_quat, mocap_quat_mut)
-);
-
-impl Data {
-    /// World-frame force followed by torque at the center of mass, in body ID order.
-    pub fn applied_body_wrenches(&self) -> &[[f64; 6]] {
-        #[cfg(feature = "rust-engine")]
-        return &self.inner.applied_body_wrenches;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.applied_body_wrenches()
-    }
-
-    /// Mutably access the applied body wrenches. Entry zero is reserved for the world.
-    pub fn applied_body_wrenches_mut(&mut self) -> &mut [[f64; 6]] {
-        #[cfg(feature = "rust-engine")]
-        return &mut self.inner.applied_body_wrenches;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.applied_body_wrenches_mut()
-    }
-
-    /// Add the generalized force from a world-frame force and torque at a world point.
-    ///
-    /// The target has one entry per velocity coordinate. Refresh kinematics after
-    /// editing positions before calling this method.
-    pub fn apply_force_torque(
-        &self,
-        body: usize,
-        force: nalgebra::Vector3<f64>,
-        torque: nalgebra::Vector3<f64>,
-        point: nalgebra::Vector3<f64>,
-        target: &mut [f64],
-    ) -> Result<(), String> {
-        if body >= self.body_poses().len() {
-            return Err("Unknown MuJoCo body".into());
-        }
-        if target.len() != self.qvel().len() {
-            return Err("Generalized force target must match the velocity dimension".into());
-        }
-        if force
-            .iter()
-            .chain(torque.iter())
-            .chain(point.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err("MuJoCo force, torque, and point must be finite".into());
-        }
-        #[cfg(feature = "rust-engine")]
-        self.inner
-            .apply_force_torque(&self.model, body, force, torque, point, target);
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner
-            .apply_force_torque(body, force, torque, point, target);
-        Ok(())
-    }
-
-    pub fn qacc(&self) -> &[f64] {
-        #[cfg(feature = "rust-engine")]
-        return &self.inner.qacc;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.qacc()
-    }
-    pub fn actuator_force(&self) -> &[f64] {
-        #[cfg(feature = "rust-engine")]
-        return &self.inner.actuator_force;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.actuator_force()
-    }
 }
 
 pub(crate) fn validate_state(len: usize, values: &[f64]) -> Result<(), String> {
@@ -938,161 +165,3309 @@ fn pose_frame(pose: &Pose) -> crate::view::Frame {
     }
 }
 
-impl crate::view::ModelView for Model {
-    type Data = Data;
+macro_rules! state_slices {
+    ($rust:meta, $native:meta; $(($read:ident, $write:ident)),*) => {
+        impl Data {
+            #[cfg($rust)]
+            fn derivative_scratch(&self) -> Self {
+                Self {
+                    inner: RustData::new(&self.model),
+                    model: self.model.clone(),
+                    userdata: self.userdata.clone(),
+                    body_mocap_ids: self.body_mocap_ids.clone(),
+                    drag: None,
+                    split_pending: false,
+                    user_sensor_callback: None,
+                    user_actuator_callback: None,
+                    control_callback: None,
+                }
+            }
 
-    fn object_id(&self, kind: crate::view::ObjectKind, name: &str) -> Option<usize> {
-        use crate::view::ObjectKind;
-        match kind {
-            ObjectKind::Actuator => self.actuator_id(name),
-            ObjectKind::Body => self.body_id(name),
-            ObjectKind::Camera => self.camera_id(name),
-            ObjectKind::Geom => self.geom_id(name),
-            ObjectKind::Joint => self.joint_id(name),
-            ObjectKind::Plugin => self.controller_id(name),
-            ObjectKind::Site => self.site_id(name),
+            /// Differentiate inverse dynamics at the current position and velocity and
+            /// the supplied acceleration. Subtract actuator forces when requested.
+            /// Each row corresponds to one perturbed DOF, as in `mjd_inverseFD`.
+            /// The current simulation state and cached outputs are preserved.
+            pub fn inverse_fd(&mut self, acceleration: &[f64], eps: f64, subtract_actuation: bool) -> Result<InverseDerivatives, String> {
+                validate_state(self.qvel().len(), acceleration)?;
+                if !eps.is_finite() || eps <= 0. {
+                    return Err("Inverse perturbation must be finite and positive".into());
+                }
+                #[cfg($rust)]
+                let mut scratch = {
+                    let mut scratch = self.derivative_scratch();
+                    scratch.set_state(StateMask::INTEGRATION, &self.state(StateMask::INTEGRATION))?;
+                    scratch
+                };
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: None,
+                };
+                #[cfg($rust)]
+                let result = scratch.inner.inverse_fd(&self.model, acceleration, eps, subtract_actuation, &mut callbacks);
+                #[cfg($native)]
+                let result = self.inner.inverse_fd(acceleration, eps, subtract_actuation, &mut callbacks);
+                self.finish_callback_evaluation(Ok(()))?;
+                result
+            }
+
+            /// Finite-difference state and sensor Jacobians for a single step.
+            ///
+            /// Uses centered differences if requested and feasible within control limits.
+            /// The simulation state and cached outputs stay intact. Registered callbacks
+            /// run repeatedly on scratch data and should be deterministic.
+            /// The Rust backend starts each perturbation with the same plastic rest references.
+            pub fn transition_fd(&mut self, eps: f64, centered: bool) -> Result<Transition, String> {
+                if !eps.is_finite() || eps <= 0. {
+                    return Err("Transition perturbation must be finite and positive".into());
+                }
+                if self.state_size(State::History) != 0 {
+                    return Err("Transition derivatives require a state without history".into());
+                }
+                #[cfg($rust)]
+                {
+                    if self.model.integrator == crate::mjcf::Integrator::RungeKutta || self.model.sleep {
+                        return Err("Transition derivatives do not support RK4 or sleeping".into());
+                    }
+                    let mut scratch = self.derivative_scratch();
+                    scratch.user_sensor_callback = self.user_sensor_callback.take();
+                    scratch.user_actuator_callback = self.user_actuator_callback.take();
+                    scratch.control_callback = self.control_callback.take();
+                    let initial = self.state(StateMask::INTEGRATION);
+                    let result = transition::rust::evaluate(&mut scratch, &self.model, &initial, eps, centered);
+                    self.user_sensor_callback = scratch.user_sensor_callback;
+                    self.user_actuator_callback = scratch.user_actuator_callback;
+                    self.control_callback = scratch.control_callback;
+                    result
+                }
+                #[cfg($native)]
+                {
+                    if self.state_size(State::Plastic) != 0 {
+                        return Err("Native transition derivatives require a state without plasticity".into());
+                    }
+                    let mut callbacks = EvaluationCallbacks {
+                        sensor: self.user_sensor_callback.as_mut(),
+                        actuator: self.user_actuator_callback.as_mut(),
+                        control: self.control_callback.as_mut(),
+                    };
+                    let result = self.inner.transition_fd(eps, centered, &mut callbacks);
+                    self.finish_callback_evaluation(Ok(()))?;
+                    result
+                }
+            }
+
+            /// Build the joint-space mass matrix from the current kinematics.
+            pub fn make_m(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    self.inner.make_m(&self.model);
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.make_m()
+            }
+
+            /// Factor the current mass matrix for subsequent solves.
+            pub fn factor_m(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.factor_prepared_mass();
+                #[cfg($native)]
+                self.inner.factor_m()
+            }
+
+            /// Dense row-major joint-space inertia from the last dynamics evaluation.
+            /// Call `forward` or `step1` after editing positions to refresh the matrix.
+            pub fn full_m(&self) -> Vec<f64> {
+                self.inner.mass_matrix_trace()
+            }
+
+            /// Multiply a velocity vector by the current joint-space inertia.
+            pub fn mul_m(&self, vector: &[f64]) -> Result<Vec<f64>, String> {
+                validate_state(self.qvel().len(), vector)?;
+                #[cfg($rust)]
+                return Ok(self.inner.mul_m(vector));
+                #[cfg($native)]
+                Ok(self.inner.mul_m(vector, false))
+            }
+
+            /// Multiply by the factor `sqrt(D) L` of `M = Lᵀ D L`.
+            pub fn mul_m2(&self, vector: &[f64]) -> Result<Vec<f64>, String> {
+                validate_state(self.qvel().len(), vector)?;
+                #[cfg($rust)]
+                return Ok(self.inner.mul_m2(&self.model, vector));
+                #[cfg($native)]
+                Ok(self.inner.mul_m(vector, true))
+            }
+
+            /// Solve `M x = rhs` for one or more consecutive vectors of length nv.
+            pub fn solve_m(&mut self, rhs: &[f64]) -> Result<Vec<f64>, String> {
+                self.solve_mass(rhs, false, None)
+            }
+
+            /// Apply `sqrt(inv(D)) inv(Lᵀ)` to consecutive right-hand sides.
+            /// Supply a custom diagonal scale to replace `sqrt(inv(D))`.
+            pub fn solve_m2(&mut self, rhs: &[f64], scale: Option<&[f64]>) -> Result<Vec<f64>, String> {
+                self.solve_mass(rhs, true, scale)
+            }
+
+            fn solve_mass(&mut self, rhs: &[f64], half: bool, scale: Option<&[f64]>) -> Result<Vec<f64>, String> {
+                let nv = self.qvel().len();
+                if !rhs.is_empty() && (nv == 0 || !rhs.len().is_multiple_of(nv) || rhs.len() > i32::MAX as usize) {
+                    return Err("Expected a sequence of complete generalized force vectors".into());
+                }
+                validate_state(rhs.len(), rhs)?;
+                if let Some(scale) = scale {
+                    validate_state(nv, scale)?;
+                }
+                #[cfg($rust)]
+                return Ok(self.inner.solve_mass(&self.model, rhs, half, scale));
+                #[cfg($native)]
+                Ok(self.inner.solve_mass(rhs, half, scale))
+            }
+
+            /// Prepare frames, inertia, collisions and constraints for inverse dynamics.
+            pub fn inv_position(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.inv_position(&self.model);
+                #[cfg($native)]
+                self.inner.inv_position()
+            }
+
+            /// Refresh velocity, bias, passive forces and constraint references
+            /// after inv_position. MuJoCo shares this computation with fwd_velocity.
+            pub fn inv_velocity(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.fwd_velocity(&self.model);
+                #[cfg($native)]
+                self.inner.inv_velocity()
+            }
+
+            /// Update constraint forces at the current qacc, leaving qacc and
+            /// qfrc_inverse unchanged. Set qacc_mut() before calling this stage.
+            pub fn inv_constraint(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    self.inner.inv_constraint();
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.inv_constraint()
+            }
+
+            /// Return the generalized forces required for the supplied acceleration.
+            ///
+            /// Uses the current position and velocity. Time, position, velocity and the
+            /// stored acceleration remain available for subsequent forward simulation.
+            pub fn inverse_dynamics(&mut self, acceleration: &[f64]) -> Result<Vec<f64>, String> {
+                self.inverse_skip(acceleration,crate::DynamicsSkip::None,true)
+            }
+
+            /// Evaluate inverse dynamics using the unchanged stages of a prior solve.
+            /// Reuse Position after changing velocity, or Velocity when changing only
+            /// acceleration. Sensor callbacks see the supplied acceleration during
+            /// the acceleration stage. The stored acceleration is preserved.
+            pub fn inverse_skip(&mut self, acceleration:&[f64],skip:crate::DynamicsSkip,skip_sensors:bool)->Result<Vec<f64>,String>{
+                validate_state(self.qvel().len(), acceleration)?;
+                self.split_pending=false;
+                let mut callbacks=EvaluationCallbacks{
+                    sensor:if skip_sensors {None} else {self.user_sensor_callback.as_mut()},
+                    ..Default::default()
+                };
+                #[cfg($rust)]
+                let result=self.inner.inverse_skip(&self.model,acceleration,skip,skip_sensors,&mut callbacks);
+                #[cfg($native)]
+                let result=self.inner.inverse_skip(acceleration,skip,skip_sensors,&mut callbacks);
+                self.finish_callback_evaluation(result)?;
+                Ok(self.qfrc_inverse().to_vec())
+            }
+
+            jacobian_methods!($rust, $native);
+
+            /// Compute the translational and rotational Jacobians of a world-space point.
+            /// Each output is a row-major 3-by-nv matrix. Refresh kinematics after editing positions.
+            pub fn jac(&self, point: [f64; 3], body: usize, linear: &mut [f64], angular: &mut [f64]) -> Result<(), String> {
+                let nv = self.qvel().len();
+                if body >= self.body_poses().len() {
+                    return Err("Unknown MuJoCo body".into());
+                }
+                if !point.iter().all(|value| value.is_finite()) {
+                    return Err("MuJoCo Jacobian point must be finite".into());
+                }
+                if linear.len() != 3 * nv || angular.len() != 3 * nv {
+                    return Err("Expected two row-major 3-by-nv matrices for the MuJoCo Jacobian".into());
+                }
+                #[cfg($rust)]
+                {
+                    linear.fill(0.);
+                    angular.fill(0.);
+                    for &dof in &self.model.bodies[body].ancestors {
+                        let (translation, rotation) = self.inner.jacobian_column(dof, point.into());
+                        for axis in 0..3 {
+                            linear[axis * nv + dof] = translation[axis];
+                            angular[axis * nv + dof] = rotation[axis];
+                        }
+                    }
+                }
+                #[cfg($native)]
+                self.inner.point_jacobian(body, point, linear, angular);
+                Ok(())
+            }
+
+            /// Query signed separation and nearest surface points using the current geom poses.
+            /// Contact filtering is ignored. Refresh poses after editing positions.
+            pub fn geom_distance(&mut self, first: usize, second: usize, cutoff: f64) -> Result<crate::GeomDistance, String> {
+                if !cutoff.is_finite() { return Err("Distance cutoff must be finite".into()); }
+                #[cfg($rust)]
+                {
+                    let model = &self.model;
+                    if first >= model.geoms.len() || second >= model.geoms.len() {
+                        return Err("Invalid geom ID".into());
+                    }
+                    let hit = crate::collision::geometry_query::geom_distance_witness(
+                        model, &self.inner.geom_poses, first, second, cutoff
+                    );
+                    Ok(match hit {
+                        Some(hit) => crate::GeomDistance { distance: hit.distance, points: hit.points.map(Into::into) },
+                        None => crate::GeomDistance { distance: cutoff, points: [[0.; 3]; 2] },
+                    })
+                }
+                #[cfg($native)]
+                self.inner.geom_distance(first, second, cutoff)
+            }
+
+            /// Test a world-space point against a site at its current pose.
+            pub fn inside_site(&self, site: usize, point: [f64; 3]) -> Result<bool, String> {
+                if !point.iter().all(|v| v.is_finite()) { return Err("Point must be finite".into()); }
+                #[cfg($rust)]
+                {
+                    if site >= self.model.sites.len() { return Err("Invalid site ID".into()); }
+                    Ok(self.inner.inside_site(&self.model, site, point.into()))
+                }
+                #[cfg($native)]
+                self.inner.inside_site(site, point)
+            }
+
+            /// Cast rays from a common origin in input order. A zero direction misses.
+            /// The cutoff culls distant geom bounds for bodies with a collision BVH.
+            pub fn multi_ray(&mut self, origin: [f64; 3], directions: &[[f64; 3]], options: crate::RayOptions, cutoff: f64) -> Result<Vec<Option<crate::RayHit>>, String> {
+                if !origin.iter().all(|v| v.is_finite()) || !cutoff.is_finite()
+                    || directions.iter().any(|d| !nalgebra::Vector3::from(*d).norm().is_finite()) {
+                    return Err("Ray origin, directions and cutoff must be finite".into());
+                }
+                if directions.len() > i32::MAX as usize / 3 || options.exclude_body.is_some_and(|id| i32::try_from(id).is_err()) {
+                    return Err("Ray count or body index exceeds native range".into());
+                }
+                if directions.is_empty() { return Ok(Vec::new()); }
+                #[cfg($rust)]
+                return Ok(self.inner.multi_ray(&self.model, origin, directions, options, cutoff));
+                #[cfg($native)]
+                Ok(self.inner.multi_ray(origin, directions, options, cutoff))
+            }
+
+            /// Intersect one geom regardless of visibility, body or intervening objects.
+            /// Native MuJoCo exposes SDF intersections only through scene rays.
+            pub fn ray_geom(&self, id: usize, origin: [f64; 3], direction: [f64; 3]) -> Result<Option<crate::RayHit>, String> {
+                let norm = nalgebra::Vector3::from(direction).norm();
+                if !origin.iter().all(|value| value.is_finite()) || !norm.is_finite() || norm < 1e-15 {
+                    return Err("Geom ray requires a finite origin and a finite, nonzero direction".into());
+                }
+                #[cfg($rust)]
+                return self.inner.ray_geom(&self.model, id, origin, direction);
+                #[cfg($native)]
+                self.inner.ray_geom(id, origin, direction)
+            }
+
+            /// Cast a ray against the current geom poses. Call `kinematics` after editing positions.
+            pub fn ray(&self, origin: [f64; 3], direction: [f64; 3], options: crate::RayOptions) -> Result<Option<crate::RayHit>, String> {
+                let norm = nalgebra::Vector3::from(direction).norm();
+                if !origin.iter().all(|value| value.is_finite()) || !norm.is_finite() || norm < 1e-15 {
+                    return Err("MuJoCo ray requires a finite origin and a finite, nonzero direction".into());
+                }
+                if options.exclude_body.is_some_and(|id| i32::try_from(id).is_err()) {
+                    return Err("MuJoCo ray body ID exceeds the model index range".into());
+                }
+                #[cfg($rust)]
+                let hit = self.inner.ray(&self.model, origin, direction, options);
+                #[cfg($native)]
+                let hit = self.inner.ray(origin, direction, options);
+                Ok(hit)
+            }
+
+            $(
+                pub fn $read(&self) -> &[f64] {
+                    #[cfg($rust)]
+                    return &self.inner.$read;
+                    #[cfg($native)]
+                    self.inner.$read()
+                }
+                pub fn $write(&mut self) -> &mut [f64] {
+                    #[cfg($rust)]
+                    return &mut self.inner.$read;
+                    #[cfg($native)]
+                    self.inner.$write()
+                }
+            )*
         }
-    }
-    fn nq(&self) -> usize {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.qpos0.len();
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.dimensions().0
-    }
-    fn nv(&self) -> usize {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.nv;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.dimensions().1
-    }
-    fn ngeom(&self) -> usize {
-        self.scene.geoms.len()
-    }
-    fn joint_type(&self, joint: usize) -> crate::view::JointType {
-        use crate::{JointKind, view::JointType};
-        match self.scene.joints[joint].1 {
-            JointKind::Free => JointType::Free,
-            JointKind::Ball => JointType::Ball,
-            JointKind::Slide => JointType::Slide,
-            JointKind::Hinge => JointType::Hinge,
-        }
-    }
-    fn joint_qposadr(&self, joint: usize) -> usize {
-        self.scene.joints[joint].2
-    }
-    fn joint_dofadr(&self, joint: usize) -> usize {
-        self.scene.joints[joint].3
-    }
-    fn body_parent(&self, body: usize) -> usize {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.bodies[body].parent;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.body_parent(body)
-    }
-    fn geom_body(&self, geom: usize) -> usize {
-        self.scene.geoms[geom].body
-    }
-    fn geom_type(&self, geom: usize) -> crate::view::GeomType {
-        use crate::{Shape, view::GeomType};
-        match self.scene.geoms[geom].shape {
-            Shape::Plane => GeomType::Plane,
-            Shape::HeightField(_) => GeomType::HeightField,
-            Shape::Sphere => GeomType::Sphere,
-            Shape::Capsule => GeomType::Capsule,
-            Shape::Ellipsoid => GeomType::Ellipsoid,
-            Shape::Cylinder => GeomType::Cylinder,
-            Shape::Box => GeomType::Box,
-            Shape::Mesh(_) => GeomType::Mesh,
-        }
-    }
-    fn geom_size(&self, geom: usize) -> [f64; 3] {
-        self.scene.geoms[geom].size.into()
-    }
-    fn geom_collides(&self, geom: usize) -> bool {
-        #[cfg(feature = "rust-engine")]
-        return {
-            let geom = &self.inner.geoms[geom];
-            geom.contype != 0 || geom.conaffinity != 0
-        };
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.geom_collision(geom).0
-    }
-    fn geom_margin(&self, geom: usize) -> f64 {
-        #[cfg(feature = "rust-engine")]
-        return self.inner.geoms[geom].softness.margin;
-        #[cfg(not(feature = "rust-engine"))]
-        self.inner.geom_collision(geom).1
-    }
-    fn geom_mesh_vertices(&self, geom: usize) -> Vec<[f64; 3]> {
-        match self.scene.geoms[geom].shape {
-            crate::Shape::Mesh(mesh) => self.scene.meshes[mesh]
-                .vertices
-                .iter()
-                .map(|v| [v.x, v.y, v.z])
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-    fn actuator_controls(&self, actuator: usize) -> std::ops::Range<usize> {
-        Model::actuator_controls(self, actuator).unwrap_or(0..0)
-    }
-    fn make_data(&self) -> Result<Data, String> {
-        Model::make_data(self)
-    }
+    };
 }
 
-impl crate::view::DataView for Data {
-    fn qpos(&self) -> &[f64] {
-        Data::qpos(self)
-    }
-    fn qpos_mut(&mut self) -> &mut [f64] {
-        Data::qpos_mut(self)
-    }
-    fn qvel(&self) -> &[f64] {
-        Data::qvel(self)
-    }
-    fn qvel_mut(&mut self) -> &mut [f64] {
-        Data::qvel_mut(self)
-    }
-    fn ctrl(&self) -> &[f64] {
-        Data::ctrl(self)
-    }
-    fn ctrl_mut(&mut self) -> &mut [f64] {
-        Data::ctrl_mut(self)
-    }
-    fn body_frame(&self, body: usize) -> crate::view::Frame {
-        pose_frame(&self.body_poses()[body])
-    }
-    fn body_quat(&self, body: usize) -> [f64; 4] {
-        let q = self.body_poses()[body].rotation.quaternion();
-        [q.w, q.i, q.j, q.k]
-    }
-    fn geom_frame(&self, geom: usize) -> crate::view::Frame {
-        pose_frame(&self.geom_poses()[geom])
-    }
-    fn site_frame(&self, site: usize) -> crate::view::Frame {
-        pose_frame(&self.site_poses()[site])
-    }
-    fn camera_frame(&self, camera: usize) -> crate::view::Frame {
-        pose_frame(&self.camera_pose(camera))
-    }
-    fn contacts(&self) -> Vec<crate::view::ContactRecord> {
-        self.inner.contact_records()
-    }
-    fn forward(&mut self) -> Result<(), String> {
-        Data::forward(self)
-    }
-    fn step(&mut self) -> Result<(), String> {
-        Data::step(self)
-    }
-    fn normalize_quaternions(&mut self) {
-        Data::normalize_quaternions(self)
-    }
-    fn set_controller_reference(&mut self, plugin: usize, _joints: &[usize]) -> Result<(), String> {
-        // Both engines read the controller's configured joints themselves.
-        Data::set_controller_reference(self, plugin)
-    }
+// Each backend instantiates the same public methods with its own owned model and data.
+macro_rules! define_simulation {
+    ($rust:meta, $native:meta) => {
+        use super::*;
+        #[cfg($native)]
+        use crate::native as backend;
+        #[cfg($rust)]
+        use crate::{dynamics::Data as RustData, mjcf::Model as RustModel};
+
+        pub struct Model {
+            #[cfg($rust)]
+            pub(super) inner: Rc<RustModel>,
+            #[cfg($rust)]
+            original_mjb: Option<Vec<u8>>,
+            #[cfg($native)]
+            inner: Rc<backend::Model>,
+            scene: Scene,
+        }
+
+        impl Model {
+            #[cfg(all(test, feature = "native-bindings", $rust))]
+            pub(crate) fn collision_mesh_trace(&self) -> Vec<u64> {
+                self.inner.collision_mesh_trace()
+            }
+
+            #[cfg(all(test, feature = "native-bindings", $rust))]
+            pub(crate) fn reexport_mjb_trace(&self) -> Result<Vec<u8>, String> {
+                crate::mjb::write(&self.inner, &self.scene)
+            }
+
+            #[cfg(all(test, feature = "native-bindings", $rust))]
+            pub(crate) fn rod_weights_trace(&self) -> Vec<f64> {
+                self.inner
+                    .flexes
+                    .iter()
+                    .flat_map(|flex| flex.elasticity.rod.iter())
+                    .flat_map(|hinge| match hinge.kind {
+                        crate::mjb::RodBendKind::Single {
+                            stiffness,
+                            anisotropy,
+                            curvature,
+                            torsion,
+                            signed_half_size,
+                            ..
+                        } => vec![stiffness, anisotropy, curvature, torsion, signed_half_size],
+                        crate::mjb::RodBendKind::Pair { .. } => Vec::new(),
+                    })
+                    .collect()
+            }
+
+            #[cfg(all(test, feature = "native-bindings"))]
+            pub(crate) fn qpos0_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.qpos0.clone();
+                #[cfg($native)]
+                unsafe {
+                    std::slice::from_raw_parts(
+                        self.inner.raw().qpos0,
+                        self.inner.raw().nq.max(0) as usize,
+                    )
+                    .to_vec()
+                }
+            }
+
+            #[cfg($native)]
+            pub fn ffi(&self) -> &crate::ffi::mjModel {
+                self.inner.raw()
+            }
+
+            pub(crate) fn from_xml_path(path: &std::path::Path) -> Result<Self, String> {
+                #[cfg($rust)]
+                {
+                    let mut model = RustModel::from_file(path)?;
+                    let scene = model.take_scene();
+                    Ok(Self {
+                        inner: Rc::new(model),
+                        scene,
+                        original_mjb: None,
+                    })
+                }
+                #[cfg($native)]
+                {
+                    let inner = backend::Library::open_installed()?.load_file(path)?;
+                    let scene = inner.scene();
+                    Ok(Self { inner, scene })
+                }
+            }
+
+            pub(crate) fn from_path_document(path: &std::path::Path, bytes: &[u8], assets: &crate::Assets) -> Result<Self, String> {
+                #[cfg($rust)]
+                {
+                    let mut model = RustModel::from_file_document(path, bytes, assets)?;
+                    let scene = model.take_scene();
+                    Ok(Self { inner: Rc::new(model), scene, original_mjb: None })
+                }
+                #[cfg($native)]
+                {
+                    let inner = backend::Library::open_installed()?.load_file_document(path, bytes, assets)?;
+                    let scene = inner.scene();
+                    Ok(Self { inner, scene })
+                }
+            }
+
+            pub fn from_xml(xml: &str, assets: &Assets) -> Result<Self, String> {
+                Self::from_bytes("model.xml", xml.as_bytes(), assets)
+            }
+
+            pub fn from_bytes(entry: &str, bytes: &[u8], assets: &Assets) -> Result<Self, String> {
+                if let Some((_, extension)) = entry.rsplit_once('.')
+                    && (extension.eq_ignore_ascii_case("mjz") || extension.eq_ignore_ascii_case("zip"))
+                {
+                    return Self::from_archive(entry, bytes, assets);
+                }
+                let binary = entry
+                    .rsplit_once('.')
+                    .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mjb"));
+                let embedded = binary
+                    .then(|| crate::mjb_bundle::embed_textures(entry, bytes, assets))
+                    .transpose()?;
+                let bytes = embedded.as_deref().unwrap_or(bytes);
+                #[cfg($rust)]
+                let (inner, scene) = {
+                    let mut model = RustModel::from_bytes(entry, bytes, assets)?;
+                    let scene = model.take_scene();
+                    (Rc::new(model), scene)
+                };
+                #[cfg($native)]
+                let inner = {
+                    let library = backend::Library::open_installed()?;
+                    if binary {
+                        library.load_mjb(bytes)?
+                    } else {
+                        library.load_bundle(entry, bytes, assets)?
+                    }
+                };
+                #[cfg($native)]
+                let scene = inner.scene();
+                Ok(Self {
+                    inner,
+                    scene,
+                    #[cfg($rust)]
+                    original_mjb: embedded.map(std::borrow::Cow::into_owned),
+                })
+            }
+
+            fn from_archive(entry: &str, bytes: &[u8], assets: &Assets) -> Result<Self, String> {
+                let mut archive = crate::mjz::open_archive(entry, std::io::Cursor::new(bytes))?;
+                let root = crate::mjz::find_root(entry, &archive)?;
+                if root.ends_with(".mjb") {
+                    let model = crate::mjz::read_binary(entry, &root, &mut archive, assets)?;
+                    return Self::from_bytes(&root, &model, &Assets::new());
+                }
+                let xml = crate::mjz::read_named(entry, &mut archive, &root)?
+                    .ok_or_else(|| format!("{entry}: missing XML model {root:?}"))?;
+                let aliases = crate::mjz::urdf_aliases(entry, &root, &mut archive, &xml, assets)?;
+                let mount = crate::mjz::mount_path(entry);
+                let document = format!("{mount}/{root}");
+                #[cfg($rust)]
+                let (inner, scene) = {
+                    let mut model =
+                        RustModel::from_archive(&mount, &document, &xml, bytes, assets, &aliases)?;
+                    let scene = model.take_scene();
+                    (Rc::new(model), scene)
+                };
+                #[cfg($native)]
+                let inner = backend::Library::open_installed()?.load_archived_model(
+                    &mount,
+                    &document,
+                    bytes,
+                    assets.iter().chain(&aliases),
+                )?;
+                #[cfg($native)]
+                let scene = inner.scene();
+                Ok(Self {
+                    inner,
+                    scene,
+                    #[cfg($rust)]
+                    original_mjb: None,
+                })
+            }
+
+            pub fn make_data(&self) -> Result<Data, String> {
+                #[cfg($rust)]
+                if self.inner.arena_memory == Some(0) {
+                    return Err("Could not allocate MuJoCo data arena".into());
+                }
+                #[cfg($rust)]
+                let userdata = {
+                    let mut userdata = Vec::new();
+                    userdata
+                        .try_reserve_exact(self.inner.nuserdata)
+                        .map_err(|error| format!("Could not allocate MuJoCo userdata: {error}"))?;
+                    userdata.resize(self.inner.nuserdata, 0.);
+                    userdata
+                };
+                #[cfg($rust)]
+                let inner = RustData::new(&self.inner);
+                #[cfg($native)]
+                let inner = self.inner.make_data()?;
+                Ok(Data {
+                    inner,
+                    body_mocap_ids: self.scene.body_mocap_ids.clone(),
+                    drag: None,
+                    user_sensor_callback: None,
+                    user_actuator_callback: None,
+                    control_callback: None,
+                    split_pending: false,
+                    #[cfg($rust)]
+                    model: self.inner.clone(),
+                    #[cfg($rust)]
+                    userdata,
+                })
+            }
+
+            pub fn name(&self) -> &str {
+                &self.scene.name
+            }
+            pub fn timestep(&self) -> f64 {
+                self.scene.timestep
+            }
+            /// Global visualization settings associated with the compiled model.
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn visual(&self) -> &crate::VisualSettings {
+                &self.scene.visual
+            }
+            /// Scene bounds and scaling statistics at the model's reference pose.
+            pub fn statistics(&self) -> &crate::SceneStatistics {
+                &self.scene.statistics
+            }
+            pub fn geoms(&self) -> &[Geom] {
+                &self.scene.geoms
+            }
+            #[cfg(test)]
+            pub(crate) fn geom_bounding_radius_trace(&self, geom: usize) -> f64 {
+                #[cfg($rust)]
+                return self.inner.geom_radius(&self.inner.geoms[geom]);
+                #[cfg($native)]
+                self.inner.geom_bounding_radius_trace(geom)
+            }
+            pub fn sites(&self) -> &[Site] {
+                &self.scene.sites
+            }
+            pub fn tendons(&self) -> &[crate::TendonInfo] {
+                &self.scene.tendons
+            }
+            pub fn meshes(&self) -> &[Mesh] {
+                &self.scene.meshes
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn mesh_polygon_normals_trace(&self, mesh: usize) -> Vec<[f64; 3]> {
+                #[cfg($rust)]
+                return self.inner.mesh_polygon_normals_trace(mesh);
+                #[cfg($native)]
+                self.inner.mesh_polygon_normals_trace(mesh)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn mesh_vertex_polygons_trace(&self, mesh: usize) -> Vec<Vec<usize>> {
+                #[cfg($rust)]
+                return self.inner.mesh_vertex_polygons_trace(mesh);
+                #[cfg($native)]
+                self.inner.mesh_vertex_polygons_trace(mesh)
+            }
+            /// Per-corner attributes in the same order as `meshes()`.
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn mesh_attributes(&self) -> &[crate::MeshAttributes] {
+                &self.scene.mesh_attributes
+            }
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn materials(&self) -> &[crate::Material] {
+                &self.scene.materials
+            }
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn textures(&self) -> &[crate::Texture] {
+                &self.scene.textures
+            }
+            pub fn heightfields(&self) -> &[crate::HeightField] {
+                &self.scene.heightfields
+            }
+            pub fn flexes(&self) -> &[crate::Flex] {
+                &self.scene.flexes
+            }
+
+            pub fn skins(&self) -> &[crate::Skin] {
+                &self.scene.skins
+            }
+            pub fn cameras(&self) -> &[Camera] {
+                &self.scene.cameras
+            }
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn lights(&self) -> &[crate::Light] {
+                &self.scene.lights
+            }
+            /// Look up a nonempty name in a compiled object table. Body and XBody share IDs.
+            pub fn name2id(&self, kind: crate::ObjectType, name: &str) -> Option<usize> {
+                if name.is_empty() || name.contains('\0') { return None; }
+                #[cfg($rust)]
+                return self.inner.name2id(&self.scene, kind, name);
+                #[cfg($native)]
+                self.inner.name2id(kind, name)
+            }
+
+            /// Borrow an object's name. Unnamed objects and invalid IDs return None.
+            pub fn id2name(&self, kind: crate::ObjectType, id: usize) -> Option<&str> {
+                #[cfg($rust)]
+                return self.inner.id2name(&self.scene, kind, id);
+                #[cfg($native)]
+                self.inner.id2name(kind, id)
+            }
+
+            /// MuJoCo input signature label at a zero-based index local to the actuator.
+            pub fn actuator_input_name(&self, id: usize, input: usize) -> Option<&str> {
+                self.inner.actuator_input_name(id, input)
+            }
+
+            /// Kinematic trees in compiled model order, excluding static bodies.
+            pub fn kinematic_trees(&self) -> Vec<crate::KinematicTree> {
+                self.inner.kinematic_trees()
+            }
+
+            /// Whether the resolved constraint Jacobian mode is sparse.
+            pub fn is_sparse(&self) -> bool {
+                #[cfg($rust)]
+                return !crate::dynamics::uses_dense_jacobian(&self.inner);
+                #[cfg($native)]
+                self.inner.is_sparse()
+            }
+
+            /// Whether contact constraints use pyramidal friction cones.
+            pub fn is_pyramidal(&self) -> bool {
+                #[cfg($rust)]
+                return !self.inner.contacts.elliptic;
+                #[cfg($native)]
+                self.inner.is_pyramidal()
+            }
+
+            /// Whether PGS or no-slip refinement requires the dual problem.
+            pub fn is_dual(&self) -> bool {
+                #[cfg($rust)]
+                return matches!(self.inner.solver, crate::mjcf::Solver::ProjectedGaussSeidel)
+                    || self.inner.noslip_iterations > 0;
+                #[cfg($native)]
+                self.inner.is_dual()
+            }
+
+            /// Upstream contact capacity before filtering for two geom IDs.
+            /// MuJoCo 4.0.1 accepts a margin flag but uses the same bound for both values.
+            pub fn max_contact(&self, a: usize, b: usize, has_margin: bool) -> Option<usize> {
+                #[cfg($rust)]
+                {
+                    let _ = has_margin;
+                    crate::collision::max_contact(&self.inner, a, b)
+                }
+                #[cfg($native)]
+                self.inner.max_contact(a, b, has_margin)
+            }
+
+            /// Total mass of all bodies except the world.
+            pub fn total_mass(&self) -> f64 {
+                #[cfg($rust)]
+                return self.inner.bodies.iter().skip(1).map(|b| b.inertia.mass).sum();
+                #[cfg($native)]
+                self.inner.total_mass()
+            }
+
+            pub fn actuator_names(&self) -> impl Iterator<Item = &str> {
+                self.scene.actuator_names.iter().map(String::as_str)
+            }
+            pub fn actuator_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Actuator, name)
+            }
+            /// Control history layout by actuator ID.
+            pub fn ctrl_history_info(&self, id: usize) -> Option<crate::HistoryInfo> {
+                self.inner.history_info(crate::simulation::HistoryTarget::Control(id))
+            }
+
+            /// Sensor history layout by sensor ID.
+            pub fn sensor_history_info(&self, id: usize) -> Option<crate::HistoryInfo> {
+                self.inner.history_info(crate::simulation::HistoryTarget::Sensor(id))
+            }
+
+            /// Compiled transmission, control and activation layout and limits.
+            pub fn actuator_info(&self, id: usize) -> Option<crate::ActuatorInfo> {
+                self.inner.actuator_info(id)
+            }
+
+            /// Control slots in `Data::ctrl()` for the given actuator, in MuJoCo input order.
+            pub fn actuator_controls(&self, id: usize) -> Option<std::ops::Range<usize>> {
+                self.scene
+                    .actuator_controls
+                    .get(id)
+                    .map(|(range, _)| range.clone())
+            }
+            /// Force output slots in `Data::actuator_force()` for the given actuator.
+            pub fn actuator_outputs(&self, id: usize) -> Option<std::ops::Range<usize>> {
+                self.scene.actuator_outputs.get(id).cloned()
+            }
+            /// Labels in `Data::ctrl()` order.
+            pub fn control_names(&self) -> impl Iterator<Item = String> + '_ {
+                self.actuator_names()
+                    .zip(&self.scene.actuator_controls)
+                    .enumerate()
+                    .flat_map(|(id, (name, (slots, spec)))| {
+                        let name = if name.is_empty() {
+                            format!("Actuator {}", id + 1)
+                        } else {
+                            name.into()
+                        };
+                        let is_orientation = self.scene.actuator_outputs[id].len() == 3;
+                        let labels = ["position", "velocity", "feedforward", "voltage", "pressure"];
+                        let orientation: &[&str] = if *spec == 2 {
+                            &["w", "x", "y", "z"]
+                        } else {
+                            &["x", "y", "z"]
+                        };
+                        let mut scalar_inputs = labels
+                            .into_iter()
+                            .enumerate()
+                            .filter(move |(index, _)| spec & (1 << index) != 0)
+                            .map(|(_, input)| input);
+                        slots.clone().enumerate().map(move |(index, _)| {
+                            let input = if is_orientation {
+                                orientation.get(index).copied()
+                            } else if slots.len() > 1 {
+                                scalar_inputs.next()
+                            } else {
+                                None
+                            };
+                            if let Some(input) = input {
+                                format!("{name} {input}")
+                            } else {
+                                name.clone()
+                            }
+                        })
+                    })
+            }
+            /// Integrate generalized positions in place, including local ball and free rotations.
+            /// Negative time steps are allowed. No simulation state is accessed.
+            pub fn integrate_pos(&self, position: &mut [f64], velocity: &[f64], dt: f64) -> Result<(), String> {
+                use crate::view::ModelView;
+                validate_state(self.nq(), position)?;
+                validate_state(self.nv(), velocity)?;
+                if !dt.is_finite() {
+                    return Err("Position integration requires a finite time step".into());
+                }
+                #[cfg($rust)]
+                crate::dynamics::integrate_pos(&self.inner, position, velocity, dt);
+                #[cfg($native)]
+                self.inner.integrate_pos(position, velocity, dt);
+                Ok(())
+            }
+
+            /// Compute the velocity taking `first` to `second` in `dt`, using the shortest
+            /// rotation for ball and free joints. The result has one entry per velocity DOF.
+            pub fn differentiate_pos(&self, first: &[f64], second: &[f64], dt: f64) -> Result<Vec<f64>, String> {
+                use crate::view::ModelView;
+                validate_state(self.nq(), first)?;
+                validate_state(self.nq(), second)?;
+                if !dt.is_finite() || dt == 0. {
+                    return Err("Position differentiation requires a finite nonzero time step".into());
+                }
+                let mut velocity = vec![0.; self.nv()];
+                #[cfg($rust)]
+                crate::dynamics::differentiate_pos(&self.inner, first, second, dt, &mut velocity);
+                #[cfg($native)]
+                self.inner.differentiate_pos(first, second, dt, &mut velocity);
+                Ok(velocity)
+            }
+
+            /// Normalize every free and ball quaternion in a generalized position vector.
+            pub fn normalize_quat(&self, position: &mut [f64]) -> Result<(), String> {
+                use crate::view::ModelView;
+                validate_state(self.nq(), position)?;
+                #[cfg($rust)]
+                crate::dynamics::normalize_positions(&self.inner, position);
+                #[cfg($native)]
+                self.inner.normalize_pos(position);
+                Ok(())
+            }
+
+            pub fn joint_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Joint, name)
+            }
+            pub(crate) fn plastic_start(&self, kind: crate::ObjectType, id: usize) -> Option<usize> {
+                use crate::ObjectType::*;
+                #[cfg($rust)]
+                return match kind {
+                    Joint => self.inner.joints.get(id)?.plastic_address,
+                    Tendon => self.inner.tendons.get(id)?.plastic_address,
+                    Flex => self.inner.flexes.get(id)?.elasticity.plastic_address,
+                    _ => None,
+                };
+                #[cfg($native)]
+                {
+                    let m = self.inner.raw();
+                    let (adr, count) = match kind {
+                        Joint => (m.jnt_plasticadr, m.njnt),
+                        Tendon => (m.tendon_plasticadr, m.ntendon),
+                        Flex => (m.flex_plasticadr, m.nflex),
+                        _ => return None,
+                    };
+                    if id >= count as usize { return None; }
+                    usize::try_from(unsafe { *adr.add(id) }).ok()
+                }
+            }
+
+            pub fn joint_qpos(&self, id: usize) -> Option<std::ops::Range<usize>> {
+                let (_, kind, start, _) = *self.scene.joints.get(id)?;
+                Some(start..start + kind.widths().0)
+            }
+            pub fn joint_dofs(&self, id: usize) -> Option<std::ops::Range<usize>> {
+                let (_, kind, _, start) = *self.scene.joints.get(id)?;
+                Some(start..start + kind.widths().1)
+            }
+            pub fn body_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Body, name)
+            }
+            pub fn body_can_move(&self, id: usize) -> bool {
+                self.scene.bodies.get(id).is_some_and(|body| body.1)
+            }
+            /// Index of the mocap pose that moves this body rigidly, if any.
+            pub fn body_mocap_id(&self, id: usize) -> Option<usize> {
+                self.scene.body_mocap_ids.get(id).copied().flatten()
+            }
+            pub fn geom_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Geom, name)
+            }
+            pub fn site_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Site, name)
+            }
+            pub fn camera_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Camera, name)
+            }
+            /// Number of compiled slots, including unnamed slots reserved with nkey.
+            pub fn keyframe_count(&self) -> usize {
+                self.scene.keyframe_names.len()
+            }
+
+            /// Read a snapshot of the current contents of a keyframe slot.
+            pub fn keyframe(&self, index: usize) -> Option<crate::Keyframe> {
+                #[cfg($rust)]
+                return self.inner.keyframe_updates.borrow().get(&index)
+                    .or_else(|| self.inner.keyframes.get(index)).cloned();
+                #[cfg($native)]
+                self.inner.keyframe(index)
+            }
+
+            /// Save data from this model into an existing slot. All data instances
+            /// see the new keyframe on their next reset to that slot.
+            pub fn set_keyframe(&mut self, index: usize, data: &Data) -> Result<(), String> {
+                if index >= self.keyframe_count() {
+                    return Err("Unknown keyframe".into());
+                }
+                #[cfg($rust)]
+                {
+                    if !Rc::ptr_eq(&self.inner, &data.model) {
+                        return Err("Keyframe data belongs to another model".into());
+                    }
+                    let d = &data.inner;
+                    self.inner.keyframe_updates.borrow_mut().insert(index, crate::Keyframe {
+                        name: self.inner.keyframes[index].name.clone(),
+                        time: d.time,
+                        qpos: d.qpos.clone(),
+                        qvel: d.qvel.clone(),
+                        act: d.act.clone(),
+                        ctrl: d.ctrl.clone(),
+                        mocap_pos: d.mocap_pos.clone(),
+                        mocap_quat: d.mocap_quat.clone(),
+                        plastic: d.plastic.clone(),
+                    });
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.set_keyframe(index, &data.inner)
+            }
+
+            pub fn keyframe_id(&self, name: &str) -> Option<usize> {
+                self.scene.keyframe_names.iter().position(|value| !name.is_empty() && value == name)
+            }
+            /// Index into `State::EqualityActive` for the named constraint.
+            pub fn equality_id(&self, name: &str) -> Option<usize> {
+                self.scene.equality_names.iter().position(|value| !name.is_empty() && value == name)
+            }
+
+            /// Number of compiled plugin instances, including anonymous ones.
+            pub fn plugin_count(&self) -> usize {
+                self.scene.controller_names.len()
+            }
+
+            /// Registered implementation name for a compiled plugin instance.
+            pub fn plugin_kind(&self, id: usize) -> Option<&str> {
+                #[cfg($rust)]
+                return Some(&self.inner.plugins.get_index(id)?.1.kind);
+                #[cfg($native)]
+                self.inner.plugin_kind(id)
+            }
+
+            /// Get a plugin attribute as compiled. A recognized but unset
+            /// attribute returns an empty string. Unknown attributes return None.
+            pub fn plugin_config(&self, id: usize, attribute: &str) -> Option<&str> {
+                #[cfg($rust)]
+                {
+                    let plugin = self.inner.plugins.get_index(id)?.1;
+                    let (_, keys) = crate::builtin_plugins::layout(&plugin.kind)?;
+                    if !keys.contains(&attribute) {
+                        return None;
+                    }
+                    Some(plugin.config.get(attribute).map_or("", String::as_str))
+                }
+                #[cfg($native)]
+                self.inner.plugin_config(id, attribute)
+            }
+
+            pub fn controller_id(&self, name: &str) -> Option<usize> {
+                self.scene
+                    .controller_names
+                    .iter()
+                    .position(|value| value == name)
+            }
+
+            pub fn custom_text(&self, name: &str) -> Option<&str> {
+                self.scene
+                    .custom
+                    .text
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, text)| text.as_str())
+            }
+
+            /// The values of a named MJCF custom numeric array.
+            pub fn custom_numeric(&self, name: &str) -> Option<&[f64]> {
+                self.scene
+                    .custom
+                    .numeric
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, values)| values.as_slice())
+            }
+
+            /// The resolved objects and parameters of a named MJCF custom tuple.
+            pub fn custom_tuple(&self, name: &str) -> Option<&[crate::TupleElement]> {
+                self.scene
+                    .custom
+                    .tuples
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, elements)| elements.as_slice())
+            }
+
+            /// The compiled number of user values per object of this type.
+            pub fn object_user_width(&self, kind: crate::ObjectType) -> Option<usize> {
+                self.scene.user_data.width(kind)
+            }
+
+            /// The compiled user values for an object, including any zero padding.
+            pub fn object_user(&self, kind: crate::ObjectType, id: usize) -> Option<&[f64]> {
+                self.scene.user_data.row(kind, id)
+            }
+
+            pub fn sensors(&self) -> &[crate::SensorInfo] {
+                &self.scene.sensors
+            }
+
+            pub fn sensor_id(&self, name: &str) -> Option<usize> {
+                self.name2id(crate::ObjectType::Sensor, name)
+            }
+
+            pub fn to_hermetic_mjb(&self) -> Result<Vec<u8>, String> {
+                #[cfg($rust)]
+                if let Some(texture) = self.scene.textures.iter().find(|texture| texture.width == 0) {
+                    return Err(format!("Missing bytes for referenced texture {:?}", texture.name));
+                }
+                #[cfg($rust)]
+                return match &self.original_mjb {
+                    Some(bytes) => crate::mjb::export_with_keyframes(&self.inner, bytes),
+                    None => crate::mjb::write(&self.inner, &self.scene),
+                };
+                #[cfg($native)]
+                self.inner.to_hermetic_mjb()
+            }
+        }
+
+        pub struct Data {
+            #[cfg($rust)]
+            inner: RustData,
+            #[cfg($native)]
+            inner: backend::Data,
+            #[cfg($rust)]
+            model: Rc<RustModel>,
+            #[cfg($rust)]
+            userdata: Vec<f64>,
+            body_mocap_ids: Rc<[Option<usize>]>,
+            user_sensor_callback: Option<UserSensorCallback>,
+            user_actuator_callback: Option<UserActuatorCallback>,
+            control_callback: Option<ControlCallback>,
+            split_pending: bool,
+            pub drag: Option<Drag>,
+        }
+
+        impl Data {
+            #[cfg(all(test, $rust, feature = "native-bindings"))]
+            pub(crate) fn set_ipc_trace_state(&mut self, multiplier: &[f64], age: &[i32]) {
+                self.inner.set_ipc_trace_state(multiplier, age);
+            }
+
+            #[cfg(all(test, $rust, feature = "native-bindings"))]
+            pub(crate) fn noslip_delassus_trace(&self) -> Vec<f64> {
+                self.inner.noslip_delassus_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust, feature = "native-bindings"))]
+            pub(crate) fn noslip_rhs_trace(&self) -> Vec<f64> {
+                self.inner.noslip_rhs_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust, feature = "native-bindings"))]
+            pub(crate) fn noslip_whitened_trace(&self) -> Vec<f64> {
+                self.inner.noslip_whitened_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust, feature = "native-bindings"))]
+            pub(crate) fn noslip_factor_trace(&self) -> Vec<f64> {
+                self.inner.noslip_factor_trace().to_vec()
+            }
+
+            #[cfg(all(test, $native, feature = "rust-engine"))]
+            pub(crate) fn noslip_delassus_trace(&self) -> Vec<f64> {
+                self.inner.noslip_delassus_trace()
+            }
+
+            #[cfg(all(test, $native, feature = "rust-engine"))]
+            pub(crate) fn noslip_rhs_trace(&self) -> Vec<f64> {
+                self.inner.noslip_rhs_trace()
+            }
+
+            #[cfg(all(test, $native, feature = "rust-engine"))]
+            pub(crate) fn noslip_whitened_trace(&self) -> Vec<f64> {
+                self.inner.noslip_whitened_trace()
+            }
+
+            #[cfg(all(test, $native, feature = "rust-engine"))]
+            pub(crate) fn noslip_factor_trace(&self) -> Vec<f64> {
+                self.inner.noslip_factor_trace()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn generalized_constraint_force_trace(&self) -> &[f64] {
+                self.inner.generalized_constraint_force_trace()
+            }
+
+            #[cfg(all(test, $native))]
+            pub(crate) fn generalized_constraint_force_trace(&self) -> &[f64] {
+                self.inner.generalized_constraint_force_trace()
+            }
+
+            #[cfg(all(test, $native))]
+            pub(crate) fn folded_flex_trace(&self) -> Vec<usize> {
+                self.inner.folded_flex_trace()
+            }
+
+            #[cfg(all(test, $native))]
+            pub(crate) fn ccd_witness_trace(&self, geoms: [usize; 2]) -> Vec<f64> {
+                self.inner.ccd_witness_trace(geoms)
+            }
+
+            #[cfg(all(test, $native))]
+            pub(crate) fn ccd_contacts_trace(
+                &self,
+                geoms: [usize; 2],
+                max_contacts: usize,
+            ) -> Vec<f64> {
+                self.inner.ccd_contacts_trace(geoms, max_contacts)
+            }
+
+
+            #[cfg($native)]
+            pub fn ffi(&self) -> &crate::ffi::mjData {
+                self.inner.raw()
+            }
+
+            pub(crate) fn qpos_qvel_mut(&mut self) -> (&mut [f64], &mut [f64]) {
+                #[cfg($rust)]
+                {
+                    (&mut self.inner.qpos, &mut self.inner.qvel)
+                }
+                #[cfg($native)]
+                {
+                    self.inner.qpos_qvel_mut()
+                }
+            }
+
+            /// Evaluate the model's user sensors during `forward` and `step`.
+            ///
+            /// The callback is invoked once per user sensor in stage and model order.
+            /// Each output slice starts at zero and uses the authored cutoff after the
+            /// callback returns. Registration survives resets of this simulation.
+            /// On builds with unwinding, a callback panic is returned as a simulation error.
+            /// The native backend requires the library's global sensor callback slot to
+            /// be available and reports a simulation error if another application owns it.
+            pub fn set_user_sensor_callback(
+                &mut self,
+                callback: impl FnMut(UserSensorContext<'_>, &mut [f64]) + 'static,
+            ) {
+                self.user_sensor_callback = Some(UserSensorCallback::new(callback));
+            }
+
+            /// Return user sensors to the default zero readings.
+            pub fn clear_user_sensor_callback(&mut self) {
+                self.user_sensor_callback = None;
+            }
+
+            /// Evaluate MJCF user actuator dynamics, gain, and bias during `forward` and `step`.
+            ///
+            /// The output contains one derivative per activation state for dynamics, or one
+            /// scalar for gain or bias. Outputs start at the native defaults of zero for
+            /// dynamics and bias and one for gain. Registration survives resets.
+            /// Native MuJoCo's application actuator callback slots must be available.
+            /// On builds with unwinding, a callback panic is returned as a simulation error.
+            pub fn set_user_actuator_callback(
+                &mut self,
+                callback: impl FnMut(UserActuatorContext<'_>, &mut [f64]) + 'static,
+            ) {
+                self.user_actuator_callback = Some(UserActuatorCallback::new(callback));
+            }
+
+            /// Restore the native default behavior for user actuators.
+            pub fn clear_user_actuator_callback(&mut self) {
+                self.user_actuator_callback = None;
+            }
+
+            /// Supply control inputs and generalized forces during `forward` and `step`.
+            ///
+            /// The callback runs after position and velocity sensors and before actuation.
+            /// It also runs during Runge–Kutta evaluations and is retained across resets.
+            /// On builds with unwinding, a panic discards that invocation's outputs and
+            /// is returned as a simulation error. The native callback slot must be available.
+            pub fn set_control_callback(
+                &mut self,
+                callback: impl FnMut(ControlContext<'_>, ControlOutput<'_>) + 'static,
+            ) {
+                self.control_callback = Some(ControlCallback::new(callback));
+            }
+
+            /// Restore controls and applied forces to application-managed values.
+            pub fn clear_control_callback(&mut self) {
+                self.control_callback = None;
+            }
+
+            /// Prepare position and velocity dynamics, contacts and sensors, then invoke control.
+            /// Time stays fixed. Only change controls or applied forces before calling `step2`.
+            pub fn step1(&mut self) -> Result<(), String> {
+                self.check_forward_tendon_equalities()?;
+                self.split_pending = false;
+                let drag = self.drag.filter(|&drag| !self.apply_mocap_drag(drag));
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = {
+                    self.inner.drag = drag;
+                    self.inner.step1(&self.model, &mut self.userdata, &mut callbacks)
+                };
+                #[cfg($native)]
+                let result = {
+                    let _ = drag;
+                    self.inner.step1(&mut callbacks)
+                };
+                self.finish_callback_evaluation(result)?;
+                self.split_pending = true;
+                Ok(())
+            }
+
+            /// Apply inputs, solve constraints, sample acceleration sensors and advance time.
+            /// As in MuJoCo, split RK4 steps use Euler integration.
+            pub fn step2(&mut self) -> Result<(), String> {
+                if !std::mem::take(&mut self.split_pending) {
+                    return Err("step2 requires a successful step1".into());
+                }
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = self.inner.step2(&self.model, &mut self.userdata, &mut callbacks);
+                #[cfg($native)]
+                let result = self.inner.step2(self.drag.filter(|drag| self.body_mocap_ids.get(drag.body).is_some_and(Option::is_none)), &mut callbacks);
+                self.finish_callback_evaluation(result)
+            }
+
+            /// Advance one timestep with semi-implicit Euler using the current
+            /// dynamics outputs. Call forward first to evaluate the forces.
+            pub fn euler(&mut self) -> Result<(), String> {
+                self.integrate(crate::simulation::IntegrationMethod::Euler)
+            }
+
+            /// Take an RK4 step using the current dynamics outputs as stage one.
+            /// The three remaining stages evaluate dynamics and control callbacks.
+            pub fn runge_kutta(&mut self) -> Result<(), String> {
+                self.check_forward_tendon_equalities()?;
+                self.integrate(crate::simulation::IntegrationMethod::Rk4)
+            }
+
+            /// Advance from the current dynamics outputs using the model's
+            /// implicit or implicitfast integrator. Other configurations return an error.
+            pub fn implicit(&mut self) -> Result<(), String> {
+                self.integrate(crate::simulation::IntegrationMethod::Implicit)
+            }
+
+            fn integrate(&mut self, method: crate::simulation::IntegrationMethod) -> Result<(), String> {
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = self.inner.integrate(&self.model, method, &mut callbacks);
+                #[cfg($native)]
+                let result = self.inner.integrate(method, &mut callbacks);
+                if result.is_ok() {
+                    self.split_pending = false;
+                }
+                self.finish_callback_evaluation(result)
+            }
+
+            pub fn step(&mut self) -> Result<(), String> {
+                self.step_with_sensor_stage(Some(crate::SensorStage::Position))
+            }
+
+            pub(in crate::simulation) fn step_with_sensor_stage(&mut self, _first_sensor_stage: Option<crate::SensorStage>) -> Result<(), String> {
+                self.check_forward_tendon_equalities()?;
+                self.split_pending = false;
+                let drag = self.drag.filter(|&drag| !self.apply_mocap_drag(drag));
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = {
+                    self.inner.drag = drag;
+                    self.inner.step_with_callbacks(
+                        &self.model, &mut self.userdata, &mut callbacks, _first_sensor_stage,
+                    )
+                };
+                #[cfg($native)]
+                let result = self.inner.step_with_drag(drag, &mut callbacks);
+                self.finish_callback_evaluation(result)
+            }
+
+            pub fn forward(&mut self) -> Result<(), String> {
+                self.forward_skip(crate::ForwardSkip::None, false)
+            }
+
+            /// Reuse stages from a previous forward evaluation without advancing time.
+            /// The caller must keep the inputs of reused stages unchanged. Use None
+            /// after reset, integration, or a change to positions or mocap poses.
+            /// Skipping sensors preserves readings and suppresses user sensor callbacks.
+            /// Control and actuator callbacks still run.
+            pub fn forward_skip(&mut self, skip: crate::ForwardSkip, skip_sensors: bool) -> Result<(), String> {
+                if matches!(skip, crate::ForwardSkip::None) {
+                    self.check_forward_tendon_equalities()?;
+                }
+                self.split_pending = false;
+                let drag = self.drag.filter(|&drag| !self.apply_mocap_drag(drag));
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = {
+                    self.inner.drag = drag;
+                    self.inner
+                        .forward_skip(&self.model, &mut callbacks, skip, skip_sensors)
+                };
+                #[cfg($native)]
+                let result = self.inner.forward_skip(drag, &mut callbacks, skip, skip_sensors);
+                self.finish_callback_evaluation(result)
+            }
+
+            fn finish_callback_evaluation(&mut self, result: Result<(), String>) -> Result<(), String> {
+                let sensor_result = self
+                    .user_sensor_callback
+                    .as_mut()
+                    .map_or(Ok(()), UserSensorCallback::finish);
+                let actuator_result = self
+                    .user_actuator_callback
+                    .as_mut()
+                    .map_or(Ok(()), UserActuatorCallback::finish);
+                let control_result = self
+                    .control_callback
+                    .as_mut()
+                    .map_or(Ok(()), ControlCallback::finish);
+                result
+                    .and(sensor_result)
+                    .and(actuator_result)
+                    .and(control_result)
+            }
+
+            fn apply_mocap_drag(&mut self, drag: Drag) -> bool {
+                let Some(id) = self.body_mocap_ids.get(drag.body).copied().flatten() else {
+                    return false;
+                };
+                self.kinematics();
+                let point = self.body_poses()[drag.body].transform_point(&drag.local_point.into());
+                let offset = drag.target - point.coords;
+                for (coordinate, delta) in self.mocap_pos_mut()[3 * id..3 * id + 3]
+                    .iter_mut()
+                    .zip(offset.iter())
+                {
+                    *coordinate += delta;
+                }
+                true
+            }
+
+            /// Count and most recent information for a MuJoCo warning category.
+            pub fn warning(&self, kind: crate::WarningKind) -> crate::WarningStat {
+                self.inner.warning(kind)
+            }
+
+            /// Record an application warning in the same counters used by the engine.
+            pub fn record_warning(&mut self, kind: crate::WarningKind, info: i32) {
+                self.inner.record_warning(kind, info)
+            }
+
+            /// Check positions and apply the model's automatic reset policy.
+            pub fn check_pos(&mut self) {
+                #[cfg($rust)]
+                self.inner.check_pos(&self.model, &mut self.userdata);
+                #[cfg($native)]
+                self.inner.check_pos();
+            }
+
+            /// Check awake velocities and apply the model's automatic reset policy.
+            pub fn check_vel(&mut self) {
+                #[cfg($rust)]
+                self.inner.check_vel(&self.model, &mut self.userdata);
+                #[cfg($native)]
+                self.inner.check_vel();
+            }
+
+            /// Check awake accelerations. An automatic reset also reruns forward dynamics.
+            pub fn check_acc(&mut self) -> Result<(), String> {
+                let mut callbacks = EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    actuator: self.user_actuator_callback.as_mut(),
+                    control: self.control_callback.as_mut(),
+                };
+                #[cfg($rust)]
+                let result = self.inner.check_acc(&self.model, &mut self.userdata, &mut callbacks);
+                #[cfg($native)]
+                let result = self.inner.check_acc(&mut callbacks);
+                self.finish_callback_evaluation(result)
+            }
+
+            /// Reset control inputs to zero or the identity quaternion.
+            /// Leaves activation, input histories and any pending split step intact.
+            pub fn reset_ctrl(&mut self) {
+                #[cfg($rust)]
+                RustData::reset_ctrl(&self.model, &mut self.inner.ctrl);
+                #[cfg($native)]
+                self.inner.reset_ctrl();
+            }
+
+            pub fn reset(&mut self) {
+                self.split_pending = false;
+                self.drag = None;
+                #[cfg($rust)]
+                {
+                    self.inner = RustData::new(&self.model);
+                    self.userdata.fill(0.);
+                }
+                #[cfg($native)]
+                self.inner.reset();
+            }
+
+            pub fn reset_keyframe(&mut self, index: usize) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    self.inner.reset_keyframe(&self.model, index)?;
+                    self.userdata.fill(0.);
+                }
+                #[cfg($native)]
+                self.inner.reset_keyframe(index)?;
+                self.split_pending = false;
+                self.drag = None;
+                Ok(())
+            }
+
+            /// Refresh body, geom, site, camera, flex and tendon geometry.
+            /// Wake sleeping trees affected by edits to state or applied forces.
+            /// Actuator transmissions and velocity-stage outputs retain their last values.
+            pub fn kinematics(&mut self) {
+                #[cfg($rust)]
+                self.inner.refresh_position_kinematics(&self.model);
+                #[cfg($native)]
+                self.inner.kinematics();
+            }
+
+            pub fn normalize_quaternions(&mut self) {
+                #[cfg($rust)]
+                self.inner.normalize_quaternions(&self.model);
+                #[cfg($native)]
+                self.inner.normalize_quaternions();
+            }
+
+            /// State slice for one compiled instance. Stateless plugins return an empty slice.
+            pub fn plugin_state(&self, id: usize) -> Option<&[f64]> {
+                #[cfg($rust)]
+                return self.inner.plugin_state.get(id).map(Vec::as_slice);
+                #[cfg($native)]
+                self.inner.plugin_state(id)
+            }
+
+            /// Edit the instance's portion of State::Plugin in place.
+            pub fn plugin_state_mut(&mut self, id: usize) -> Option<&mut [f64]> {
+                #[cfg($rust)]
+                return self.inner.plugin_state.get_mut(id).map(Vec::as_mut_slice);
+                #[cfg($native)]
+                self.inner.plugin_state_mut(id)
+            }
+
+            pub fn set_controller_reference(&mut self, index: usize) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    if index >= self.model.plugins.len() {
+                        return Err("Unknown controller".into());
+                    }
+                    self.inner.set_controller_reference(&self.model, index);
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.set_controller_reference(index)
+            }
+
+            /// Compute center of mass, linear velocity and angular momentum for
+            /// every subtree after forward dynamics. Indexed by body ID, world first.
+            pub fn subtree_vel(&mut self) -> Vec<crate::SubtreeMotion> {
+                #[cfg($rust)]
+                return self.inner.subtree_vel(&self.model);
+                #[cfg($native)]
+                self.inner.subtree_vel()
+            }
+
+            /// Angular then linear velocity at the object origin after forward dynamics.
+            /// Supports Body (inertial), XBody (regular), Geom, Site and Camera.
+            /// Set local to express both vectors in object axes instead of world axes.
+            /// Invalid IDs and objects without frames return None.
+            pub fn object_velocity(&self, kind: crate::ObjectType, id: usize, local: bool) -> Option<[f64; 6]> {
+                #[cfg($rust)]
+                return self.inner.object_velocity(&self.model, kind, id, local);
+                #[cfg($native)]
+                self.inner.object_velocity(kind, id, local)
+            }
+
+            /// Angular then linear acceleration using the same frames as object_velocity.
+            /// Includes MuJoCo's negative gravity offset. Run forward after state edits.
+            /// The native backend refreshes the post-constraint acceleration cache.
+            pub fn object_acceleration(&mut self, kind: crate::ObjectType, id: usize, local: bool) -> Option<[f64; 6]> {
+                #[cfg($rust)]
+                return self.inner.object_acceleration(&self.model, kind, id, local);
+                #[cfg($native)]
+                self.inner.object_acceleration(kind, id, local)
+            }
+
+            /// Recursive Newton-Euler generalized forces, optionally including qacc.
+            /// Uses rigid-body inertia only. Run forward after changing state.
+            pub fn rne(&mut self, include_acceleration: bool) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.rne(&self.model, include_acceleration);
+                #[cfg($native)]
+                self.inner.rne(include_acceleration)
+            }
+
+            /// Post-constraint accelerations and wrenches in body order, including world.
+            /// Run forward after changing state.
+            pub fn rne_post_constraint(&mut self) -> Vec<crate::BodyDynamics> {
+                #[cfg($rust)]
+                return self.inner.rne_post_constraint(&self.model);
+                #[cfg($native)]
+                self.inner.rne_post_constraint()
+            }
+
+            /// Detect contacts using current poses and discard previous constraint rows.
+            /// Call fwd_kinematics first after changing positions.
+            pub fn collision(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    self.inner.collision(&self.model);
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.collision()
+            }
+
+            /// Build constraint rows, islands and projections after collision
+            /// detection with an up-to-date factored mass matrix.
+            pub fn make_constraint(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.make_constraint(&self.model);
+                #[cfg($native)]
+                self.inner.make_constraint()
+            }
+
+            /// Append a contact and invalidate previous constraint rows. Returns
+            /// the new contact ID. Rebuild constraints before computing forces.
+            /// The next collision pass replaces all injected contacts.
+            pub fn add_contact(&mut self, contact: crate::ContactSpec) -> Result<usize, String> {
+                contact.validate()?;
+                #[cfg($rust)]
+                return self.inner.add_contact(&self.model, contact);
+                #[cfg($native)]
+                self.inner.add_contact(contact)
+            }
+
+            /// Number of rigid and flex contacts from the last collision pass.
+            pub fn ncon(&self) -> usize { self.inner.ncon() }
+
+            /// Contact geometry and frame, indexed from zero through ncon() - 1.
+            pub fn contact(&self, id: usize) -> Option<crate::ContactInfo> {
+                self.inner.contact(id)
+            }
+
+            /// Snapshot the contact sides, frame and solver inputs, including
+            /// the local vertex or element index for flex sides.
+            pub fn contact_spec(&self, id: usize) -> Option<crate::ContactSpec> {
+                self.inner.contact_spec(id)
+            }
+
+            /// Rows of the constraint Jacobian and efc_force for this contact.
+            /// Returns None for unknown, excluded and unassembled contacts.
+            pub fn contact_row_range(&self, id: usize) -> Option<std::ops::Range<usize>> {
+                self.inner.contact_row_range(id)
+            }
+
+            /// Net contact-frame force followed by torque, including adhesion.
+            /// Invalid and excluded contacts return zeros, as in mj_contactForce.
+            pub fn contact_force(&self, id: usize) -> [f64; 6] {
+                self.inner.contact_force(id)
+            }
+
+            pub fn time(&self) -> f64 {
+                #[cfg($rust)]
+                return self.inner.time;
+                #[cfg($native)]
+                self.inner.time()
+            }
+
+            pub fn body_poses(&self) -> &[Pose] {
+                &self.inner.body_poses
+            }
+
+            /// Transform a body-local pose using the current kinematics.
+            /// Body and Inertia select an entire frame. The Rotation variants
+            /// retain the local translation and override only the orientation.
+            pub fn local_to_global(&self, body: usize, local: Pose, frame: crate::SameFrame) -> Option<Pose> {
+                use crate::SameFrame;
+                let parent = *self.body_poses().get(body)?;
+                let selected = match frame {
+                    SameFrame::None => return Some(parent * local),
+                    SameFrame::Body => return Some(parent),
+                    SameFrame::BodyRotation => parent,
+                    SameFrame::Inertia | SameFrame::InertiaRotation => {
+                        #[cfg($rust)]
+                        let inertia = parent * self.model.bodies[body].inertial_pose();
+                        #[cfg($native)]
+                        let inertia = self.inner.inertial_pose(body);
+                        if frame == SameFrame::Inertia {
+                            return Some(inertia);
+                        }
+                        inertia
+                    }
+                };
+                Some(Pose::from_parts((parent * local.translation).translation, selected.rotation))
+            }
+
+            pub fn geom_poses(&self) -> &[Pose] {
+                &self.inner.geom_poses
+            }
+
+            #[cfg(test)]
+            pub(crate) fn narrowphase_witness_trace(&self, geoms: [usize; 2]) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.narrowphase_witness_trace(&self.model, geoms);
+                #[cfg($native)]
+                self.inner.narrowphase_witness_trace(geoms)
+            }
+
+            #[cfg(test)]
+            pub(crate) fn geom_support_trace(
+                &self,
+                geom: usize,
+                directions: &[nalgebra::Vector3<f64>],
+            ) -> Vec<f64> {
+                #[cfg($rust)]
+                return self
+                    .inner
+                    .geom_support_trace(&self.model, geom, directions);
+                #[cfg($native)]
+                self.inner.geom_support_trace(geom, directions)
+            }
+
+            pub fn site_poses(&self) -> &[Pose] {
+                &self.inner.site_poses
+            }
+            /// World-space vertex positions indexed by each compiled flex's vertex range.
+            pub fn flex_positions(&self) -> &[nalgebra::Vector3<f64>] {
+                &self.inner.flex_positions
+            }
+
+            /// Pick features of one flex using current world-space vertex positions.
+            pub fn ray_flex(&self, id: usize, origin: [f64; 3], direction: [f64; 3], options: crate::FlexRayOptions) -> Result<Option<crate::FlexRayHit>, String> {
+                let norm = nalgebra::Vector3::from(direction).norm();
+                if !origin.iter().all(|value| value.is_finite()) || !norm.is_finite() || norm < 1e-15 {
+                    return Err("Flex ray requires a finite origin and a finite, nonzero direction".into());
+                }
+                #[cfg($rust)]
+                return self.inner.ray_flex(&self.model, id, origin, direction, options);
+                #[cfg($native)]
+                self.inner.ray_flex(id, origin, direction, options)
+            }
+
+            /// Current boxes in element order for a rectangular rod. Other flexes have no boxes.
+            /// An element whose endpoints coincide has no current box.
+            pub fn flex_boxes(&self, id: usize) -> Vec<Option<crate::FlexBox>> {
+                #[cfg($rust)]
+                {
+                    self.model
+                        .flexes
+                        .get(id)
+                        .map_or_else(Vec::new, |flex| {
+                            self.inner
+                                .rod_boxes(&self.model, flex)
+                                .into_iter()
+                                .map(|rod_box| rod_box.map(|rod_box| rod_box.geometry))
+                                .collect()
+                        })
+                }
+                #[cfg($native)]
+                self.inner.flex_boxes(id)
+            }
+
+            /// Current world-space path, with pulley markers separating branches.
+            /// Fixed tendons have an empty path.
+            pub fn tendon_path(&self, id: usize) -> Option<&[crate::TendonPoint]> {
+                self.inner.tendon_path(id)
+            }
+
+            /// Impedance of the most recent active limit row for this tendon.
+            pub fn tendon_limit_impedance(&self, id: usize) -> Option<f64> {
+                self.inner.tendon_limit_impedance(id)
+            }
+
+            /// Upper spring or free length and effective gravity for an undamped,
+            /// frictionless, unactuated two-site tendon under gravity.
+            pub fn passive_tendon_span(&self, id: usize) -> Option<(f64, nalgebra::Vector3<f64>)> {
+                #[cfg($rust)]
+                return self.inner.passive_tendon_span(&self.model, id);
+                #[cfg($native)]
+                self.inner.passive_tendon_span(id)
+            }
+
+            /// Potential and kinetic energy from MuJoCo's latest dynamics evaluation.
+            pub fn energy(&self) -> [f64; 2] {
+                #[cfg($rust)]
+                return self.inner.energy;
+                #[cfg($native)]
+                self.inner.energy()
+            }
+
+            /// Recompute and store potential energy from the current position stage,
+            /// even when automatic energy computation is disabled.
+            pub fn energy_pos(&mut self) -> f64 {
+                #[cfg($rust)]
+                return self.inner.energy_pos(&self.model);
+                #[cfg($native)]
+                self.inner.energy_pos()
+            }
+
+            /// Recompute and store kinetic energy using the current mass matrix.
+            pub fn energy_vel(&mut self) -> f64 {
+                #[cfg($rust)]
+                return self.inner.energy_vel();
+                #[cfg($native)]
+                self.inner.energy_vel()
+            }
+
+            /// Compare the last forward solve with inverse dynamics at its acceleration.
+            /// Run after forward and before integration. Preserves forward constraint forces.
+            /// With no constraints the result is zero and qfrc_inverse is unchanged.
+            pub fn compare_fwd_inv(&mut self) -> Result<[f64; 2], String> {
+                #[cfg($rust)]
+                self.inner.compare_forward_inverse(&self.model)?;
+                #[cfg($native)]
+                self.inner.compare_fwd_inv()?;
+                Ok(self.solver_fwdinv())
+            }
+
+            /// Convergence history from the last solve, for up to 20 islands.
+            /// A monolithic constraint solve uses the first slot.
+            pub fn solver_stats(&self)->Vec<crate::SolverStats>{
+                self.inner.solver_stats()
+            }
+
+            /// L2 force differences from compare_fwd_inv or a step with `fwdinv` enabled.
+            /// The first entry compares generalized constraint forces. The second
+            /// compares applied and inverse forces.
+            pub fn solver_fwdinv(&self) -> [f64; 2] {
+                #[cfg($rust)]
+                return self.inner.solver_fwdinv;
+                #[cfg($native)]
+                self.inner.solver_fwdinv()
+            }
+
+            /// Evaluate only the selected sensor stage using current dynamics outputs.
+            /// Does not advance time, commit histories or run the control callback.
+            /// Use forward_skip(ForwardSkip::None, true) to prepare all three stages.
+            pub fn evaluate_sensor_stage(&mut self, stage: crate::SensorStage) -> Result<(), String> {
+                #[cfg($rust)]
+                let result = self.inner.evaluate_sensor_stage(&self.model, stage, self.user_sensor_callback.as_mut());
+                #[cfg($native)]
+                let result = self.inner.evaluate_sensor_stage(stage, &mut EvaluationCallbacks {
+                    sensor: self.user_sensor_callback.as_mut(),
+                    ..Default::default()
+                });
+                self.finish_callback_evaluation(result)
+            }
+
+            /// Latest sensor values. A time step samples the state before integration.
+            pub fn sensordata(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.sensordata;
+                #[cfg($native)]
+                self.inner.sensordata()
+            }
+
+            /// Read an actuator input vector at time minus its configured delay.
+            /// None selects model interpolation. Without history this returns the current input.
+            pub fn read_ctrl(&self, id: usize, time: f64, interp: Option<crate::Interpolation>) -> Option<Vec<f64>> {
+                self.read_history(crate::simulation::HistoryTarget::Control(id), time, interp)
+            }
+
+            /// Read a sensor at time minus its configured delay, or its current reading
+            /// when no history exists. None selects model interpolation.
+            pub fn read_sensor(&self, id: usize, time: f64, interp: Option<crate::Interpolation>) -> Option<Vec<f64>> {
+                self.read_history(crate::simulation::HistoryTarget::Sensor(id), time, interp)
+            }
+
+            fn read_history(&self, target: crate::simulation::HistoryTarget, time: f64, interp: Option<crate::Interpolation>) -> Option<Vec<f64>> {
+                if !time.is_finite() { return None; }
+                #[cfg($rust)]
+                return self.inner.read_history(&self.model, target, time, interp);
+                #[cfg($native)]
+                self.inner.read_history(target, time, interp)
+            }
+
+            /// Replace all control history samples in chronological order.
+            /// Omit timestamps to keep the existing time grid and cursor.
+            pub fn init_ctrl_history(&mut self, id: usize, times: Option<&[f64]>, values: &[f64]) -> Result<(), String> {
+                self.init_history(crate::simulation::HistoryTarget::Control(id), times, values, 0.)
+            }
+
+            /// Replace all sensor history samples in chronological order. Phase sets
+            /// the last interval tick. Omit timestamps to keep the current time grid.
+            pub fn init_sensor_history(&mut self, id: usize, times: Option<&[f64]>, values: &[f64], phase: f64) -> Result<(), String> {
+                self.init_history(crate::simulation::HistoryTarget::Sensor(id), times, values, phase)
+            }
+
+            fn init_history(&mut self, target: crate::simulation::HistoryTarget, times: Option<&[f64]>, values: &[f64], phase: f64) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.init_history(&self.model, target, times, values, phase);
+                #[cfg($native)]
+                self.inner.init_history(target, times, values, phase)
+            }
+
+            pub fn sensor(&self, id: usize) -> Option<&[f64]> {
+                #[cfg($rust)]
+                let (address, size) = self
+                    .model
+                    .sensors
+                    .get(id)
+                    .map(|sensor| (sensor.address, sensor.dimension()))?;
+                #[cfg($native)]
+                let (address, size) = self.inner.sensor_slots(id)?;
+                self.sensordata().get(address..address.checked_add(size)?)
+            }
+            pub fn camera_pose(&self, id: usize) -> Pose {
+                #[cfg($rust)]
+                return self
+                    .model
+                    .camera_pose(&self.inner.body_poses, &self.inner.view_centers, id);
+                #[cfg($native)]
+                self.inner.camera_poses[id]
+            }
+
+            /// World position and unit direction of a light in `Model::lights()` order.
+            #[cfg(any(test, feature = "viewer-metadata"))]
+            pub fn light_pose(&self, id: usize) -> (nalgebra::Vector3<f64>, nalgebra::Vector3<f64>) {
+                #[cfg($rust)]
+                return self
+                    .model
+                    .light_pose(&self.inner.body_poses, &self.inner.view_centers, id);
+                #[cfg($native)]
+                self.inner.light_poses[id]
+            }
+
+            /// Number of scalars in the selected MuJoCo state.
+            pub fn state_size(&self, signature: impl Into<StateMask>) -> usize {
+                let signature = signature.into();
+                #[cfg($rust)]
+                return signature
+                    .components()
+                    .map(|part| self.state_component_size(part))
+                    .sum();
+                #[cfg($native)]
+                self.inner.state_size(signature)
+            }
+
+            /// Pack state in the order used by MuJoCo's `mj_getState`.
+            pub fn state(&self, signature: impl Into<StateMask>) -> Vec<f64> {
+                let signature = signature.into();
+                #[cfg($rust)]
+                {
+                    let mut values = Vec::with_capacity(self.state_size(signature));
+                    for component in signature.components() {
+                        match component {
+                            State::History => self.inner.append_history_state(&mut values),
+                            State::EqualityActive => {
+                                values.extend(
+                                    self.inner
+                                        .equality_active
+                                        .iter()
+                                        .map(|value| f64::from(*value)),
+                                );
+                            }
+                            State::Plugin => {
+                                values.extend(self.inner.plugin_state.iter().flatten().copied())
+                            }
+                            _ => values.extend_from_slice(self.state_component_slice(component)),
+                        }
+                    }
+                    values
+                }
+                #[cfg($native)]
+                self.inner.state(signature)
+            }
+
+            /// Extract a subset of a packed state without reading or changing live values.
+            /// The input must use this model's layout and the supplied source signature.
+            pub fn extract_state(
+                &self,
+                values: &[f64],
+                source: impl Into<StateMask>,
+                subset: impl Into<StateMask>,
+            ) -> Result<Vec<f64>, String> {
+                let source = source.into();
+                let subset = subset.into();
+                if subset.bits() & !source.bits() != 0 {
+                    return Err("Requested state is not a subset of the source signature".into());
+                }
+                if values.len() != self.state_size(source) {
+                    return Err("Packed state length does not match the source signature".into());
+                }
+                let mut result = Vec::with_capacity(self.state_size(subset));
+                let mut offset = 0;
+                for component in source.components() {
+                    let end = offset + self.state_size(component);
+                    if subset.bits() & (component as u32) != 0 {
+                        result.extend_from_slice(&values[offset..end]);
+                    }
+                    offset = end;
+                }
+                Ok(result)
+            }
+
+            /// Branch this simulation, sharing the model and copying all data,
+            /// including derived quantities and any pending second half of a step.
+            /// The new instance starts without user callbacks.
+            pub fn try_clone(&self) -> Result<Self, String> {
+                Ok(Self {
+                    #[cfg($rust)]
+                    inner: self.inner.clone(),
+                    #[cfg($native)]
+                    inner: self.inner.try_clone()?,
+                    #[cfg($rust)]
+                    model: self.model.clone(),
+                    #[cfg($rust)]
+                    userdata: self.userdata.clone(),
+                    body_mocap_ids: self.body_mocap_ids.clone(),
+                    user_sensor_callback: None,
+                    user_actuator_callback: None,
+                    control_callback: None,
+                    split_pending: self.split_pending,
+                    drag: self.drag,
+                })
+            }
+
+            /// Copy all simulation data from another instance of this model.
+            /// Preserves callbacks installed on the destination. No forward pass is run.
+            pub fn copy_data_from(&mut self, source: &Self) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    if !Rc::ptr_eq(&self.model, &source.model) {
+                        return Err("Data belongs to another model".into());
+                    }
+                    self.inner.clone_from(&source.inner);
+                    self.userdata.clone_from(&source.userdata);
+                }
+                #[cfg($native)]
+                self.inner.copy_data_from(&source.inner)?;
+                self.split_pending = source.split_pending;
+                self.drag = source.drag;
+                Ok(())
+            }
+
+            /// Copy selected state components from another data instance of this model.
+            /// Call forward afterward to refresh derived quantities.
+            pub fn copy_state_from(&mut self, source: &Self, signature: impl Into<StateMask>) -> Result<(), String> {
+                let signature = signature.into();
+                #[cfg($rust)]
+                {
+                    if !Rc::ptr_eq(&self.model, &source.model) {
+                        return Err("State belongs to another model".into());
+                    }
+                    for component in signature.components() {
+                        match component {
+                            State::EqualityActive => self.inner.equality_active.clone_from(&source.inner.equality_active),
+                            State::Plugin => self.inner.plugin_state.clone_from(&source.inner.plugin_state),
+                            State::History => self.inner.copy_history_from(&source.inner),
+                            _ => self.restore_state_component(component, source.state_component_slice(component)),
+                        }
+                    }
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.copy_state_from(&source.inner, signature)
+            }
+
+            /// Restore packed state for this compiled model. Call `forward` to update derived values.
+            /// Invalid input leaves the state unchanged.
+            pub fn set_state(
+                &mut self,
+                signature: impl Into<StateMask>,
+                values: &[f64],
+            ) -> Result<(), String> {
+                let signature = signature.into();
+                #[cfg($rust)]
+                {
+                    validate_state_mask(
+                        signature,
+                        self.state_size(signature),
+                        values,
+                        |component| self.state_component_size(component),
+                        |history| self.inner.validate_history_state(history),
+                    )?;
+                    let mut remaining = values;
+                    for component in signature.components() {
+                        let (values, rest) = remaining.split_at(self.state_component_size(component));
+                        self.restore_state_component(component, values);
+                        remaining = rest;
+                    }
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.set_state(signature, values)
+            }
+
+            #[cfg($rust)]
+            fn state_component_size(&self, component: State) -> usize {
+                match component {
+                    State::History => self.inner.history_state_size(),
+                    State::EqualityActive => self.inner.equality_active.len(),
+                    State::Plugin => self.inner.plugin_state.iter().map(Vec::len).sum(),
+                    _ => self.state_component_slice(component).len(),
+                }
+            }
+
+            #[cfg($rust)]
+            fn state_component_slice(&self, component: State) -> &[f64] {
+                match component {
+                    State::Time => std::slice::from_ref(&self.inner.time),
+                    State::Position => &self.inner.qpos,
+                    State::Velocity => &self.inner.qvel,
+                    State::Activation => &self.inner.act,
+                    State::Plastic => &self.inner.plastic,
+                    State::Warmstart => &self.inner.warmstart,
+                    State::Control => &self.inner.ctrl,
+                    State::AppliedForce => &self.inner.applied_force,
+                    State::AppliedBodyWrench => self.inner.applied_body_wrenches.as_flattened(),
+                    State::MocapPosition => &self.inner.mocap_pos,
+                    State::MocapQuaternion => &self.inner.mocap_quat,
+                    State::UserData => &self.userdata,
+                    State::EqualityActive | State::Plugin | State::History => unreachable!(),
+                }
+            }
+
+            #[cfg($rust)]
+            fn restore_state_component(&mut self, component: State, values: &[f64]) {
+                let target = match component {
+                    State::Time => std::slice::from_mut(&mut self.inner.time),
+                    State::Position => &mut self.inner.qpos,
+                    State::Velocity => &mut self.inner.qvel,
+                    State::Activation => &mut self.inner.act,
+                    State::Plastic => &mut self.inner.plastic,
+                    State::Warmstart => &mut self.inner.warmstart,
+                    State::Control => &mut self.inner.ctrl,
+                    State::AppliedForce => &mut self.inner.applied_force,
+                    State::AppliedBodyWrench => self.inner.applied_body_wrenches.as_flattened_mut(),
+                    State::MocapPosition => &mut self.inner.mocap_pos,
+                    State::MocapQuaternion => &mut self.inner.mocap_quat,
+                    State::UserData => &mut self.userdata,
+                    State::History => return self.inner.restore_history_state(values),
+                    State::EqualityActive => {
+                        for (active, value) in self.inner.equality_active.iter_mut().zip(values) {
+                            *active = *value == 1.;
+                        }
+                        return;
+                    }
+                    State::Plugin => {
+                        for (target, value) in self.inner.plugin_state.iter_mut().flatten().zip(values) {
+                            *target = *value;
+                        }
+                        return;
+                    }
+                };
+                target.copy_from_slice(values);
+            }
+        }
+
+        state_slices!(
+            $rust, $native;
+            (qpos, qpos_mut),
+            (qvel, qvel_mut),
+            (ctrl, ctrl_mut),
+            (act, act_mut),
+            (mocap_pos, mocap_pos_mut),
+            (mocap_quat, mocap_quat_mut)
+        );
+
+        impl Data {
+            /// World-frame force followed by torque at the center of mass, in body ID order.
+            pub fn applied_body_wrenches(&self) -> &[[f64; 6]] {
+                #[cfg($rust)]
+                return &self.inner.applied_body_wrenches;
+                #[cfg($native)]
+                self.inner.applied_body_wrenches()
+            }
+
+            /// Mutably access the applied body wrenches. Entry zero is reserved for the world.
+            pub fn applied_body_wrenches_mut(&mut self) -> &mut [[f64; 6]] {
+                #[cfg($rust)]
+                return &mut self.inner.applied_body_wrenches;
+                #[cfg($native)]
+                self.inner.applied_body_wrenches_mut()
+            }
+
+            /// Add the generalized force from a world-frame force and torque at a world point.
+            ///
+            /// The target has one entry per velocity coordinate. Refresh kinematics after
+            /// editing positions before calling this method.
+            pub fn apply_force_torque(
+                &self,
+                body: usize,
+                force: nalgebra::Vector3<f64>,
+                torque: nalgebra::Vector3<f64>,
+                point: nalgebra::Vector3<f64>,
+                target: &mut [f64],
+            ) -> Result<(), String> {
+                if body >= self.body_poses().len() {
+                    return Err("Unknown MuJoCo body".into());
+                }
+                if target.len() != self.qvel().len() {
+                    return Err("Generalized force target must match the velocity dimension".into());
+                }
+                if force
+                    .iter()
+                    .chain(torque.iter())
+                    .chain(point.iter())
+                    .any(|value| !value.is_finite())
+                {
+                    return Err("MuJoCo force, torque, and point must be finite".into());
+                }
+                #[cfg($rust)]
+                self.inner
+                    .apply_force_torque(&self.model, body, force, torque, point, target);
+                #[cfg($native)]
+                self.inner
+                    .apply_force_torque(body, force, torque, point, target);
+                Ok(())
+            }
+
+            /// Gravity, Coriolis and centrifugal bias forces.
+            pub fn qfrc_bias(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.bias;
+                #[cfg($native)]
+                self.inner.qfrc_bias()
+            }
+
+            /// Generalized elastic forces from joints, tendons and flexes.
+            pub fn qfrc_spring(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.spring_force;
+                #[cfg($native)]
+                self.inner.qfrc_spring()
+            }
+
+            /// Generalized damping forces from joints, tendons and flexes.
+            pub fn qfrc_damper(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.damper_force;
+                #[cfg($native)]
+                self.inner.qfrc_damper()
+            }
+
+            /// Total generalized passive forces.
+            pub fn qfrc_passive(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.passive;
+                #[cfg($native)]
+                self.inner.qfrc_passive()
+            }
+
+            /// Generalized gravity compensation, including compensation routed to actuators.
+            pub fn qfrc_gravcomp(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.gravity_compensation;
+                #[cfg($native)]
+                self.inner.qfrc_gravcomp()
+            }
+
+            /// Generalized forces from fluid interaction.
+            pub fn qfrc_fluid(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.fluid_force;
+                #[cfg($native)]
+                self.inner.qfrc_fluid()
+            }
+
+            /// Generalized adhesive pull from contact pairs.
+            pub fn qfrc_adhesion(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.adhesion_force;
+                #[cfg($native)]
+                self.inner.qfrc_adhesion()
+            }
+
+            /// Refresh body and attached frames, flex geometry and tendon paths.
+            /// Does not run collision detection or evaluate sensors.
+            pub fn fwd_kinematics(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                {
+                    self.inner.fwd_kinematics(&self.model);
+                    Ok(())
+                }
+                #[cfg($native)]
+                self.inner.fwd_kinematics()
+            }
+
+            /// Refresh kinematics, mass, collisions, constraints and transmissions.
+            pub fn fwd_position(&mut self) -> Result<(), String> {
+                self.check_forward_tendon_equalities()?;
+                #[cfg($rust)]
+                return self.inner.fwd_position(&self.model);
+                #[cfg($native)]
+                self.inner.fwd_position()
+            }
+
+            fn check_forward_tendon_equalities(&self) -> Result<(), String> {
+                #[cfg($rust)]
+                let unsupported = self.model.sleep
+                    && self.model.equalities.iter().zip(&self.inner.equality_active).any(|(equality, &active)| {
+                        active && matches!(
+                            equality.kind,
+                            crate::mjcf::EqualityKind::Scalar {
+                                first: crate::mjcf::Transmission::Tendon(_),
+                                ..
+                            }
+                        )
+                    });
+                #[cfg($native)]
+                let unsupported = self.inner.has_active_sleeping_tendon_equality();
+                if unsupported {
+                    return Err("Tendon equality does not yet support sleeping".into());
+                }
+                Ok(())
+            }
+
+            /// Refresh velocity-dependent quantities, passive forces and bias.
+            /// Call fwd_position first if positions have changed.
+            pub fn fwd_velocity(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.fwd_velocity(&self.model);
+                #[cfg($native)]
+                self.inner.fwd_velocity()
+            }
+
+            /// Evaluate actuator forces and activation derivatives from current
+            /// controls and transmission kinematics, without running control callbacks.
+            pub fn fwd_actuation(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                let result = {
+                    self.inner.fwd_actuation(&self.model, self.user_actuator_callback.as_mut());
+                    Ok(())
+                };
+                #[cfg($native)]
+                let result = self.inner.fwd_actuation(&mut EvaluationCallbacks {
+                    actuator: self.user_actuator_callback.as_mut(),
+                    ..Default::default()
+                });
+                self.finish_callback_evaluation(result)
+            }
+
+            /// Compute smooth force and acceleration from the evaluated actuator,
+            /// passive and applied forces. Leaves the final qacc untouched.
+            pub fn fwd_acceleration(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.fwd_acceleration(&self.model);
+                #[cfg($native)]
+                self.inner.fwd_acceleration()
+            }
+
+            /// Solve the constraint problem using the current smooth acceleration.
+            /// Run fwd_acceleration first after changing the force inputs.
+            pub fn fwd_constraint(&mut self) -> Result<(), String> {
+                #[cfg($rust)]
+                return self.inner.fwd_constraint(&self.model);
+                #[cfg($native)]
+                self.inner.fwd_constraint()
+            }
+
+            /// Actuator forces projected onto velocity coordinates.
+            pub fn qfrc_actuator(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.joint_actuator_force;
+                #[cfg($native)]
+                self.inner.qfrc_actuator()
+            }
+
+            /// Externally supplied generalized forces.
+            pub fn qfrc_applied(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.applied_force;
+                #[cfg($native)]
+                self.inner.qfrc_applied()
+            }
+
+            /// Net physical force before constraints and discrete metric corrections.
+            pub fn qfrc_smooth(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.physical_smooth_force;
+                #[cfg($native)]
+                self.inner.qfrc_smooth()
+            }
+
+            /// Acceleration before applying constraints.
+            pub fn qacc_smooth(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.smooth_acceleration;
+                #[cfg($native)]
+                self.inner.qacc_smooth()
+            }
+
+            /// Generalized force from the last inverse dynamics evaluation or constrained comparison.
+            pub fn qfrc_inverse(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.inverse_force;
+                #[cfg($native)]
+                self.inner.qfrc_inverse()
+            }
+
+            /// Connected constraint islands in tree order. Empty when islands are disabled.
+            pub fn islands(&self) -> Vec<crate::ConstraintIsland> {
+                #[cfg($rust)]
+                return self.inner.islands(&self.model);
+                #[cfg($native)]
+                self.inner.islands()
+            }
+
+            /// Current sleep state in model index order.
+            pub fn sleep_status(&self) -> crate::SleepStatus {
+                #[cfg($rust)]
+                return self.inner.sleep_status(&self.model);
+                #[cfg($native)]
+                self.inner.sleep_status()
+            }
+
+            /// Snapshot of scalar constraint rows from the latest dynamics evaluation.
+            pub fn constraint_rows(&self) -> Vec<crate::ConstraintRow> {
+                self.inner.constraint_rows()
+            }
+
+            /// Current constraint Jacobian with one row per scalar constraint.
+            pub fn constraint_jacobian(&self) -> crate::SparseJacobian {
+                self.inner.constraint_jacobian()
+            }
+
+            /// Form J * acceleration - reference_acceleration for the current rows.
+            pub fn constraint_residual(&self, acceleration: &[f64]) -> Result<Vec<f64>, String> {
+                let mut residual = self.mul_jac_vec(acceleration)?;
+                self.inner.subtract_constraint_reference(&mut residual);
+                Ok(residual)
+            }
+
+            /// Evaluate the constraint potential at J * acceleration - reference_acceleration.
+            /// Replaces efc_force and qfrc_constraint when rows exist, without
+            /// integrating or changing qacc.
+            /// Pass true to collect Hessians for contacts in the elliptic cone state.
+            pub fn constraint_update(&mut self, residual: &[f64], hessians: bool) -> Result<crate::ConstraintUpdate, String> {
+                validate_state(self.nefc(), residual)?;
+                Ok(self.inner.constraint_update(residual, hessians))
+            }
+
+            /// Solved forces in constraint row order.
+            pub fn efc_force(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.dual_force;
+                #[cfg($native)]
+                self.inner.efc_force()
+            }
+
+            /// Time derivatives of actuator activation states.
+            pub fn act_dot(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.act_rate;
+                #[cfg($native)]
+                self.inner.act_dot()
+            }
+
+            /// Edit the activation derivatives between forward and direct integration.
+            pub fn act_dot_mut(&mut self) -> &mut [f64] {
+                #[cfg($rust)]
+                return &mut self.inner.act_rate;
+                #[cfg($native)]
+                self.inner.act_dot_mut()
+            }
+
+            /// Edit evaluated accelerations for explicit integration or RK4's first stage.
+            /// Implicit updates (including Euler with damping) solve from forces instead.
+            pub fn qacc_mut(&mut self) -> &mut [f64] {
+                #[cfg($rust)]
+                return &mut self.inner.qacc;
+                #[cfg($native)]
+                self.inner.qacc_mut()
+            }
+
+            /// Mutable generalized force input. This is the AppliedForce state component.
+            pub fn qfrc_applied_mut(&mut self) -> &mut [f64] {
+                #[cfg($rust)]
+                return &mut self.inner.applied_force;
+                #[cfg($native)]
+                self.inner.qfrc_applied_mut()
+            }
+
+            /// Generalized constraint forces, projected from solved constraint rows.
+            pub fn qfrc_constraint(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.generalized_constraint_force.clone();
+                #[cfg($native)]
+                self.inner.qfrc_constraint()
+            }
+
+            pub fn qacc(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.qacc;
+                #[cfg($native)]
+                self.inner.qacc()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn contact_trace(&self) -> Vec<[f64; 7]> {
+                self.inner.contact_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn smooth_acceleration_trace(&self) -> &[f64] {
+                #[cfg($rust)]
+                return self.inner.smooth_acceleration_trace();
+                #[cfg($native)]
+                self.inner.smooth_acceleration_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn smooth_force_components_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.smooth_force_components_trace();
+                #[cfg($native)]
+                self.inner.smooth_force_components_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn rod_chain_force_components_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.rod_chain_force_components_trace();
+                #[cfg($native)]
+                self.inner.rod_chain_force_components_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_metric_product_trace(&self, vector: &[f64]) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.effective_metric_product_trace(vector);
+                #[cfg($native)]
+                self.inner.effective_metric_product_trace(vector)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_metric_rhs_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.effective_metric_rhs_trace();
+                #[cfg($native)]
+                self.inner.effective_metric_rhs_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_pcg_product_trace(&self, vector: &[f64]) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.effective_pcg_product_trace(vector);
+                #[cfg($native)]
+                self.inner.effective_pcg_product_trace(vector)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_preconditioner_trace(&mut self, _rhs: &[f64]) -> Vec<f64> {
+                #[cfg($rust)]
+                return self
+                    .inner
+                    .effective_pcg_preconditioner_trace()
+                    .to_vec();
+                #[cfg($native)]
+                self.inner.effective_preconditioner_trace(_rhs)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn qh_solve_trace(&self, rhs: &[f64]) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.qh_solve_trace(&self.model, rhs);
+                #[cfg($native)]
+                self.inner.qh_solve_trace(rhs)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_preconditioner_inverse_trace(&mut self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self
+                    .inner
+                    .effective_pcg_preconditioner_inverse_trace()
+                    .to_vec();
+                #[cfg($native)]
+                self.inner.effective_preconditioner_inverse_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine"))]
+            pub(crate) fn mass_matrix_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.mass_matrix_trace();
+                #[cfg($native)]
+                self.inner.mass_matrix_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn crb_mass_matrix_probe(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self
+                    .inner
+                    .composite_mass_matrix(&self.model)
+                    .as_slice()
+                    .to_vec();
+                #[cfg($native)]
+                self.inner.mass_matrix_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn reference_factor_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.reference_factor_trace(&self.model);
+                #[cfg($native)]
+                self.inner.reference_factor_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn reference_factor_input_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.reference_factor_input_trace(&self.model);
+                #[cfg($native)]
+                self.inner.reference_factor_input_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn reference_factor_input_layout_trace(&self) -> Vec<usize> {
+                #[cfg($rust)]
+                return self.inner.reference_factor_input_layout_trace(&self.model);
+                #[cfg($native)]
+                self.inner.reference_factor_input_layout_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn cg_preconditioner_factor_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.cg_preconditioner_factor_trace().to_vec();
+                #[cfg($native)]
+                self.inner.cg_preconditioner_factor_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn constraint_force_trace(&self) -> &[f64] {
+                #[cfg($rust)]
+                return self.inner.constraint_force_trace();
+                #[cfg($native)]
+                self.inner.constraint_force_trace()
+            }
+
+            #[cfg(all(test, $native))]
+            pub(crate) fn update_constraints_for_trace(&mut self, residual: &[f64]) {
+                self.inner.update_constraints_for_trace(residual);
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_jacobian_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_jacobian_trace();
+                #[cfg($native)]
+                self.inner.constraint_jacobian_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn constraint_jacobian_columns_trace(&self, row: usize) -> Vec<usize> {
+                self.inner.constraint_jacobian_columns_trace(row)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn constraint_jacobian_columns_trace(&self, row: usize) -> Vec<usize> {
+                self.inner.constraint_jacobian_columns_trace(row)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn subtree_center_trace(&self) -> Vec<f64> {
+                self.inner.subtree_center_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn subtree_center_trace(&self) -> Vec<f64> {
+                self.inner.subtree_center_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn spatial_dof_trace(&self) -> Vec<f64> {
+                self.inner.spatial_dof_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn rne_input_trace(&self) -> Vec<f64> {
+                self.inner.rne_input_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn rne_acceleration_trace(&self) -> Vec<f64> {
+                self.inner.rne_acceleration_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn rne_bias_trace(&self) -> Vec<f64> {
+                self.inner.rne_bias_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn rne_bias_trace(&self) -> Vec<f64> {
+                self.inner.rne_bias_trace(&self.model)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn spatial_dof_trace(&self) -> Vec<f64> {
+                self.inner.spatial_dof_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn rne_input_trace(&self) -> Vec<f64> {
+                self.inner.rne_input_trace(&self.model)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $rust))]
+            pub(crate) fn rne_acceleration_trace(&self) -> Vec<f64> {
+                self.inner.rne_acceleration_trace(&self.model)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_reference_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_reference_trace();
+                #[cfg($native)]
+                self.inner.constraint_reference_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_residual_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_residual_trace();
+                #[cfg($native)]
+                self.inner.constraint_residual_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings", $native))]
+            pub(crate) fn constraint_residual_for_acceleration_trace(
+                &mut self,
+                acceleration: &[f64],
+            ) -> Vec<f64> {
+                self.inner
+                    .constraint_residual_for_acceleration_trace(acceleration)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_position_velocity_trace(&self) -> (Vec<f64>, Vec<f64>) {
+                #[cfg($rust)]
+                return self.inner.constraint_position_velocity_trace();
+                #[cfg($native)]
+                self.inner.constraint_position_velocity_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_impedance_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_impedance_trace();
+                #[cfg($native)]
+                self.inner.constraint_impedance_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn body_inverse_weight_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.body_inverse_weight_trace();
+                #[cfg($native)]
+                self.inner.body_inverse_weight_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn body_mass_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.model.bodies.iter().map(|body| body.inertia.mass).collect();
+                #[cfg($native)]
+                self.inner.body_mass_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn body_simple_trace(&self) -> Vec<u8> {
+                #[cfg($rust)]
+                return self.model.bodies.iter().map(|body| body.simple).collect();
+                #[cfg($native)]
+                self.inner.body_simple_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn compiled_body_inertia_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self
+                    .model
+                    .bodies
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(id, body)| {
+                        let root = if id == 0 {
+                            0
+                        } else {
+                            let mut root = id;
+                            while self.model.bodies[root].parent != 0 {
+                                root = self.model.bodies[root].parent;
+                            }
+                            root
+                        };
+                        let rotation = body.inertia.rotation.quaternion();
+                        let diagonal = body.inertia.local_diagonal.unwrap_or_else(|| {
+                            nalgebra::Vector3::new(
+                                body.inertia.tensor[(0, 0)],
+                                body.inertia.tensor[(1, 1)],
+                                body.inertia.tensor[(2, 2)],
+                            )
+                        });
+                        body.inertia
+                            .center
+                            .iter()
+                            .copied()
+                            .chain([rotation.w, rotation.i, rotation.j, rotation.k])
+                            .chain([diagonal.x, diagonal.y, diagonal.z])
+                            .chain([body.inertia.mass, root as f64])
+                    })
+                    .collect();
+                #[cfg($native)]
+                self.inner.compiled_body_inertia_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn body_transform_trace(&self, body: usize) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.body_transform_trace(&self.model, body);
+                #[cfg($native)]
+                self.inner.body_transform_trace(body)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn geom_local_pose_trace(&self, geom: usize) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.geom_local_pose_trace(&self.model, geom);
+                #[cfg($native)]
+                self.inner.geom_local_pose_trace(geom)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn geom_world_position_trace(&self, geom: usize) -> [f64; 3] {
+                self.inner.geom_world_position_trace(geom)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn geom_world_rotation_trace(&self, geom: usize) -> [f64; 9] {
+                self.inner.geom_world_rotation_trace(geom)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn body_names_trace(&self) -> Vec<String> {
+                #[cfg($rust)]
+                return self
+                    .model
+                    .bodies
+                    .iter()
+                    .map(|body| body.name.clone())
+                    .collect();
+                #[cfg($native)]
+                self.inner.body_names_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn geom_body_ids_trace(&self) -> Vec<usize> {
+                #[cfg($rust)]
+                return self.model.geoms.iter().map(|geom| geom.body).collect();
+                #[cfg($native)]
+                self.inner.geom_body_ids_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_diagonal_trace();
+                #[cfg($native)]
+                self.inner.constraint_diagonal_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            #[allow(dead_code)]
+            pub(crate) fn constraint_regularizer_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_regularizer_trace();
+                #[cfg($native)]
+                self.inner.constraint_regularizer_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn constraint_metric_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.constraint_metric_diagonal_trace();
+                #[cfg($native)]
+                self.inner.constraint_metric_diagonal_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn discrete_metric_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.discrete_metric_diagonal_trace();
+                #[cfg($native)]
+                self.inner.discrete_metric_diagonal_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn effective_metric_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.effective_metric_diagonal_trace();
+                #[cfg($native)]
+                self.inner.effective_metric_diagonal_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn discrete_metric_base_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.discrete_metric_base_trace().to_vec();
+                #[cfg($native)]
+                self.inner.discrete_metric_base_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn discrete_flex_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.discrete_flex_diagonal_trace().to_vec();
+                #[cfg($native)]
+                self.inner.discrete_flex_diagonal_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn discrete_qh_diagonal_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.discrete_qh_diagonal_trace();
+                #[cfg($native)]
+                self.inner.discrete_metric_base_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn plastic_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.plastic_trace().to_vec();
+                #[cfg($native)]
+                self.inner.plastic_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn dof_axis_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.dof_axis_trace();
+                #[cfg($native)]
+                self.inner.dof_axis_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn rod_chain_weights_trace(&mut self, flex: usize) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.rod_chain_weights_trace(&self.model, flex);
+                #[cfg($native)]
+                self.inner.rod_chain_weights_trace(flex)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn rod_chain_frame_trace(&mut self, flex: usize) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.rod_chain_frame_trace(&self.model, flex);
+                #[cfg($native)]
+                return self.inner.rod_chain_frame_trace(flex);
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn rod_chain_angles_trace(&self, flex: usize) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.rod_chain_angles_trace(&self.model, flex);
+                #[cfg($native)]
+                self.inner.rod_chain_angles_trace(flex)
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            pub(crate) fn discrete_flex_metric_trace(&self) -> Vec<(usize, usize, f64)> {
+                #[cfg($rust)]
+                return self.inner.discrete_flex_metric_trace();
+                #[cfg($native)]
+                self.inner.discrete_flex_metric_trace()
+            }
+
+
+            #[cfg(test)]
+            pub(crate) fn constraint_metadata_trace(&self) -> Vec<String> {
+                #[cfg($rust)]
+                return self.inner.constraint_metadata_trace();
+                #[cfg($native)]
+                self.inner.constraint_metadata_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn contact_geom_transform_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.contact_geom_transform_trace();
+                #[cfg($native)]
+                self.inner.contact_geom_transform_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn contact_geom_quaternion_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.contact_geom_quaternion_trace();
+                #[cfg($native)]
+                self.inner.contact_geom_quaternion_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn contact_geometry_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.contact_geometry_trace();
+                #[cfg($native)]
+                self.inner.contact_geometry_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn flex_position_trace(&self) -> Vec<f64> {
+                #[cfg($rust)]
+                return self.inner.flex_position_trace();
+                #[cfg($native)]
+                self.inner.flex_position_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn contact_hessians_trace(&self) -> Vec<(usize, usize, Vec<f64>)> {
+                #[cfg($rust)]
+                return Vec::new();
+                #[cfg($native)]
+                self.inner.contact_hessians_trace()
+            }
+
+            #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+            #[allow(dead_code)]
+            pub(crate) fn primal_newton_terms_trace(
+                &mut self,
+            ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+                #[cfg($rust)]
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                );
+                #[cfg($native)]
+                self.inner.primal_newton_terms_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn contact_geom_names_trace(&self) -> Vec<String> {
+                #[cfg($rust)]
+                return self.inner.contact_geom_names_trace();
+                #[cfg($native)]
+                self.inner.contact_geom_names_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn solver_iterations_trace(&self) -> Vec<u32> {
+                #[cfg($rust)]
+                return self.inner.solver_iterations_trace().to_vec();
+                #[cfg($native)]
+                self.inner.solver_iterations_trace()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn primal_hessian_trace(&self) -> Vec<f64> {
+                self.inner.primal_hessian_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_gradient_trace(&self) -> Vec<f64> {
+                self.inner.newton_gradient_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_momentum_trace(&self) -> Vec<f64> {
+                self.inner.newton_momentum_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_smooth_force_trace(&self) -> Vec<f64> {
+                self.inner.newton_smooth_force_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_constraint_gradient_trace(&self) -> Vec<f64> {
+                self.inner.newton_constraint_gradient_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_row_gradient_trace(&self) -> Vec<f64> {
+                self.inner.newton_row_gradient_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_row_indices_trace(&self) -> Vec<usize> {
+                self.inner.newton_row_indices_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_row_residual_trace(&self) -> Vec<(usize, f64)> {
+                self.inner.newton_row_residual_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_direction_trace(&self) -> Vec<f64> {
+                self.inner.newton_direction_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_dof_trace(&self) -> Vec<usize> {
+                self.inner.newton_dof_trace().to_vec()
+            }
+
+            #[cfg(all(test, $rust))]
+            pub(crate) fn newton_factor_trace(&self) -> Vec<f64> {
+                self.inner.newton_factor_trace().to_vec()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn solver_improvement_trace(&self) -> Vec<Vec<f64>> {
+                #[cfg($rust)]
+                return self
+                    .inner
+                    .solver_improvement_trace()
+                    .iter()
+                    .map(|values| values.to_vec())
+                    .collect();
+                #[cfg($native)]
+                self.inner.solver_improvement_trace()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn ipc_trace_state(&self) -> (Vec<f64>, Vec<i32>) {
+                #[cfg($rust)]
+                return self.inner.ipc_trace_state();
+                #[cfg($native)]
+                self.inner.ipc_trace_state()
+            }
+
+            /// Rebuild actuator lengths and moments from the current poses, tendon
+            /// paths and contacts. Use forward to also refresh collisions and velocities.
+            pub fn transmission(&mut self) {
+                #[cfg($rust)]
+                self.inner.prepared_transmission(&self.model);
+                #[cfg($native)]
+                self.inner.transmission();
+            }
+
+            /// Transmission lengths in output order after forward dynamics.
+            pub fn actuator_length(&self) -> Vec<f64> {
+                self.inner.actuator_length()
+            }
+
+            /// Transmission velocities cached by the latest velocity evaluation.
+            pub fn actuator_velocity(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.actuator_velocity;
+                #[cfg($native)]
+                self.inner.actuator_velocity()
+            }
+
+            /// Moment arms with one sparse row per actuator output.
+            pub fn actuator_moment(&self) -> crate::SparseJacobian {
+                #[cfg($rust)]
+                return self.inner.actuator_moment();
+                #[cfg($native)]
+                self.inner.transmission_rows(true)
+            }
+
+            /// Current tendon lengths, in tendon ID order.
+            pub fn ten_length(&self) -> Vec<f64> {
+                self.inner.ten_length()
+            }
+
+            /// Tendon velocities from the latest dynamics evaluation.
+            pub fn ten_velocity(&self) -> Vec<f64> {
+                self.inner.ten_velocity()
+            }
+
+            /// Tendon length Jacobian with one sparse row per tendon.
+            pub fn tendon_jacobian(&self) -> crate::SparseJacobian {
+                #[cfg($rust)]
+                return self.inner.tendon_jacobian();
+                #[cfg($native)]
+                self.inner.transmission_rows(false)
+            }
+
+            pub fn actuator_force(&self) -> &[f64] {
+                #[cfg($rust)]
+                return &self.inner.actuator_force;
+                #[cfg($native)]
+                self.inner.actuator_force()
+            }
+        }
+
+        impl crate::view::ModelView for Model {
+            type Data = Data;
+
+            fn object_id(&self, kind: crate::view::ObjectKind, name: &str) -> Option<usize> {
+                use crate::view::ObjectKind;
+                match kind {
+                    ObjectKind::Actuator => self.actuator_id(name),
+                    ObjectKind::Body => self.body_id(name),
+                    ObjectKind::Camera => self.camera_id(name),
+                    ObjectKind::Geom => self.geom_id(name),
+                    ObjectKind::Joint => self.joint_id(name),
+                    ObjectKind::Plugin => self.name2id(crate::ObjectType::Plugin, name),
+                    ObjectKind::Site => self.site_id(name),
+                }
+            }
+            fn nq(&self) -> usize {
+                #[cfg($rust)]
+                return self.inner.qpos0.len();
+                #[cfg($native)]
+                self.inner.dimensions().0
+            }
+            fn nv(&self) -> usize {
+                #[cfg($rust)]
+                return self.inner.nv;
+                #[cfg($native)]
+                self.inner.dimensions().1
+            }
+            fn ngeom(&self) -> usize {
+                self.scene.geoms.len()
+            }
+            fn joint_type(&self, joint: usize) -> crate::view::JointType {
+                use crate::{JointKind, view::JointType};
+                match self.scene.joints[joint].1 {
+                    JointKind::Free => JointType::Free,
+                    JointKind::Ball => JointType::Ball,
+                    JointKind::Slide => JointType::Slide,
+                    JointKind::Hinge => JointType::Hinge,
+                }
+            }
+            fn joint_qposadr(&self, joint: usize) -> usize {
+                self.scene.joints[joint].2
+            }
+            fn joint_dofadr(&self, joint: usize) -> usize {
+                self.scene.joints[joint].3
+            }
+            fn body_parent(&self, body: usize) -> usize {
+                #[cfg($rust)]
+                return self.inner.bodies[body].parent;
+                #[cfg($native)]
+                self.inner.body_parent(body)
+            }
+            fn geom_body(&self, geom: usize) -> usize {
+                self.scene.geoms[geom].body
+            }
+            fn geom_type(&self, geom: usize) -> crate::view::GeomType {
+                #[cfg($rust)]
+                let code = self.inner.geoms[geom].mujoco_type();
+                #[cfg($native)]
+                let code = self.inner.geom_type(geom);
+                crate::view::GeomType::from_code(code)
+            }
+            fn geom_size(&self, geom: usize) -> [f64; 3] {
+                self.scene.geoms[geom].size.into()
+            }
+            fn geom_collides(&self, geom: usize) -> bool {
+                #[cfg($rust)]
+                return {
+                    let geom = &self.inner.geoms[geom];
+                    geom.contype != 0 || geom.conaffinity != 0
+                };
+                #[cfg($native)]
+                self.inner.geom_collision(geom).0
+            }
+            fn geom_margin(&self, geom: usize) -> f64 {
+                #[cfg($rust)]
+                return self.inner.geoms[geom].softness.margin;
+                #[cfg($native)]
+                self.inner.geom_collision(geom).1
+            }
+            fn geom_mesh_vertices(&self, geom: usize) -> Vec<[f64; 3]> {
+                match self.scene.geoms[geom].shape {
+                    crate::Shape::Mesh(mesh) => self.scene.meshes[mesh]
+                        .vertices
+                        .iter()
+                        .map(|v| [v.x, v.y, v.z])
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+            fn actuator_controls(&self, actuator: usize) -> std::ops::Range<usize> {
+                Model::actuator_controls(self, actuator).unwrap_or(0..0)
+            }
+            fn make_data(&self) -> Result<Data, String> {
+                Model::make_data(self)
+            }
+        }
+
+        impl crate::view::DataView for Data {
+            fn qpos(&self) -> &[f64] {
+                Data::qpos(self)
+            }
+            fn qpos_mut(&mut self) -> &mut [f64] {
+                Data::qpos_mut(self)
+            }
+            fn qvel(&self) -> &[f64] {
+                Data::qvel(self)
+            }
+            fn qvel_mut(&mut self) -> &mut [f64] {
+                Data::qvel_mut(self)
+            }
+            fn ctrl(&self) -> &[f64] {
+                Data::ctrl(self)
+            }
+            fn ctrl_mut(&mut self) -> &mut [f64] {
+                Data::ctrl_mut(self)
+            }
+            fn body_frame(&self, body: usize) -> crate::view::Frame {
+                pose_frame(&self.body_poses()[body])
+            }
+            fn body_quat(&self, body: usize) -> [f64; 4] {
+                let q = self.body_poses()[body].rotation.quaternion();
+                [q.w, q.i, q.j, q.k]
+            }
+            fn geom_frame(&self, geom: usize) -> crate::view::Frame {
+                pose_frame(&self.geom_poses()[geom])
+            }
+            fn site_frame(&self, site: usize) -> crate::view::Frame {
+                pose_frame(&self.site_poses()[site])
+            }
+            fn camera_frame(&self, camera: usize) -> crate::view::Frame {
+                pose_frame(&self.camera_pose(camera))
+            }
+            fn contacts(&self) -> Vec<crate::view::ContactRecord> {
+                self.inner.contact_records()
+            }
+            fn forward(&mut self) -> Result<(), String> {
+                Data::forward(self)
+            }
+            fn step1(&mut self) -> Result<(), String> {
+                Data::step1(self)
+            }
+            fn step2(&mut self) -> Result<(), String> {
+                Data::step2(self)
+            }
+            fn step(&mut self) -> Result<(), String> {
+                Data::step(self)
+            }
+            fn normalize_quaternions(&mut self) {
+                Data::normalize_quaternions(self)
+            }
+            fn set_controller_reference(&mut self, plugin: usize, joints: &[usize]) -> Result<(), String> {
+                let values = crate::view::controller_reference(self.qpos(), joints, |joint| {
+                    #[cfg($rust)]
+                    return self.model.joints.get(joint).map(|j| j.qpos);
+                    #[cfg($native)]
+                    self.inner.joint_position_address(joint)
+                })?;
+                let state = self.plugin_state_mut(plugin).ok_or("Unknown controller plugin")?;
+                crate::view::seed_reference(state, &values)
+            }
+        }
+
+    };
 }
+
+#[cfg(feature = "rust-engine")]
+pub mod rust {
+    define_simulation!(all(), any());
+    pub type MjModel = crate::wrappers::mj_model::BackendModel<Model>;
+    pub type MjData<M> = crate::wrappers::mj_data::BackendData<M, Model>;
+    pub type MjSpec = crate::wrappers::mj_editing::BackendSpec<Model>;
+}
+
+#[cfg(all(feature = "native-bindings", not(target_arch = "wasm32")))]
+pub mod native {
+    define_simulation!(any(), all());
+    pub type MjModel = crate::wrappers::mj_model::BackendModel<Model>;
+    pub type MjData<M> = crate::wrappers::mj_data::BackendData<M, Model>;
+    pub type MjSpec = crate::wrappers::mj_editing::BackendSpec<Model>;
+}
+
+#[cfg(all(
+    not(feature = "rust-engine"),
+    feature = "native-bindings",
+    not(target_arch = "wasm32")
+))]
+pub use native::{Data, Model};
+#[cfg(feature = "rust-engine")]
+pub use rust::{Data, Model};
 
 #[cfg(test)]
 mod state_mask_tests {
@@ -1119,6 +3494,418 @@ mod state_mask_tests {
         <sensor><jointpos joint="axis" nsample="4" delay=".01"/></sensor>
     </mujoco>"#;
 
+    fn checkpoint_xml() -> String {
+        MODEL
+            .replace("nuserdata=\"2\"", "nuserdata=\"2\" nkey=\"2\"")
+            .replace(
+                "</mujoco>",
+                r#"<keyframe><key name="saved" time=".5"/></keyframe></mujoco>"#,
+            )
+    }
+
+    #[test]
+    fn local_to_global_frame_modes() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use crate::SameFrame::*;
+        let xml = r#"<mujoco><worldbody><body pos="1 2 3" euler="0 0 90">
+          <freejoint/><inertial pos=".2 0 0" euler="90 0 0" mass="1" diaginertia="1 1 1"/>
+          <site pos="0 .4 0" euler="0 90 0"/><site pos=".2 0 0" euler="90 0 0"/>
+          <site pos="0 .4 0"/><site pos="0 .4 0" euler="90 0 0"/>
+          </body></worldbody></mujoco>"#;
+        let model = Model::from_xml(xml, &Assets::new()).unwrap();
+        let mut data = model.make_data().unwrap();
+        data.forward().unwrap();
+        let local = Pose::new(
+            nalgebra::Vector3::new(0., 0.4, 0.),
+            nalgebra::Vector3::y() * std::f64::consts::FRAC_PI_2,
+        );
+        for (frame, site) in [None, Inertia, BodyRotation, InertiaRotation]
+            .into_iter()
+            .zip(data.site_poses())
+        {
+            let actual = data.local_to_global(1, local, frame).unwrap();
+            assert!((actual.to_homogeneous() - site.to_homogeneous()).amax() < 1e-10);
+        }
+        assert_eq!(
+            data.local_to_global(1, local, Body),
+            Some(data.body_poses()[1])
+        );
+        assert!(data.local_to_global(2, local, None).is_none());
+    }
+
+    #[test]
+    fn extract_state_and_reset_controls() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let model = Model::from_xml(MODEL, &Assets::new()).unwrap();
+        let mut data = model.make_data().unwrap();
+        data.ctrl_mut()[0] = 0.75;
+        data.set_state(State::UserData, &[2., 3.]).unwrap();
+        for _ in 0..7 {
+            data.step().unwrap();
+        }
+        data.step1().unwrap();
+        let full = StateMask::INTEGRATION;
+        let packed = data.state(full);
+        let subset = State::Time | State::History | State::Control | State::UserData;
+        let expected = data.state(subset);
+        data.reset_ctrl();
+        assert_eq!(data.ctrl_mut(), &[0.]);
+        assert_eq!(data.extract_state(&packed, full, subset).unwrap(), expected);
+        let rest = StateMask::from_bits(full.bits() & !(State::Control as u32)).unwrap();
+        assert_eq!(
+            data.extract_state(&packed, full, rest).unwrap(),
+            data.state(rest)
+        );
+        assert!(data.extract_state(&packed[1..], full, subset).is_err());
+        assert!(data.extract_state(&expected, subset, full).is_err());
+        assert!(
+            data.extract_state(&packed, full, StateMask::from_bits(0).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        data.step2().unwrap();
+
+        let xml = r#"<mujoco><worldbody><body><joint name="b" type="ball"/>
+          <geom size=".1"/></body></worldbody><actuator><motor joint="b"/>
+          <orientation joint="b" input="quat"/></actuator></mujoco>"#;
+        let model = Model::from_xml(xml, &Assets::new()).unwrap();
+        let mut data = model.make_data().unwrap();
+        data.ctrl_mut().fill(0.5);
+        data.reset_ctrl();
+        assert_eq!(data.ctrl_mut(), &[0., 1., 0., 0., 0.]);
+    }
+
+    #[test]
+    fn actuator_input_aliases_and_blank_overrides_compile_and_round_trip() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <default><default class="quat"><orientation input="quat"/></default></default>
+            <worldbody>
+                <body><joint name="b" type="ball"/><geom size=".1"/></body>
+                <body><joint name="j"/><geom size=".1"/></body>
+            </worldbody>
+            <actuator>
+                <orientation joint="b" input=" pos "/>
+                <orientation joint="b" input="vel"/>
+                <orientation joint="b" class="quat" input=" "/>
+                <pid joint="j" input=""/>
+                <dcmotor joint="j" input=" " resistance="1" motorconst="1"/>
+                <general joint="j" input="" gaintype="user"/>
+            </actuator>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let source = Model::from_xml(xml, &assets).unwrap();
+        let imported =
+            Model::from_bytes("inputs.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+        let controls = [0..3, 3..7, 7..10, 10..12, 12..13, 13..14];
+        let check = |actual: Vec<_>, defaults: &[f64]| {
+            assert_eq!(actual, controls);
+            assert_eq!(defaults[3], 1.);
+            assert_eq!(defaults.iter().sum::<f64>(), 1.);
+        };
+        for model in [&source, &imported] {
+            let data = model.make_data().unwrap();
+            check(
+                (0..controls.len()).map(|id| model.actuator_controls(id).unwrap()).collect(),
+                data.ctrl(),
+            );
+        }
+        #[cfg(all(feature = "rust-engine", feature = "native-bindings"))]
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+            let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+            let data = native.make_data().unwrap();
+            check(
+                (0..controls.len()).map(|id| native.actuator_controls(id).unwrap()).collect(),
+                data.ctrl(),
+            );
+        }
+    }
+
+    #[test]
+    fn pid_auxiliary_ranges_enable_limits_only_for_increasing_bounds() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <default><pid input="pos vel ff" velrange="2 1" ffrange="3 3"/></default>
+            <worldbody><body><joint name="j"/><geom size=".1"/></body></worldbody>
+            <actuator><pid joint="j" posrange="-1 1"/></actuator>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let model = Model::from_xml(xml, &assets).unwrap();
+        let loaded =
+            Model::from_bytes("pid.mjb", &model.to_hermetic_mjb().unwrap(), &assets).unwrap();
+        let expected = [Some([-1., 1.]), None, None];
+        for model in [&model, &loaded] {
+            assert_eq!(model.actuator_info(0).unwrap().control_limits, expected);
+            let mut data = model.make_data().unwrap();
+            data.set_state(State::Control, &[0., 0., 4.]).unwrap();
+            data.forward().unwrap();
+            assert_eq!(data.actuator_force(), &[4.]);
+        }
+        let invalid = xml.replace(
+            r#"<pid joint="j" posrange="-1 1"/>"#,
+            r#"<pid joint="j" input="vel ff" ctrllimited="true"/>"#,
+        );
+        assert!(Model::from_xml(&invalid, &assets).is_err());
+        #[cfg(all(feature = "rust-engine", feature = "native-bindings"))]
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+            use crate::backends::native;
+            let native = native::Model::from_xml(xml, &assets).unwrap();
+            assert_eq!(native.actuator_info(0).unwrap().control_limits, expected);
+            let mut data = native.make_data().unwrap();
+            data.set_state(State::Control, &[0., 0., 4.]).unwrap();
+            data.forward().unwrap();
+            assert_eq!(data.actuator_force(), &[4.]);
+            assert!(native::Model::from_xml(&invalid, &assets).is_err());
+        }
+    }
+
+    #[test]
+    fn actuator_shortcuts_retain_inherited_activation_ranges() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <default>
+                <general dyntype="filterexact" dynprm=".2" actrange="-1 1" actlimited="false"/>
+                <default class="small"><intvelocity actrange="-.4 .4" actlimited="false"/></default>
+            </default>
+            <worldbody><body><joint name="j"/><geom size=".1"/></body></worldbody>
+            <actuator>
+                <general joint="j"/>
+                <position joint="j" timeconst=".3"/>
+                <cylinder joint="j" class="small"/>
+                <general joint="j" class="small"/>
+                <dcmotor joint="j" resistance="1" motorconst="1"/>
+            </actuator>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let source = Model::from_xml(xml, &assets).unwrap();
+        let roundtrip =
+            Model::from_bytes("ranges.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+        let expected = [None, Some([-1., 1.]), Some([-0.4, 0.4]), Some([-0.4, 0.4]), None];
+        for model in [&source, &roundtrip] {
+            for (id, limit) in expected.into_iter().enumerate() {
+                assert_eq!(model.actuator_info(id).unwrap().activation_limit, limit);
+            }
+        }
+        #[cfg(all(feature = "rust-engine", feature = "native-bindings"))]
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+            let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+            for (id, limit) in expected.into_iter().enumerate() {
+                assert_eq!(native.actuator_info(id).unwrap().activation_limit, limit);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_data_preserves_derived_values() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco><worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body name="ball" pos="0 0 .09"><freejoint/><geom size=".1"/></body>
+          </worldbody><sensor><framepos objtype="body" objname="ball"/></sensor></mujoco>"#;
+        let model = Model::from_xml(xml, &Assets::new()).unwrap();
+        let mut src = model.make_data().unwrap();
+        src.forward().unwrap();
+        assert_eq!(src.ncon(), 1);
+        assert!(!src.efc_force().is_empty());
+        let mut dst = model.make_data().unwrap();
+        dst.copy_data_from(&src).unwrap();
+        for copy in [dst, src.try_clone().unwrap()] {
+            assert_eq!(copy.ncon(), src.ncon());
+            assert_eq!(copy.efc_force(), src.efc_force());
+            assert_eq!(copy.solver_stats(), src.solver_stats());
+            assert_eq!(copy.sensordata(), src.sensordata());
+            assert_eq!(copy.qacc(), src.qacc());
+        }
+    }
+
+    #[test]
+    fn copy_data_branches_split_step() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let model = Model::from_xml(MODEL, &Assets::new()).unwrap();
+        let mut src = model.make_data().unwrap();
+        src.ctrl_mut()[0] = 0.75;
+        src.set_state(State::UserData, &[4., 5.]).unwrap();
+        for _ in 0..7 {
+            src.step().unwrap();
+        }
+        src.step1().unwrap();
+        src.set_control_callback(|_, _| panic!("source callback invoked"));
+        let mut branch = src.try_clone().unwrap();
+        let mut dst = model.make_data().unwrap();
+        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = called.clone();
+        dst.set_control_callback(move |_, _| flag.set(true));
+        dst.copy_data_from(&src).unwrap();
+        let other = Model::from_xml(MODEL, &Assets::new()).unwrap();
+        assert!(dst.copy_data_from(&other.make_data().unwrap()).is_err());
+        assert!(!called.get());
+        src.step2().unwrap();
+        for copy in [&mut dst, &mut branch] {
+            copy.step2().unwrap();
+            assert_eq!(
+                copy.state(StateMask::INTEGRATION),
+                src.state(StateMask::INTEGRATION)
+            );
+        }
+        branch.ctrl_mut()[0] = -0.25;
+        assert_eq!(src.ctrl_mut()[0], 0.75);
+        branch.step().unwrap();
+        assert!(!called.get());
+        dst.step().unwrap();
+        assert!(called.get());
+    }
+
+    #[test]
+    fn copy_state_and_save_live_keyframe() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let assets = Assets::new();
+        let mut model = Model::from_xml(&checkpoint_xml(), &assets).unwrap();
+        let mut src = model.make_data().unwrap();
+        let mut dst = model.make_data().unwrap();
+        src.ctrl_mut()[0] = 0.75;
+        for _ in 0..7 {
+            src.step().unwrap();
+        }
+        src.set_state(
+            State::Position | State::Velocity | State::Activation,
+            &[0.3, -0.1, 0.2],
+        )
+        .unwrap();
+        src.set_state(
+            State::MocapPosition | State::MocapQuaternion,
+            &[1., 2., 3., 0.8, 0., 0., 0.6],
+        )
+        .unwrap();
+        src.set_state(State::Plastic, &[0.125]).unwrap();
+        src.set_state(State::UserData | State::EqualityActive, &[1., 2., 4.])
+            .unwrap();
+        src.qfrc_applied_mut()[0] = 3.;
+        let partial = State::History | State::Velocity | State::EqualityActive | State::UserData;
+        dst.copy_state_from(&src, partial).unwrap();
+        assert_eq!(dst.state(partial), src.state(partial));
+        assert_eq!(dst.qpos(), [0.]);
+        assert_eq!(dst.time(), 0.);
+        dst.copy_state_from(&src, StateMask::INTEGRATION).unwrap();
+        assert_eq!(
+            dst.state(StateMask::INTEGRATION),
+            src.state(StateMask::INTEGRATION)
+        );
+        let mut pending = model.make_data().unwrap();
+        pending.step1().unwrap();
+        let saved = pending.state(StateMask::INTEGRATION);
+        assert!(pending.reset_keyframe(model.keyframe_count()).is_err());
+        assert_eq!(pending.state(StateMask::INTEGRATION), saved);
+        pending.step2().unwrap();
+        assert_eq!(pending.time(), model.timestep());
+
+        pending.step1().unwrap();
+        pending.reset_keyframe(0).unwrap();
+        assert!(pending.step2().is_err());
+        let foreign = Model::from_xml(&checkpoint_xml(), &assets)
+            .unwrap()
+            .make_data()
+            .unwrap();
+        assert!(
+            dst.copy_state_from(&foreign, StateMask::INTEGRATION)
+                .is_err()
+        );
+        assert_eq!(
+            dst.state(StateMask::INTEGRATION),
+            src.state(StateMask::INTEGRATION)
+        );
+        assert_eq!(model.keyframe_count(), 2);
+        assert!(model.set_keyframe(0, &foreign).is_err());
+        assert!(model.set_keyframe(2, &src).is_err());
+        assert_eq!(model.keyframe(0).unwrap().time, 0.5);
+        assert!(model.keyframe(2).is_none());
+        model.set_keyframe(0, &src).unwrap();
+        let snapshot = model.keyframe(0).unwrap();
+        assert_eq!(snapshot.name, "saved");
+        assert_eq!(snapshot.plastic, [0.125]);
+        let mask = State::Time
+            | State::Position
+            | State::Velocity
+            | State::Activation
+            | State::MocapPosition
+            | State::MocapQuaternion
+            | State::Control
+            | State::Plastic;
+        let expected = src.state(mask);
+        src.reset();
+        dst.reset_keyframe(0).unwrap();
+        assert_eq!(dst.state(mask), expected);
+        assert_eq!(dst.state(State::UserData), [0., 0.]);
+        assert_eq!(dst.qfrc_applied(), [0.]);
+        let mut fresh = model.make_data().unwrap();
+        fresh.reset_keyframe(0).unwrap();
+        assert_eq!(fresh.state(mask), expected);
+        let bytes = model.to_hermetic_mjb().unwrap();
+        let mut loaded = Model::from_bytes("saved.mjb", &bytes, &assets).unwrap();
+        assert_eq!(loaded.keyframe(0).unwrap(), snapshot);
+        let mut edited = loaded.make_data().unwrap();
+        edited.reset_keyframe(0).unwrap();
+        edited.qpos_mut()[0] = 0.95;
+        loaded.set_keyframe(1, &edited).unwrap();
+        let exported = loaded.to_hermetic_mjb().unwrap();
+        let roundtrip = Model::from_bytes("updated.mjb", &exported, &assets).unwrap();
+        assert_eq!(roundtrip.keyframe(0).unwrap(), snapshot);
+        assert_eq!(roundtrip.keyframe(1).unwrap().qpos, [0.95]);
+        assert_eq!(roundtrip.keyframe(1).unwrap().name, "");
+    }
+
+    #[cfg(all(
+        feature = "rust-engine",
+        feature = "native-bindings",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn edited_native_binary_roundtrips_keyframes_only() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let assets = Assets::new();
+        let mut native =
+            crate::backends::native::Model::from_xml(&checkpoint_xml(), &assets).unwrap();
+        let original = native.to_hermetic_mjb().unwrap();
+        let mut rust = Model::from_bytes("checkpoint.mjb", &original, &assets).unwrap();
+        let mut a = rust.make_data().unwrap();
+        let mut b = native.make_data().unwrap();
+        let mask = State::Time
+            | State::Position
+            | State::Velocity
+            | State::Activation
+            | State::Control
+            | State::Plastic;
+        let values = [0.2, 0.7, 0.1, 0.4, 0.6, 0.03];
+        a.set_state(mask, &values).unwrap();
+        b.set_state(mask, &values).unwrap();
+        rust.set_keyframe(0, &a).unwrap();
+        native.set_keyframe(0, &b).unwrap();
+        assert_eq!(rust.keyframe(0), native.keyframe(0));
+        let bytes = rust.to_hermetic_mjb().unwrap();
+        assert_eq!(bytes, native.to_hermetic_mjb().unwrap());
+        let loaded =
+            crate::backends::native::Model::from_bytes("saved.mjb", &bytes, &assets).unwrap();
+        let mut d = loaded.make_data().unwrap();
+        d.reset_keyframe(0).unwrap();
+        assert_eq!(d.state(mask), values);
+    }
     #[test]
     fn shared_state_masks_pack_in_bit_order_and_validate_before_restore() {
         #[cfg(not(feature = "rust-engine"))]
@@ -1218,14 +4005,17 @@ mod state_mask_tests {
                 assert_eq!(rust.state(mask), checkpoint);
             }
 
-            for mask in [
-                StateMask::PHYSICS,
-                StateMask::FULL_PHYSICS,
-                StateMask::USER,
-                mask,
-            ] {
-                assert_eq!(rust.state_size(mask), native.state_size(mask));
-                assert_eq!(rust.state(mask), native.state(mask));
+            let checkpoint = rust.state(mask);
+            for bits in 0..=mask.bits() {
+                let subset = StateMask::from_bits(bits).unwrap();
+                let expected = native.state(subset);
+                assert_eq!(rust.state_size(subset), expected.len(), "{subset:?}");
+                assert_eq!(rust.state(subset), expected, "{subset:?}");
+                assert_eq!(
+                    rust.extract_state(&checkpoint, mask, subset).unwrap(),
+                    expected,
+                    "{subset:?}",
+                );
             }
             for step in 0..30 {
                 rust.step().unwrap();
@@ -1253,118 +4043,6 @@ mod state_mask_tests {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn shadow_transforms_match_classic_light_volumes_after_mjb_transfer() {
-    use nalgebra::{Vector3, Vector4};
-
-    #[cfg(not(feature = "rust-engine"))]
-    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
-        return;
-    }
-    let xml = r#"<mujoco>
-        <statistic extent="4"/>
-        <visual>
-            <quality shadowsize="128"/>
-            <map znear=".125" zfar="8" shadowclip="1.25" shadowscale=".5"/>
-        </visual>
-        <worldbody>
-            <light name="sun" type="directional" pos="1 2 3" dir="-1 0 0"/>
-            <light name="spot" type="spot" cutoff="60" pos="1 -2 3"/>
-            <light name="fill" type="spot" castshadow="false"/>
-            <light name="point" type="point"/>
-        </worldbody>
-    </mujoco>"#;
-    let assets = Assets::new();
-    let model = Model::from_xml(xml, &assets).unwrap();
-    let binary = model.to_hermetic_mjb().unwrap();
-    let imported = Model::from_bytes("model.mjb", &binary, &assets).unwrap();
-
-    let check = |lights: &[Light],
-                 statistics: &crate::SceneStatistics,
-                 visual: &crate::VisualSettings,
-                 poses: &[(Vector3<f64>, Vector3<f64>)]| {
-        assert_eq!(lights.len(), 4);
-        assert_eq!(poses.len(), lights.len());
-        let mut without_shadows = *visual;
-        without_shadows.quality.shadowsize = 0;
-        for (i, (light, &(pos, dir))) in lights.iter().zip(poses).enumerate() {
-            assert!(
-                light
-                    .shadow_transform(pos, dir, statistics, &without_shadows)
-                    .is_none()
-            );
-            let shadow = light.shadow_transform(pos, dir, statistics, visual);
-            if i > 1 {
-                assert!(shadow.is_none());
-                continue;
-            }
-            let transform = shadow.unwrap();
-            let project = |point: Vector3<f64>| {
-                let clip = transform * Vector4::new(point.x, point.y, point.z, 1.);
-                clip.xyz() / clip.w
-            };
-            assert!(project(pos + dir * 0.5).norm() < 1e-12);
-            assert!((project(pos + dir * 32.) - Vector3::z()).norm() < 1e-12);
-            let right = if i == 0 { -Vector3::y() } else { Vector3::x() };
-            for distance in [2., 7.] {
-                let half_width = if i == 0 {
-                    5.
-                } else {
-                    distance * 30_f64.to_radians().tan()
-                };
-                let projected = project(pos + dir * distance + right * half_width);
-                assert!((projected.x - 1.).abs() < 1e-12);
-                assert!(projected.y.abs() < 1e-12);
-            }
-        }
-    };
-    for model in [&model, &imported] {
-        let data = model.make_data().unwrap();
-        let poses: Vec<_> = (0..model.lights().len())
-            .map(|id| data.light_pose(id))
-            .collect();
-        check(model.lights(), model.statistics(), model.visual(), &poses);
-    }
-    #[cfg(all(
-        feature = "native-bindings",
-        feature = "rust-engine",
-        not(target_arch = "wasm32")
-    ))]
-    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
-        let library = crate::native::Library::open_installed().unwrap();
-        let model = library
-            .load_bundle("model.xml", xml.as_bytes(), &assets)
-            .unwrap();
-        let scene = model.scene();
-        check(
-            &scene.lights,
-            &scene.statistics,
-            &scene.visual,
-            &model.make_data().unwrap().light_poses,
-        );
-        let exported = library.load_mjb(&binary).unwrap();
-        let scene = exported.scene();
-        check(
-            &scene.lights,
-            &scene.statistics,
-            &scene.visual,
-            &exported.make_data().unwrap().light_poses,
-        );
-        let from_native = model.to_hermetic_mjb().unwrap();
-        let from_native = Model::from_bytes("native.mjb", &from_native, &assets).unwrap();
-        let data = from_native.make_data().unwrap();
-        let poses: Vec<_> = (0..from_native.lights().len())
-            .map(|id| data.light_pose(id))
-            .collect();
-        check(
-            from_native.lights(),
-            from_native.statistics(),
-            from_native.visual(),
-            &poses,
-        );
-    }
-}
 
 #[cfg(all(
     test,
@@ -2447,6 +5125,129 @@ mod flex_tests {
                         compare(data.qpos(), native[0].qpos(), "position", position);
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-bindings", feature = "rust-engine"))]
+    #[test]
+    fn replicated_sphere_tangencies_match_upstream() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco><option timestep=".001"/><worldbody>
+            <replicate count="3" offset=".2 0 0">
+                <replicate count="3" offset="0 .2 0">
+                    <replicate count="5" offset="0 0 .2">
+                        <body pos="-.2 -.2 1.8"><freejoint/>
+                            <geom type="sphere" size=".1" mass=".03"/>
+                        </body>
+                    </replicate>
+                </replicate>
+            </replicate>
+        </worldbody></mujoco>"#;
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let native_model = library
+            .load_bundle("replicated-spheres.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let mut native = native_model.make_data().unwrap();
+        let rust_model = Model::from_xml(xml, &assets).unwrap();
+        let mut rust = rust_model.make_data().unwrap();
+        native.forward();
+        rust.forward().unwrap();
+        let native_contacts = native.contact_geometry_trace();
+        let rust_contacts = rust.contact_geometry_trace();
+        assert_eq!(
+            rust_contacts.len(),
+            native_contacts.len(),
+            "native contacts={} Rust contacts={}",
+            native_contacts.len() / 9,
+            rust_contacts.len() / 9
+        );
+        assert_eq!(rust_contacts, native_contacts);
+    }
+
+    #[cfg(all(feature = "native-bindings", feature = "rust-engine"))]
+    #[test]
+    fn ipc_rigid_and_flex_contacts_keep_upstream_pair_order() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option timestep=".002" gravity="0 0 -9.81" integrator="discrete">
+                <flag ipc="enable"/>
+            </option>
+            <worldbody>
+                <body pos="-.1 0 .11"><freejoint/><geom type="sphere" size=".04" mass=".1"/></body>
+                <body pos=".025 0 .11"><freejoint/><geom type="sphere" size=".04" mass=".1"/></body>
+                <geom type="cylinder" size=".25 .04" pos="0 0 .04"/>
+                <flexcomp name="sheet" type="grid" count="4 4 1" spacing=".1 .1 .1"
+                    pos="-.15 -.15 .13" dim="2" mass=".04" radius=".01">
+                    <contact condim="3" selfcollide="none"/>
+                    <elasticity young="100000" poisson=".3" thickness=".01"
+                        elastic2d="both" damping=".01"/>
+                </flexcomp>
+            </worldbody>
+        </mujoco>"#;
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let native = library
+            .load_bundle("ipc-contact-order.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.forward();
+        rust.forward().unwrap();
+        let expected = native.contact_geometry_trace();
+        let actual = rust.contact_geometry_trace();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "native and Rust contact counts"
+        );
+        let native_pairs = expected
+            .chunks_exact(9)
+            .map(|contact| [contact[0] as i32, contact[1] as i32])
+            .collect::<Vec<_>>();
+        for pair in [[1, 0], [2, 0], [1, -1], [2, -1]] {
+            assert!(
+                native_pairs.contains(&pair),
+                "missing {pair:?} in {native_pairs:?}"
+            );
+        }
+        let rigid_1 = native_pairs
+            .iter()
+            .position(|pair| *pair == [1, 0])
+            .unwrap();
+        let flex_1 = native_pairs
+            .iter()
+            .position(|pair| *pair == [1, -1])
+            .unwrap();
+        let rigid_2 = native_pairs
+            .iter()
+            .position(|pair| *pair == [2, 0])
+            .unwrap();
+        let flex_2 = native_pairs
+            .iter()
+            .position(|pair| *pair == [2, -1])
+            .unwrap();
+        assert!(
+            rigid_1 < rigid_2 && rigid_2 < flex_1 && flex_1 < flex_2,
+            "upstream orders rigid pairs before flex pairs: {native_pairs:?}"
+        );
+        for (index, (actual, expected)) in actual
+            .chunks_exact(9)
+            .zip(expected.chunks_exact(9))
+            .enumerate()
+        {
+            assert_eq!(actual[..2], expected[..2], "contact pair {index}");
+            for (axis, (actual, expected)) in actual.iter().zip(expected).enumerate().skip(2) {
+                assert!(
+                    (actual - expected).abs() < 1e-8,
+                    "contact {index} component {axis}: {actual} vs {expected}"
+                );
             }
         }
     }
@@ -4816,19 +7617,28 @@ mod flex_tests {
             [0.02, 0.21, 0.01],
             [0.05, 0.03, 0.25],
         ];
-        for (version, binary, dimension) in [
-            ("2.2", false, 3_u32),
-            ("2.2", true, 3),
-            ("4.1", false, 3),
-            ("4.1", true, 3),
-            ("2.2", false, 2),
-            ("2.2", true, 2),
-            ("4.1", false, 2),
-            ("4.1", true, 2),
+        for (version, binary, dimension, width) in [
+            ("2.2", false, 3_u32, 4),
+            ("2.2", false, 3, 8),
+            ("2.2", true, 3, 4),
+            ("2.2", true, 3, 16),
+            ("2.2", true, 3, 8),
+            ("4.1", false, 3, 8),
+            ("4.1", false, 3, 16),
+            ("4.1", true, 3, 4),
+            ("4.1", true, 3, 16),
+            ("4.1", true, 3, 8),
+            ("2.2", false, 2, 4),
+            ("2.2", false, 2, 8),
+            ("2.2", true, 2, 4),
+            ("2.2", true, 2, 8),
+            ("4.1", false, 2, 8),
+            ("4.1", true, 2, 4),
+            ("4.1", true, 2, 8),
         ] {
             let count = dimension + 1;
             let kind = if dimension == 3 { 4_u32 } else { 2 };
-            let mut mesh = format!("$MeshFormat\n{version} {} 8\n", u8::from(binary)).into_bytes();
+            let mut mesh = format!("$MeshFormat\n{version} {} {width}\n", u8::from(binary)).into_bytes();
             if binary {
                 mesh.extend(1_u32.to_le_bytes());
                 mesh.push(b'\n');
@@ -6636,6 +9446,30 @@ mod option_flag_tests {
                             }
                             for data in &mut rust {
                                 data.step().unwrap();
+                                if data
+                                    .qacc()
+                                    .iter()
+                                    .zip(native[0].qacc())
+                                    .any(|(actual, expected)| (actual - expected).abs() >= 2e-6)
+                                {
+                                    panic!(
+                                        "solver mismatch {entry} {solver} {integrator} {cone}/{jacobian} iterations={iterations} step={step}: qacc native/rust {:?}/{:?}; smooth native/rust {:?}/{:?}; contacts native/rust {:?}/{:?}; constraint force native/rust {:?}/{:?}; residual native/rust {:?}/{:?}; metadata native/rust {:?}/{:?}; iterations native/rust {:?}/{:?}",
+                                        native[0].qacc(),
+                                        data.qacc(),
+                                        native[0].smooth_acceleration_trace(),
+                                        data.smooth_acceleration_trace(),
+                                        native[0].contact_trace(),
+                                        data.contact_trace(),
+                                        native[0].constraint_force_trace(),
+                                        data.constraint_force_trace(),
+                                        native[0].constraint_residual_trace(),
+                                        data.constraint_residual_trace(),
+                                        native[0].constraint_metadata_trace(),
+                                        data.constraint_metadata_trace(),
+                                        native[0].solver_iterations_trace(),
+                                        data.solver_iterations_trace(),
+                                    );
+                                }
                                 compare(
                                     data.qacc(),
                                     native[0].qacc(),

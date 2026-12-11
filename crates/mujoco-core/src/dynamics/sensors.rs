@@ -6,33 +6,25 @@ use crate::{SensorStage, UserSensorContext, user_sensor::UserSensorCallback};
 
 mod contact;
 mod geometry;
-pub(super) use contact::mesh_filter_planes;
 mod rangefinder;
 pub(super) use rangefinder::segment_hits_geom;
 mod sleep;
 mod tactile;
 mod touch;
-mod wrench;
-pub(super) use touch::{ContactFriction, ContactLoad, ContactObject, contact_tangent};
+pub(super) mod wrench;
+pub(super) use touch::{ContactFriction, ContactLoad, ContactObject, contact_tangents};
 pub(super) use wrench::{EqualityLoad, WrenchRows};
 
-#[derive(Clone, Copy, Default)]
-struct Momentum {
-    mass: f64,
-    first_moment: Vec3,
-    linear: Vec3,
-    angular_at_origin: Vec3,
-}
-
 struct SensorContext {
-    subtrees: Vec<Momentum>,
     wrenches: Vec<wrench::Wrench>,
+    spatial_acceleration: Vec<f64>,
     potential_energy: Option<f64>,
     kinetic_energy: Option<f64>,
 }
 
 use super::history::History;
 
+#[derive(Clone)]
 pub(super) struct SensorHistory {
     pub(super) buffer: History,
     pending: Vec<f64>,
@@ -52,6 +44,29 @@ impl SensorHistory {
 }
 
 impl Data {
+    pub(crate) fn evaluate_sensor_stage(
+        &mut self,
+        model: &Model,
+        stage: SensorStage,
+        callback: Option<&mut UserSensorCallback>,
+    ) -> Result<(), String> {
+        if !model.sensors_enabled || model.sensors.is_empty() {
+            return Ok(());
+        }
+        self.update_sensors(
+            model,
+            self.energy[1],
+            self.kinetic_energy_valid.then_some(self.energy[1]),
+            stage,
+            stage,
+            callback.is_some(),
+        )?;
+        if let Some(callback) = callback {
+            self.update_user_sensors(model, callback, &[stage]);
+        }
+        Ok(())
+    }
+
     pub(super) fn update_sensors(
         &mut self,
         model: &Model,
@@ -79,16 +94,25 @@ impl Data {
                 .map(|(_, sensor)| sensor),
             // The position-stage sensor runs before MuJoCo clears the velocity cache.
             [
-                model.energy_enabled.then_some(self.energy[0]),
+                self.potential_energy_valid.then_some(self.energy[0]),
                 cached_kinetic,
             ],
         );
         let mut readings = std::mem::take(&mut self.sensordata);
+        let mut evaluated_touch_grids = std::collections::BTreeSet::new();
         for (id, sensor) in model.sensors.iter().enumerate() {
             if !in_stage(sensor) || self.sensor_asleep(model, sensor) {
                 continue;
             }
             let output = &mut readings[sensor.address..sensor.address + sensor.dimension()];
+            if let Some(grid) = &sensor.touch_grid
+                && !evaluated_touch_grids.insert(&grid.instance)
+            {
+                // TouchGrid::Compute writes to the first sensor attached to
+                // an instance. MuJoCo still applies cutoff to every sensor.
+                apply_cutoff(sensor, output);
+                continue;
+            }
             if sensor.kind == SensorKind::User {
                 if sensor.stage() != 0 && !has_user_callback {
                     output.fill(0.);
@@ -101,11 +125,25 @@ impl Data {
             }
         }
         self.sensordata = readings;
+        // A standalone position pass has no subsequent forward stage to
+        // clear the energy flags. Keep each measured component independently.
+        if last_stage == SensorStage::Position {
+            if let Some(potential) = context.potential_energy {
+                self.energy[0] = potential;
+                self.potential_energy_valid = true;
+            }
+            if let Some(kinetic) = context.kinetic_energy {
+                self.energy[1] = kinetic;
+                self.kinetic_energy_valid = true;
+            }
+            return Ok(());
+        }
         // With energy disabled, MuJoCo retains the sensor measurements in mjData.energy
         // only if it computed potential energy during the position stage.
         if !model.energy_enabled
             && let Some(potential) = context.potential_energy
         {
+            self.potential_energy_valid = true;
             self.energy = [
                 potential,
                 context.kinetic_energy.unwrap_or(previous_kinetic),
@@ -172,8 +210,10 @@ impl Data {
                             .is_some_and(|history| history.buffer.due(sensor.sampling, self.time))
                 })
                 .map(|(sensor, _)| sensor),
-            self.energy
-                .map(|value| model.energy_enabled.then_some(value)),
+            [
+                self.potential_energy_valid.then_some(self.energy[0]),
+                self.kinetic_energy_valid.then_some(self.energy[1]),
+            ],
         );
         for (id, sensor) in model.sensors.iter().enumerate() {
             let Some(history) = &mut self.sensor_history[id] else {
@@ -195,6 +235,7 @@ impl Data {
         }
         if let Some(value) = context.potential_energy {
             self.energy[0] = value;
+            self.potential_energy_valid = true;
         }
         if let Some(value) = context.kinetic_energy {
             self.energy[1] = value;
@@ -221,22 +262,24 @@ impl Data {
         energy: [Option<f64>; 2],
     ) -> SensorContext {
         use SensorKind::*;
-        let mut subtrees = false;
         let mut wrenches = false;
+        let mut spatial_acceleration = false;
         let mut potential_energy = false;
         let mut kinetic_energy = false;
         for sensor in sensors {
             match sensor.kind {
-                SubtreeCom | SubtreeLinearVelocity | SubtreeAngularMomentum => subtrees = true,
                 Force | Torque => wrenches = true,
+                Accelerometer | FrameLinearAcceleration | FrameAngularAcceleration => {
+                    spatial_acceleration = true;
+                }
                 PotentialEnergy => potential_energy = true,
                 KineticEnergy => kinetic_energy = true,
                 _ => {}
             }
         }
         SensorContext {
-            subtrees: subtrees
-                .then(|| self.subtree_momentum(model))
+            spatial_acceleration: spatial_acceleration
+                .then(|| self.post_constraint(model).acceleration.clone())
                 .unwrap_or_default(),
             wrenches: wrenches
                 .then(|| self.body_wrenches(model))
@@ -262,6 +305,9 @@ impl Data {
             User => result.fill(0.),
             PotentialEnergy => result[0] = context.potential_energy.unwrap(),
             KineticEnergy => result[0] = context.kinetic_energy.unwrap(),
+            TouchGrid => {
+                self.sample_touch_grid(model, id, sensor.touch_grid.as_ref().unwrap(), result)
+            }
             Touch => result[0] = self.sample_touch(model, id)?,
             Tactile => self.sample_tactile(model, sensor, result)?,
             Contact => self.sample_contact(model, sensor, result),
@@ -311,12 +357,12 @@ impl Data {
             TendonVelocity => result[0] = self.tendons[id].speed,
             TendonActuatorForce => result[0] = self.tendons[id].actuator_force,
             ActuatorPosition | ActuatorVelocity => {
-                let states = &self.actuator_kinematics[model.actuators[id].outputs()];
-                for (value, state) in result.iter_mut().zip(states) {
+                let outputs = model.actuators[id].outputs();
+                for (value, output) in result.iter_mut().zip(outputs) {
                     *value = if sensor.kind == ActuatorPosition {
-                        state.length
+                        self.actuator_kinematics[output].length
                     } else {
-                        state.velocity(&self.qvel)
+                        self.actuator_velocity[output]
                     };
                 }
             }
@@ -338,27 +384,31 @@ impl Data {
             TendonLimitPosition | TendonLimitVelocity | TendonLimitForce => {
                 result[0] = self.limit_sample(sensor.kind, self.tendons[id].limit_row);
             }
-            SubtreeCom | SubtreeLinearVelocity | SubtreeAngularMomentum => {
-                let tree = context.subtrees[id];
-                let center = if tree.mass > 1e-15 {
-                    tree.first_moment / tree.mass
+            SubtreeCom => result.copy_from_slice(self.body_subtree_centers[id].as_slice()),
+            SubtreeLinearVelocity | SubtreeAngularMomentum => {
+                let tree = self
+                    .subtree_motion
+                    .get_or_init(|| self.compute_subtree_motion(model))[id];
+                let vector = if sensor.kind == SubtreeLinearVelocity {
+                    tree.linear_velocity
                 } else {
-                    self.body_poses[id].translation.vector
+                    tree.angular_momentum
                 };
-                let vector = match sensor.kind {
-                    SubtreeCom => center,
-                    SubtreeLinearVelocity => tree.linear / tree.mass.max(1e-15),
-                    _ => tree.angular_at_origin - center.cross(&tree.linear),
-                };
-                result.copy_from_slice(vector.as_slice());
+                result.copy_from_slice(&vector);
             }
-            _ => self.sample_frame(model, sensor, result),
+            _ => self.sample_frame(model, sensor, context, result),
         }
         apply_cutoff(sensor, result);
         Ok(())
     }
 
-    fn sample_frame(&self, model: &Model, sensor: &Sensor, output: &mut [f64]) {
+    fn sample_frame(
+        &self,
+        model: &Model,
+        sensor: &Sensor,
+        context: &SensorContext,
+        output: &mut [f64],
+    ) {
         use SensorKind::*;
         if sensor.kind == FrameQuaternion {
             let orientation = |object: Object| {
@@ -384,49 +434,46 @@ impl Data {
             .map(|object| self.object_pose(model, object));
         let offset = pose.translation.vector;
         let matrix = reference.map_or(pose, |(_, reference)| reference.inverse() * pose);
-        let motion = || self.motion_at(body, offset);
+        let velocity = || self.cached_velocity_at(model, body, offset);
         let vector = match sensor.kind {
             FramePosition => matrix.translation.vector,
             FrameXAxis => matrix.rotation * Vec3::x(),
             FrameYAxis => matrix.rotation * Vec3::y(),
             FrameZAxis => matrix.rotation * Vec3::z(),
             Magnetometer => pose.rotation.inverse() * model.magnetic,
-            Velocimeter => pose.rotation.inverse() * motion().velocity,
-            Gyro => pose.rotation.inverse() * motion().angular,
+            Velocimeter => pose.rotation.inverse() * velocity().1,
+            Gyro => pose.rotation.inverse() * velocity().0,
             FrameLinearVelocity => {
-                let velocity = motion().velocity;
+                let velocity = velocity().1;
                 if let Some((body, reference)) = reference {
                     let origin = reference.translation.vector;
-                    let reference_motion = self.motion_at(body, origin);
+                    let (reference_angular, reference_linear) =
+                        self.cached_velocity_at(model, body, origin);
                     reference.rotation.inverse()
                         * (velocity
-                            - reference_motion.velocity
-                            - reference_motion.angular.cross(&(offset - origin)))
+                            - reference_linear
+                            - reference_angular.cross(&(offset - origin)))
                 } else {
                     velocity
                 }
             }
             FrameAngularVelocity => {
-                let angular = motion().angular;
+                let angular = velocity().0;
                 if let Some((body, reference)) = reference {
-                    reference.rotation.inverse() * (angular - self.motion[body].angular)
+                    let (reference_angular, _) =
+                        self.cached_velocity_at(model, body, reference.translation.vector);
+                    reference.rotation.inverse() * (angular - reference_angular)
                 } else {
                     angular
                 }
             }
             Accelerometer | FrameLinearAcceleration | FrameAngularAcceleration => {
-                let mut motion = motion();
-                for &dof in &model.bodies[body].ancestors {
-                    let (linear, angular) = self.jacobian_column(dof, offset);
-                    motion.acceleration += linear * self.qacc[dof];
-                    motion.alpha += angular * self.qacc[dof];
-                }
+                let (angular, linear) =
+                    self.acceleration_at(model, body, offset, &context.spatial_acceleration);
                 match sensor.kind {
-                    Accelerometer => {
-                        pose.rotation.inverse() * (motion.acceleration - model.gravity)
-                    }
-                    FrameLinearAcceleration => motion.acceleration - model.gravity,
-                    _ => motion.alpha,
+                    Accelerometer => pose.rotation.inverse() * linear,
+                    FrameLinearAcceleration => linear,
+                    _ => angular,
                 }
             }
             _ => unreachable!(),
@@ -457,33 +504,171 @@ impl Data {
         }
     }
 
+    fn acceleration_at(
+        &self,
+        model: &Model,
+        body: usize,
+        point: Vec3,
+        spatial: &[f64],
+    ) -> (Vec3, Vec3) {
+        let acceleration = &spatial[6 * body..6 * body + 6];
+        let angular = Vec3::from_column_slice(&acceleration[..3]);
+        let mut linear = Vec3::from_column_slice(&acceleration[3..]);
+        if let Some(&dof) = model.bodies[body].ancestors.first() {
+            let offset = point - self.body_subtree_centers[self.dof_body_roots[dof]];
+            let (omega, velocity) = self.cached_velocity_at(model, body, point);
+            linear += angular.cross(&offset) + omega.cross(&velocity);
+        }
+        (angular, linear)
+    }
+
+    fn checked_object_pose(
+        &self,
+        model: &Model,
+        kind: ObjectType,
+        id: usize,
+    ) -> Option<(usize, Pose)> {
+        let count = match kind {
+            ObjectType::Body | ObjectType::XBody => model.bodies.len(),
+            ObjectType::Geom => model.geoms.len(),
+            ObjectType::Site => model.sites.len(),
+            ObjectType::Camera => model.cameras.len(),
+            _ => return None,
+        };
+        if id >= count {
+            return None;
+        }
+        Some(self.object_pose(model, Object { kind, id }))
+    }
+
+    fn spatial_in_frame(
+        (mut angular, mut linear): (Vec3, Vec3),
+        pose: Pose,
+        local: bool,
+    ) -> [f64; 6] {
+        if local {
+            let inverse = pose.rotation.inverse();
+            angular = inverse * angular;
+            linear = inverse * linear;
+        }
+        [
+            angular.x, angular.y, angular.z, linear.x, linear.y, linear.z,
+        ]
+    }
+
+    pub(crate) fn object_velocity(
+        &self,
+        model: &Model,
+        kind: ObjectType,
+        id: usize,
+        local: bool,
+    ) -> Option<[f64; 6]> {
+        let (body, pose) = self.checked_object_pose(model, kind, id)?;
+        let velocity = self.cached_velocity_at(model, body, pose.translation.vector);
+        Some(Self::spatial_in_frame(velocity, pose, local))
+    }
+
+    fn cached_velocity_at(&self, model: &Model, body: usize, point: Vec3) -> (Vec3, Vec3) {
+        let Some(&dof) = model.bodies[body].ancestors.first() else {
+            return (Vec3::zeros(), Vec3::zeros());
+        };
+        let root = self.dof_body_roots[dof];
+        let cached = &self.rne_body_velocity[6 * body..6 * body + 6];
+        let angular = Vec3::from_column_slice(&cached[..3]);
+        let linear = Vec3::from_column_slice(&cached[3..]);
+        let offset = point - self.body_subtree_centers[root];
+        (angular, linear + angular.cross(&offset))
+    }
+
+    pub(crate) fn object_acceleration(
+        &mut self,
+        model: &Model,
+        kind: ObjectType,
+        id: usize,
+        local: bool,
+    ) -> Option<[f64; 6]> {
+        let (body, pose) = self.checked_object_pose(model, kind, id)?;
+        self.post_constraint.take();
+        let acceleration = self.acceleration_at(
+            model,
+            body,
+            pose.translation.vector,
+            &self.post_constraint(model).acceleration,
+        );
+        Some(Self::spatial_in_frame(acceleration, pose, local))
+    }
+
     fn motion_at(&self, body: usize, point: Vec3) -> Motion {
         self.motion[body].translated(point - self.body_poses[body].translation.vector)
     }
 
-    fn subtree_momentum(&self, model: &Model) -> Vec<Momentum> {
-        let mut sums = vec![Momentum::default(); model.bodies.len()];
-        // Use moments about the world origin so each child subtree can be added
-        // to its parent's totals without translating the accumulated sums.
-        for (id, body) in model.bodies.iter().enumerate().skip(1).rev() {
+    pub(crate) fn subtree_vel(&mut self, model: &Model) -> Vec<crate::SubtreeMotion> {
+        let motion = self.compute_subtree_motion(model);
+        self.subtree_motion = std::cell::OnceCell::from(motion.clone());
+        motion
+    }
+
+    fn compute_subtree_motion(&self, model: &Model) -> Vec<crate::SubtreeMotion> {
+        let asleep = |body| {
+            self.sleep
+                .as_ref()
+                .is_some_and(|state| state.body_asleep(model, body))
+        };
+        let mut positions = Vec::with_capacity(model.bodies.len());
+        let mut velocities = Vec::with_capacity(model.bodies.len());
+        let mut linear = vec![Vec3::zeros(); model.bodies.len()];
+        let mut angular = vec![Vec3::zeros(); model.bodies.len()];
+        for (id, body) in model.bodies.iter().enumerate() {
             let pose = self.body_poses[id];
-            let center = pose.transform_point(&body.inertia.center.into()).coords;
-            let motion = self.motion_at(id, center);
-            let local_angular = pose.rotation.inverse() * motion.angular;
-            let angular = pose.rotation * (body.inertia.tensor * local_angular);
-            let linear = body.inertia.mass * motion.velocity;
-            sums[id].mass += body.inertia.mass;
-            sums[id].first_moment += body.inertia.mass * center;
-            sums[id].linear += linear;
-            sums[id].angular_at_origin += angular + center.cross(&linear);
-            let child = sums[id];
-            let parent = &mut sums[body.parent];
-            parent.mass += child.mass;
-            parent.first_moment += child.first_moment;
-            parent.linear += child.linear;
-            parent.angular_at_origin += child.angular_at_origin;
+            let position = pose.transform_point(&body.inertia.center.into()).coords;
+            positions.push(position);
+            let velocity = if asleep(id) {
+                Motion::default()
+            } else {
+                self.motion_at(id, position)
+            };
+            velocities.push(velocity.velocity);
+            linear[id] = body.inertia.mass * velocity.velocity;
+            let local = pose.rotation.inverse() * velocity.angular;
+            angular[id] = pose.rotation * (body.inertia.tensor * local);
         }
-        sums
+        // Accumulate linear momentum before normalizing each subtree by the
+        // compiled mass. The reverse traversal leaves each parent unnormalized.
+        for (id, body) in model.bodies.iter().enumerate().rev() {
+            if asleep(id) {
+                continue;
+            }
+            if id != 0 {
+                let momentum = linear[id];
+                linear[body.parent] += momentum;
+            }
+            linear[id] *= 1. / self.body_subtree_masses[id].max(1e-15);
+        }
+        for (id, body) in model.bodies.iter().enumerate().skip(1).rev() {
+            let parent = body.parent;
+            if asleep(parent) {
+                continue;
+            }
+            let center = self.body_subtree_centers[id];
+            if !asleep(id) {
+                angular[id] += (positions[id] - center)
+                    .cross(&(body.inertia.mass * (velocities[id] - linear[id])));
+                let momentum = angular[id];
+                angular[parent] += momentum;
+            }
+            angular[parent] += (center - self.body_subtree_centers[parent])
+                .cross(&(self.body_subtree_masses[id] * (linear[id] - linear[parent])));
+        }
+        self.body_subtree_centers
+            .iter()
+            .zip(linear)
+            .zip(angular)
+            .map(|((&center, linear), angular)| crate::SubtreeMotion {
+                center_of_mass: center.into(),
+                linear_velocity: linear.into(),
+                angular_momentum: angular.into(),
+            })
+            .collect()
     }
 }
 

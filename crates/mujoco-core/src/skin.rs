@@ -1,6 +1,4 @@
-use nalgebra::{Quaternion, UnitQuaternion, Vector3};
-
-use crate::Pose;
+use nalgebra::Vector3;
 
 /// A body and its weighted contribution to a skin.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,7 +11,7 @@ pub struct SkinBone {
     pub weights: Vec<(usize, f32)>,
 }
 
-/// Compiled render geometry deformed by simulated body poses.
+/// Compiled skin topology and bind poses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skin {
     pub name: String,
@@ -28,61 +26,205 @@ pub struct Skin {
     pub inflate: f32,
 }
 
-/// One world-space vertex of a deformed skin.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SkinVertex {
-    pub position: [f32; 3],
-    pub normal: [f32; 3],
+/// The first skin triangle along a ray and its nearest vertex.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinHit {
+    /// Parameter t in origin + t * direction.
+    pub distance: f64,
+    pub triangle: usize,
+    pub vertex: usize,
+    pub normal: [f64; 3],
 }
 
 impl Skin {
-    /// Update the skin from the current body poses, reusing the output buffer.
-    pub fn deform(&self, poses: &[Pose], vertices: &mut Vec<SkinVertex>) -> Result<(), String> {
-        vertices.clear();
-        vertices.resize(self.vertices.len(), SkinVertex::default());
-        for bone in &self.bones {
-            let body = poses
-                .get(bone.body)
-                .ok_or("Skin references a missing body pose")?;
-            let [w, x, y, z] = bone.bind_quaternion.map(f64::from);
-            let bind = UnitQuaternion::new_unchecked(Quaternion::new(w, x, y, z));
-            let rotation = (body.rotation * bind.conjugate()).to_rotation_matrix();
-            let translation = body.translation.vector
-                - rotation * Vector3::from(bone.bind_position.map(f64::from));
-            for &(id, weight) in &bone.weights {
-                let rest = self
-                    .vertices
-                    .get(id)
-                    .ok_or("Invalid skin bone vertex index")?;
-                let point = rotation * Vector3::from(rest.map(f64::from)) + translation;
-                for (current, transformed) in vertices[id].position.iter_mut().zip(point.iter()) {
-                    *current += weight * *transformed as f32;
-                }
-            }
+    /// Cast a two-sided ray against world-space vertex positions.
+    /// Equal distances retain the first triangle or vertex in face order.
+    pub fn ray(
+        &self,
+        vertices: &[[f32; 3]],
+        origin: [f64; 3],
+        direction: [f64; 3],
+    ) -> Result<Option<SkinHit>, String> {
+        if vertices.len() != self.vertices.len() {
+            return Err("Skin vertex count does not match the deformed buffer".into());
         }
-        for &[a, b, c] in &self.triangles {
-            let point = |id| {
-                vertices
-                    .get(id)
-                    .map(|vertex: &SkinVertex| Vector3::from(vertex.position))
-                    .ok_or("Invalid skin triangle index")
+        let origin = Point::from(origin);
+        let direction = Point::from(direction);
+        let norm = direction.norm();
+        if !origin.iter().all(|v| v.is_finite()) || !norm.is_finite() || norm < 1e-15 {
+            return Err("Skin ray requires finite inputs and a nonzero direction".into());
+        }
+        let mut best: Option<SkinHit> = None;
+        // The upstream skin bounding-box test uses a ray-sphere quadratic.
+        let passes_direction_cutoff = direction.norm_squared() >= 1e-15;
+        let basis = triangle_ray_basis(direction);
+        for (triangle, &face) in self.triangles.iter().enumerate() {
+            if face.iter().any(|&id| id >= vertices.len()) {
+                return Err("Skin triangle references a missing vertex".into());
+            }
+            if !passes_direction_cutoff {
+                continue;
+            }
+            let points = face.map(|id| Point::from(vertices[id].map(f64::from)));
+            let Some((distance, normal)) = triangle_hit_with_basis(origin, direction, basis, points)
+            else {
+                continue;
             };
-            let origin = point(a)?;
-            let normal = (point(b)? - origin)
-                .cast::<f64>()
-                .cross(&(point(c)? - origin).cast::<f64>());
-            for id in [a, b, c] {
-                for (sum, term) in vertices[id].normal.iter_mut().zip(normal.iter()) {
-                    *sum = (f64::from(*sum) + *term) as f32;
-                }
+            if best.is_some_and(|hit| hit.distance <= distance) {
+                continue;
+            }
+            let intersection = origin + direction * distance;
+            let distances = points.map(|p| (p - intersection).norm_squared());
+            let nearest = (0..3)
+                .min_by(|&a, &b| distances[a].total_cmp(&distances[b]))
+                .unwrap();
+            best = Some(SkinHit {
+                distance,
+                triangle,
+                vertex: face[nearest],
+                normal: normal.into(),
+            });
+        }
+        Ok(best)
+    }
+}
+
+#[test]
+fn skin_ray_uses_deformed_positions_and_face_order() {
+    let mut skin = Skin {
+        name: String::new(),
+        vertices: vec![[0.; 3]; 6],
+        triangles: vec![[0, 1, 2], [4, 3, 5], [3, 4, 5]],
+        texcoords: vec![],
+        bones: vec![],
+        group: 0,
+        rgba: [1.; 4],
+        material: None,
+        inflate: 0.,
+    };
+    let vertices = [
+        [0., 0., 0.],
+        [2., 0., 0.],
+        [0., 2., 0.],
+        [0., 0., 1.],
+        [2., 0., 1.],
+        [0., 2., 1.],
+    ];
+    let down = [0., 0., -2.];
+    let hit = skin.ray(&vertices, [1., 0., 3.], down).unwrap().unwrap();
+    assert_eq!((hit.distance, hit.triangle, hit.vertex), (1., 1, 4));
+    assert_eq!(
+        skin.ray(&vertices, [0., 1.9, -1.], [0., 0., 1.])
+            .unwrap()
+            .unwrap()
+            .vertex,
+        2
+    );
+    assert_eq!(skin.ray(&vertices, [2., 2., 3.], down).unwrap(), None);
+    assert_eq!(
+        skin.ray(&vertices, [0.2, 0.3, 3.], [0., 0., -1e-8])
+            .unwrap(),
+        None
+    );
+    assert!(skin.ray(&vertices, [0.; 3], [0.; 3]).is_err());
+    assert!(skin.ray(&vertices, [0.; 3], [f64::MAX; 3]).is_err());
+
+    #[cfg(all(feature = "native-bindings", not(target_arch = "wasm32")))]
+    if let Some(path) = std::env::var_os("MUJOCO_CORE_LIBRARY") {
+        type RaySkin = unsafe extern "C" fn(
+            i32,
+            i32,
+            *const i32,
+            *const f32,
+            *const f64,
+            *const f64,
+            *mut i32,
+        ) -> f64;
+        let library = unsafe { libloading::Library::new(path) }.unwrap();
+        let native = unsafe { library.get::<RaySkin>(b"mju_raySkin") }.unwrap();
+        let faces: Vec<i32> = skin
+            .triangles
+            .iter()
+            .flatten()
+            .map(|&index| index as i32)
+            .collect();
+        for (origin, direction) in [
+            ([1., 0., 3.], down),
+            ([0.2, 0.3, 3.], [0.03, 0.04, -2.]),
+            ([0.2, 0.3, -1.], [0., 0., 1.]),
+            ([0.1, 0.5, 0.5], [0., 0., 1.]),
+            ([2., 2., 3.], down),
+            ([0.2, 0.3, 3.], [0., 0., -1e-8]),
+        ] {
+            let mut vertex = -1;
+            let expected = unsafe {
+                native(
+                    skin.triangles.len() as i32,
+                    vertices.len() as i32,
+                    faces.as_ptr(),
+                    vertices.as_ptr().cast(),
+                    origin.as_ptr(),
+                    direction.as_ptr(),
+                    &mut vertex,
+                )
+            };
+            let actual = skin.ray(&vertices, origin, direction).unwrap();
+            if expected >= 0. {
+                let actual = actual.unwrap();
+                assert_eq!(actual.vertex, vertex as usize);
+                assert!((actual.distance - expected).abs() < 1e-12);
+            } else {
+                assert_eq!(actual, None);
             }
         }
-        for vertex in vertices {
-            let normal = Vector3::from(vertex.normal);
-            let normal = normal / normal.norm().max(1e-15);
-            vertex.normal = normal.into();
-            vertex.position = (Vector3::from(vertex.position) + self.inflate * normal).into();
-        }
-        Ok(())
     }
+    assert!(skin.ray(&vertices[..5], [0.; 3], down).is_err());
+    skin.triangles.push([0, 1, 6]);
+    assert!(skin.ray(&vertices, [0.; 3], down).is_err());
+}
+
+type Point = Vector3<f64>;
+
+pub(crate) fn triangle_ray_basis(direction: Point) -> [Point; 2] {
+    let axis = direction.abs().imax();
+    let mut basis = Point::repeat(1.);
+    basis[axis] = 0.;
+    let unit = direction.normalize();
+    let second = (basis - unit * unit.dot(&basis)).normalize();
+    let first = second.cross(&unit).normalize();
+    [first, second]
+}
+
+pub(crate) fn triangle_hit_with_basis(
+    origin: Point,
+    direction: Point,
+    [first, second]: [Point; 2],
+    [a, b, c]: [Point; 3],
+) -> Option<(f64, Point)> {
+    const MIN_VALUE: f64 = 1e-15;
+    let normal = (a - c).cross(&(b - c));
+    let denominator = normal.dot(&direction);
+    // MuJoCo rejects triangles whose area projected perpendicular to the ray
+    // is too small, independently of the ray direction's magnitude.
+    if denominator.abs() < MIN_VALUE {
+        return None;
+    }
+    let project = |p: Point| {
+        let offset = p - origin;
+        nalgebra::Vector2::new(first.dot(&offset), second.dot(&offset))
+    };
+    let [pa, pb, pc] = [a, b, c].map(project);
+    let left = pa - pc;
+    let right = pb - pc;
+    let determinant = left.perp(&right);
+    if determinant.abs() < MIN_VALUE {
+        return None;
+    }
+    let weight_a = (-pc).perp(&right) / determinant;
+    let weight_b = left.perp(&(-pc)) / determinant;
+    if weight_a < 0. || weight_b < 0. || weight_a + weight_b > 1. {
+        return None;
+    }
+    let distance = normal.dot(&(c - origin)) / denominator;
+    (distance >= 0.).then(|| (distance, normal.normalize()))
 }

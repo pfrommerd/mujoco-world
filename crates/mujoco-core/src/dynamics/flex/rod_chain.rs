@@ -19,32 +19,64 @@ struct Frame {
 
 impl Frame {
     fn from_tangent(tangent: Vec3) -> Self {
-        let seed = if tangent.y.abs() < 0.5 {
-            Vec3::y()
+        // Match mju_makeFrame: choose the seed from the normalized x axis,
+        // subtract its projection, then normalize the resulting y axis.
+        let seed = if tangent[1] < 0.5 && tangent[1] > -0.5 {
+            [0., 1., 0.]
         } else {
-            Vec3::z()
+            [0., 0., 1.]
         };
+        let dot = (tangent[0] * seed[0] + tangent[1] * seed[1]) + tangent[2] * seed[2];
+        let mut normal = [0.; 3];
+        for i in 0..3 {
+            let projected = tangent[i] * dot;
+            normal[i] = seed[i] - projected;
+        }
+        let norm = ((normal[0] * normal[0] + normal[1] * normal[1]) + normal[2] * normal[2]).sqrt();
+        let inverse_norm = 1. / norm;
+        for component in &mut normal {
+            *component *= inverse_norm;
+        }
         Self {
             tangent,
-            normal: (seed - tangent.dot(&seed) * tangent).normalize(),
+            normal: Vec3::from(normal),
         }
     }
 
     fn transport(self, tangent: Vec3) -> Option<Self> {
-        let denominator = 1. + self.tangent.dot(&tangent);
+        let dot = (self.tangent[0] * tangent[0] + self.tangent[1] * tangent[1])
+            + self.tangent[2] * tangent[2];
+        let denominator = 1. + dot;
         if denominator < EPSILON {
             return None;
         }
-        let normal =
-            self.normal - (self.normal.dot(&tangent) / denominator) * (self.tangent + tangent);
-        Some(Self {
-            tangent,
-            normal: normal.normalize(),
-        })
+        let projection = (tangent[0] * self.normal[0] + tangent[1] * self.normal[1])
+            + tangent[2] * self.normal[2];
+        let scale = projection / denominator;
+        let mut normal = [0.; 3];
+        for i in 0..3 {
+            let sum = self.tangent[i] + tangent[i];
+            let scaled = -scale * sum;
+            normal[i] = self.normal[i] + scaled;
+        }
+        let norm = ((normal[0] * normal[0] + normal[1] * normal[1]) + normal[2] * normal[2]).sqrt();
+        if norm < EPSILON {
+            return None;
+        }
+        let inverse_norm = 1. / norm;
+        for component in &mut normal {
+            *component *= inverse_norm;
+        }
+        let normal = Vec3::from(normal);
+        Some(Self { tangent, normal })
     }
 
     fn binormal(self) -> Vec3 {
-        self.tangent.cross(&self.normal)
+        Vec3::new(
+            self.tangent[1] * self.normal[2] - self.tangent[2] * self.normal[1],
+            self.tangent[2] * self.normal[0] - self.tangent[0] * self.normal[2],
+            self.tangent[0] * self.normal[1] - self.tangent[1] * self.normal[0],
+        )
     }
 }
 
@@ -67,6 +99,9 @@ pub(super) struct ChainHinge {
     pub stiffness: Matrix3<f64>,
     pub damping: Matrix3<f64>,
     pub twist_row: [Vec3; 3],
+    /// Physical coefficient `kt`; the passive-force path uses `2*kt`, while
+    /// the effective metric evaluates `scale*2*kt` in that order.
+    pub twist_torsion: f64,
     pub twist_stiffness: f64,
     pub angle_stiffness: [f64; 2],
     gradient: Vec3,
@@ -75,12 +110,78 @@ pub(super) struct ChainHinge {
 }
 
 impl Data {
+    #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+    pub(crate) fn rod_chain_angles_trace(&self, model: &Model, flex_id: usize) -> Vec<f64> {
+        let Some(chain) = &model.flexes[flex_id].elasticity.rod_chain else {
+            return Vec::new();
+        };
+        chain
+            .joints
+            .iter()
+            .map(|joint| {
+                joint.map_or(0., |joint| {
+                    let qpos = model.joints[joint].qpos;
+                    self.qpos[qpos] - model.qpos0[qpos]
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+    pub(crate) fn rod_chain_weights_trace(&self, model: &Model, flex_id: usize) -> Vec<f64> {
+        let flex = &model.flexes[flex_id];
+        let Some(chain) = &flex.elasticity.rod_chain else {
+            return Vec::new();
+        };
+        let Some(hinges) = self.rod_chain_hinges(model, flex, chain) else {
+            return Vec::new();
+        };
+        let mut stiffness = Vec::with_capacity(9 * hinges.len());
+        let mut damping = Vec::with_capacity(9 * hinges.len());
+        for hinge in &hinges {
+            for row in 0..3 {
+                for column in 0..3 {
+                    stiffness.push(hinge.stiffness[(row, column)]);
+                    damping.push(hinge.damping[(row, column)]);
+                }
+            }
+        }
+        // mj_rodChain returns all Wk matrices followed by all Wd matrices.
+        stiffness.extend(damping);
+        stiffness
+    }
+
+    #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+    pub(crate) fn rod_chain_frame_trace(&self, model: &Model, flex_id: usize) -> Vec<f64> {
+        let flex = &model.flexes[flex_id];
+        let Some(chain) = &flex.elasticity.rod_chain else {
+            return Vec::new();
+        };
+        let Some(frames) = self.rod_frames(model, flex, chain) else {
+            return Vec::new();
+        };
+        frames
+            .edges
+            .iter()
+            .flat_map(|edge| {
+                edge.frame
+                    .tangent
+                    .iter()
+                    .chain(edge.frame.normal.iter())
+                    .copied()
+            })
+            .chain(frames.twist.iter().copied())
+            .collect()
+    }
+
     pub(in crate::dynamics) fn adjust_rod_contact(
-        &mut self,
+        &self,
         model: &Model,
         rod: RodContact<'_>,
         contact: Contact,
         sign: f64,
+        plane: bool,
+        columns: &mut [(Vec3, Vec3)],
     ) {
         let Some(chain) = &rod.flex.elasticity.rod_chain else {
             return;
@@ -92,18 +193,25 @@ impl Data {
         let points = &self.flex_positions[rod.flex.info.vertices.clone()];
         let [a, b] = [points[vertices[0]], points[vertices[1]]];
         let segment = b - a;
-        let length = segment.norm();
+        let length =
+            ((segment[0] * segment[0] + segment[1] * segment[1]) + segment[2] * segment[2]).sqrt();
         if length < EPSILON {
             return;
         }
-        let tangent = segment / length;
+        let inverse_length = 1. / length;
+        let tangent = Vec3::new(
+            segment[0] * inverse_length,
+            segment[1] * inverse_length,
+            segment[2] * inverse_length,
+        );
         let (weight, arm) = if let Some(vertex) = rod.vertex {
             let second = vertex == vertices[1];
             let endpoint = if second { b } else { a };
-            (
-                if second { 1. } else { 0. },
-                contact.point - endpoint + sign * 0.5 * contact.distance * contact.normal,
-            )
+            let mut arm = contact.point - endpoint;
+            if plane {
+                arm += sign * 0.5 * contact.distance * contact.normal;
+            }
+            (if second { 1. } else { 0. }, arm)
         } else {
             let weight = ((contact.point - a).dot(&tangent) / length).clamp(0., 1.);
             (weight, contact.point - (a + weight * segment))
@@ -111,7 +219,7 @@ impl Data {
         let axial = arm.dot(&tangent);
         let roll = tangent.cross(&(arm - axial * tangent));
         if let Some(joint) = chain.joints[edge] {
-            let field = &mut self.field[model.joints[joint].dof];
+            let field = &mut columns[model.joints[joint].dof];
             field.0 += sign * orientation * roll;
             field.1 += sign * orientation * tangent;
         }
@@ -142,7 +250,7 @@ impl Data {
             for &dof in &model.bodies[bodies[endpoint]].ancestors {
                 let (linear, angular) = self.jacobian_column(dof, point);
                 let rotation = shift * ref_twist.dot(&linear);
-                let field = &mut self.field[dof];
+                let field = &mut columns[dof];
                 field.0 -= sign * weight * angular.cross(&remaining);
                 field.0 += (shift / length) * (axial * linear - arm.dot(&linear) * tangent)
                     + rotation * roll;
@@ -171,6 +279,8 @@ impl Data {
 
     fn rod_edge(
         &self,
+        model: &Model,
+        flex: &EdgeFlex,
         chain: &RodChain,
         state: &[f64],
         i: usize,
@@ -182,11 +292,17 @@ impl Data {
         let [tangent, normal] = reference.world_root;
         let root = Frame { tangent, normal };
         let last = chain.joints.len();
-        let length = segment.norm();
+        let length =
+            ((segment[0] * segment[0] + segment[1] * segment[1]) + segment[2] * segment[2]).sqrt();
         if length < EPSILON {
             return None;
         }
-        let tangent = segment / length;
+        let inverse_length = 1. / length;
+        let tangent = Vec3::new(
+            segment[0] * inverse_length,
+            segment[1] * inverse_length,
+            segment[2] * inverse_length,
+        );
         let end = if i == 0 && chain.clamped[0] {
             Some(0)
         } else if i + 1 == last && chain.clamped[1] {
@@ -195,11 +311,17 @@ impl Data {
             None
         };
         let (frame, previous_tangent, anchored) = if let Some(end) = end {
-            let rotation = self.body_poses[end_bodies[end]].rotation;
-            let [tangent_local, normal_local] = reference.local_ends[end];
-            let anchor = Frame {
-                tangent: rotation * tangent_local,
-                normal: rotation * normal_local,
+            let anchor = if end == 0 {
+                // mj_rodChain rebuilds the root director from qpos0 and the
+                // current root body transform on every call (rodRootDirector).
+                self.rod_root_frame(model, flex, chain)?
+            } else {
+                let rotation = self.body_poses[end_bodies[end]].rotation;
+                let [tangent_local, normal_local] = reference.local_ends[end];
+                Frame {
+                    tangent: rotation * tangent_local,
+                    normal: rotation * normal_local,
+                }
             };
             (anchor.transport(tangent)?, anchor.tangent, true)
         } else {
@@ -228,7 +350,43 @@ impl Data {
         })
     }
 
-    pub(crate) fn rod_boxes(&self, model: &Model, flex: &EdgeFlex) -> Vec<Option<crate::FlexBox>> {
+    fn rod_root_frame(&self, model: &Model, flex: &EdgeFlex, chain: &RodChain) -> Option<Frame> {
+        let root_body = flex.vertices[chain.vertices[0]].0;
+        let rest_poses = model.reference_body_poses();
+        let [first, second] = [chain.vertices[0], chain.vertices[1]];
+        let point0 = {
+            let (body, offset) = flex.vertices[first];
+            rest_poses[body].transform_point(&offset.into()).coords
+        };
+        let point1 = {
+            let (body, offset) = flex.vertices[second];
+            rest_poses[body].transform_point(&offset.into()).coords
+        };
+        let rest_rotation = rest_poses[root_body].rotation;
+        let local_tangent = unit(rest_rotation.inverse() * (point1 - point0))?;
+        // rodRootDirector normalizes frame_loc, then mju_makeFrame normalizes
+        // its x axis once more before choosing the section director.
+        let root = Frame::from_tangent(local_tangent.normalize());
+        let psi0 = if chain.quarter_turn {
+            std::f64::consts::FRAC_PI_2
+        } else {
+            0.
+        };
+        let sine = psi0.sin();
+        let cosine = psi0.cos();
+        let local_normal = cosine * root.normal + sine * root.binormal();
+        let current_rotation = self.body_poses[root_body].rotation;
+        Some(Frame {
+            tangent: current_rotation * root.tangent,
+            normal: current_rotation * local_normal,
+        })
+    }
+
+    pub(crate) fn rod_boxes(
+        &self,
+        model: &Model,
+        flex: &EdgeFlex,
+    ) -> Vec<Option<crate::scene::FlexBoxData>> {
         let Some(chain) = &flex.elasticity.rod_chain else {
             return Vec::new();
         };
@@ -246,7 +404,7 @@ impl Data {
             .map(|(i, vertices)| {
                 let a = points[vertices[0]];
                 let b = points[vertices[1]];
-                let edge = self.rod_edge(chain, state, i, b - a, previous);
+                let edge = self.rod_edge(model, flex, chain, state, i, b - a, previous);
                 previous = edge.as_ref().map(|edge| edge.frame);
                 edge.map(|edge| ((a + b) * 0.5, edge))
             })
@@ -270,18 +428,21 @@ impl Data {
                     sign * (-sine * normal + cosine * binormal),
                     sign * frame.tangent,
                 ]);
-                Some(crate::FlexBox {
-                    pose: Pose::from_parts(
-                        Translation3::from(*center),
-                        UnitQuaternion::from_matrix(&rotation),
-                    ),
-                    half_size: Vec3::new(major, minor, edge.length * 0.5),
+                Some(crate::scene::FlexBoxData {
+                    geometry: crate::FlexBox {
+                        pose: Pose::from_parts(
+                            Translation3::from(*center),
+                            UnitQuaternion::from_matrix(&rotation),
+                        ),
+                        half_size: Vec3::new(major, minor, edge.length * 0.5),
+                    },
+                    rotation_matrix: rotation,
                 })
             })
             .collect()
     }
 
-    fn rod_frames(&self, flex: &EdgeFlex, chain: &RodChain) -> Option<Frames> {
+    fn rod_frames(&self, model: &Model, flex: &EdgeFlex, chain: &RodChain) -> Option<Frames> {
         let end_bodies = chain.reference.as_ref()?.bodies;
         let last = chain.joints.len();
         let state_start = flex.elasticity.plastic_address?;
@@ -291,6 +452,8 @@ impl Data {
         for (i, vertices) in chain.vertices.windows(2).enumerate() {
             let segment = points[vertices[1]] - points[vertices[0]];
             edges.push(self.rod_edge(
+                model,
+                flex,
                 chain,
                 state,
                 i,
@@ -358,36 +521,78 @@ impl Data {
                     gradient: Vec3::zeros(),
                     angle_gradient: [0.; 2],
                     angle_stiffness: [0.; 2],
+                    twist_torsion: torsion,
                     twist_stiffness: 2. * torsion,
                     twist_force: 2. * torsion * (angles[i + 1] - angles[i] + frames.twist[i]),
                     twist_row: [Vec3::zeros(); 3],
                 };
-                let [left, right] = [
-                    kb / (2. * frames.edges[i].length),
-                    kb / (2. * frames.edges[i + 1].length),
+                let [inverse_left, inverse_right] = [
+                    0.5 / frames.edges[i].length,
+                    0.5 / frames.edges[i + 1].length,
                 ];
-                term.twist_row = [-left, left - right, right];
+                // Match rodHingeTorsionRow's component expressions. Forming
+                // kb * (inv_left - inv_right) directly can differ by an ULP
+                // from subtracting the already scaled endpoint rows.
+                term.twist_row = std::array::from_fn(|vertex| {
+                    Vec3::from_fn(|component, _| match vertex {
+                        0 => -kb[component] * inverse_left,
+                        1 => kb[component] * (inverse_left - inverse_right),
+                        _ => kb[component] * inverse_right,
+                    })
+                });
                 for side in 0..2 {
                     let frame = frames.edges[i + side].frame;
-                    let (sine, cosine) = angles[i + side].sin_cos();
-                    let normal = cosine * frame.normal + sine * frame.binormal();
-                    let binormal = -sine * frame.normal + cosine * frame.binormal();
+                    let sine = angles[i + side].sin();
+                    let cosine = angles[i + side].cos();
+                    let frame_binormal = frame.binormal();
+                    let mut normal = Vec3::zeros();
+                    let mut binormal = Vec3::zeros();
+                    for component in 0..3 {
+                        normal[component] =
+                            cosine * frame.normal[component] + sine * frame_binormal[component];
+                        binormal[component] =
+                            -sine * frame.normal[component] + cosine * frame_binormal[component];
+                    }
                     let w = Vector2::new(kb.dot(&normal), kb.dot(&binormal));
                     let delta = w - reference.curvature[i];
-                    let n = normal * normal.transpose();
-                    let b = binormal * binormal.transpose();
                     term.gradient += k1 * delta.x * normal + k2 * delta.y * binormal;
-                    term.stiffness += k1 * n + k2 * b;
-                    term.damping += (k1 * k2).sqrt() * n + k2 * b;
+                    let kd1 = (k1 * k2).sqrt();
+                    for row in 0..3 {
+                        for column in 0..3 {
+                            term.stiffness[(row, column)] += k1 * normal[row] * normal[column]
+                                + k2 * binormal[row] * binormal[column];
+                            term.damping[(row, column)] += kd1 * normal[row] * normal[column]
+                                + k2 * binormal[row] * binormal[column];
+                        }
+                    }
                     term.angle_gradient[side] = k1 * delta.x * w.y - k2 * delta.y * w.x;
                     term.angle_stiffness[side] = (k1 * (w.y * w.y - delta.x * w.x)
                         + k2 * (w.x * w.x - delta.y * w.y))
                         .max(0.);
                 }
-                if let Some(direction) = unit(kb) {
-                    term.damping = direction.dot(&(term.damping * direction))
-                        * direction
-                        * direction.transpose();
+                let bend_norm = (kb.x * kb.x + kb.y * kb.y + kb.z * kb.z).sqrt();
+                if bend_norm >= EPSILON {
+                    let inverse_norm = 1. / bend_norm;
+                    let direction = Vec3::new(
+                        kb.x * inverse_norm,
+                        kb.y * inverse_norm,
+                        kb.z * inverse_norm,
+                    );
+                    let mut weighted_direction = Vec3::zeros();
+                    for row in 0..3 {
+                        weighted_direction[row] = (term.damping[(row, 0)] * direction[0]
+                            + term.damping[(row, 1)] * direction[1])
+                            + term.damping[(row, 2)] * direction[2];
+                    }
+                    let effective = (direction[0] * weighted_direction[0]
+                        + direction[1] * weighted_direction[1])
+                        + direction[2] * weighted_direction[2];
+                    for row in 0..3 {
+                        for column in 0..3 {
+                            term.damping[(row, column)] =
+                                effective * direction[row] * direction[column];
+                        }
+                    }
                 }
                 Some(term)
             })
@@ -400,18 +605,22 @@ impl Data {
         flex: &EdgeFlex,
         chain: &RodChain,
     ) -> Option<Vec<ChainHinge>> {
-        let frames = self.rod_frames(flex, chain)?;
+        let frames = self.rod_frames(model, flex, chain)?;
         self.chain_hinges(model, flex, chain, &frames)
     }
 
     pub(super) fn flex_rod_chain(&mut self, model: &Model, flex: &EdgeFlex, damping: f64) -> bool {
         let chain = flex.elasticity.rod_chain.as_ref().unwrap();
-        let Some(frames) = self.rod_frames(flex, chain) else {
+        let Some(frames) = self.rod_frames(model, flex, chain) else {
             return false;
         };
         let Some(hinges) = self.chain_hinges(model, flex, chain, &frames) else {
             return false;
         };
+        let mut spring_vertex_force = vec![Vec3::zeros(); chain.vertices.len()];
+        let mut damper_vertex_force = vec![Vec3::zeros(); chain.vertices.len()];
+        let mut spring_joint_force = vec![0.; model.dofs.len()];
+        let mut damper_joint_force = vec![0.; model.dofs.len()];
         let mut angle_gradient = vec![0.; chain.joints.len()];
         for (i, term) in hinges.iter().enumerate() {
             if model.springs_enabled {
@@ -420,7 +629,7 @@ impl Data {
                 for j in 0..3 {
                     let force = -term.jacobian[j].transpose() * term.gradient
                         - term.twist_force * term.twist_row[j];
-                    self.add_flex_vertex_force(model, flex, term.vertices[j], force);
+                    spring_vertex_force[term.vertices[j]] += force;
                 }
             }
             if damping == 0. {
@@ -431,14 +640,9 @@ impl Data {
                 self.flex_vertex_velocity(model, flex, v, position, &self.qvel)
             });
             let bend_rate: Vec3 = (0..3).map(|j| term.jacobian[j] * velocities[j]).sum();
-            let drag = damping * term.damping * bend_rate;
+            let drag = term.damping * bend_rate;
             for j in 0..3 {
-                self.add_flex_vertex_force(
-                    model,
-                    flex,
-                    term.vertices[j],
-                    -term.jacobian[j].transpose() * drag,
-                );
+                damper_vertex_force[term.vertices[j]] += -term.jacobian[j].transpose() * drag;
             }
             if term.twist_stiffness > 0.
                 && (chain.joints[i].is_some() || chain.joints[i + 1].is_some())
@@ -457,23 +661,20 @@ impl Data {
                     }
                 }
                 let torque = damping * term.twist_stiffness * twist_rate;
+                let unscaled_torque = term.twist_stiffness * twist_rate;
                 for j in 0..3 {
-                    self.add_flex_vertex_force(
-                        model,
-                        flex,
-                        term.vertices[j],
-                        -torque * term.twist_row[j],
-                    );
+                    damper_vertex_force[term.vertices[j]] += -unscaled_torque * term.twist_row[j];
                 }
                 for (side, sign) in [(0, 1.), (1, -1.)] {
                     let e = i + side;
                     if let Some(joint) = chain.joints[e] {
-                        self.passive[model.joints[joint].dof] += sign * torque;
+                        damper_joint_force[model.joints[joint].dof] += sign * torque;
                     } else if let Some(body) = clamped_body(chain, &frames, e) {
-                        self.add_rod_torque(
+                        self.add_rod_torque_to(
                             model,
                             body,
                             sign * torque * frames.edges[e].frame.tangent,
+                            &mut damper_joint_force,
                         );
                     }
                 }
@@ -485,32 +686,76 @@ impl Data {
                 if denominator >= EPSILON {
                     let direction = edge.previous_tangent.cross(&edge.frame.tangent);
                     let force = -gradient / (edge.length * denominator) * direction;
-                    self.add_flex_vertex_force(model, flex, chain.vertices[e], force);
-                    self.add_flex_vertex_force(model, flex, chain.vertices[e + 1], -force);
+                    spring_vertex_force[chain.vertices[e]] += force;
+                    spring_vertex_force[chain.vertices[e + 1]] -= force;
                 }
                 if let Some(joint) = chain.joints[e] {
-                    self.passive[model.joints[joint].dof] -= gradient;
+                    spring_joint_force[model.joints[joint].dof] -= gradient;
                 } else if let Some(body) = clamped_body(chain, &frames, e) {
                     let axis = edge.previous_tangent + edge.frame.tangent;
-                    self.add_rod_torque(model, body, (-gradient / denominator) * axis);
+                    self.add_rod_torque_to(
+                        model,
+                        body,
+                        (-gradient / denominator) * axis,
+                        &mut spring_joint_force,
+                    );
                 }
             }
+        }
+        // MuJoCo accumulates per-flex spring and damper forces in vertex space,
+        // scatters each class once, then adds qfrc_spring and qfrc_damper. Keep
+        // that grouping instead of scattering each hinge independently.
+        for (vertex, force) in spring_vertex_force.into_iter().enumerate() {
+            for &dof in &model.bodies[flex.vertices[vertex].0].ancestors {
+                let (linear, _) = self
+                    .jacobian_column(dof, self.flex_positions[flex.info.vertices.start + vertex]);
+                spring_joint_force[dof] +=
+                    (linear[0] * force[0] + linear[1] * force[1]) + linear[2] * force[2];
+            }
+        }
+        for (vertex, force) in damper_vertex_force.into_iter().enumerate() {
+            for &dof in &model.bodies[flex.vertices[vertex].0].ancestors {
+                let (linear, _) = self
+                    .jacobian_column(dof, self.flex_positions[flex.info.vertices.start + vertex]);
+                damper_joint_force[dof] += damping
+                    * ((linear[0] * force[0] + linear[1] * force[1]) + linear[2] * force[2]);
+            }
+        }
+        #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
+        {
+            for dof in 0..model.dofs.len() {
+                self.rod_chain_spring_trace[dof] += spring_joint_force[dof];
+                self.rod_chain_damper_trace[dof] += damper_joint_force[dof];
+            }
+        }
+        for dof in 0..model.nv {
+            self.spring_force[dof] += spring_joint_force[dof];
+            self.damper_force[dof] += damper_joint_force[dof];
+        }
+        for (passive, force) in self.passive.iter_mut().zip(spring_joint_force) {
+            *passive += force;
+        }
+        for (passive, force) in self.passive.iter_mut().zip(damper_joint_force) {
+            *passive += force;
         }
         true
     }
 
-    fn add_rod_torque(&mut self, model: &Model, body: usize, torque: Vec3) {
+    fn add_rod_torque_to(&self, model: &Model, body: usize, torque: Vec3, target: &mut [f64]) {
         for &dof in &model.bodies[body].ancestors {
-            self.passive[dof] += self.jacobian_column(dof, Vec3::zeros()).1.dot(&torque);
+            target[dof] += self.jacobian_column(dof, Vec3::zeros()).1.dot(&torque);
         }
     }
 
     pub(in crate::dynamics) fn advance_rod_frames(&mut self, model: &Model) {
-        for flex in &model.flexes {
+        for (id, flex) in model.flexes.iter().enumerate() {
             let Some(chain) = &flex.elasticity.rod_chain else {
                 continue;
             };
-            let Some(frames) = self.rod_frames(flex, chain) else {
+            if !self.updates_flex_plasticity(id) {
+                continue;
+            }
+            let Some(frames) = self.rod_frames(model, flex, chain) else {
                 continue;
             };
             let start = flex.elasticity.plastic_address.unwrap();

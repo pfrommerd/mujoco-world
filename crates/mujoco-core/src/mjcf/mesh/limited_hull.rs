@@ -37,30 +37,6 @@ impl Facet {
     }
 }
 
-pub(super) fn is_narrow(points: &[Vec3]) -> bool {
-    let origin = points[0];
-    let axis = points
-        .iter()
-        .map(|&point| point - origin)
-        .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
-        .unwrap();
-    let width_squared = axis.norm_squared();
-    let cross = points
-        .iter()
-        .map(|&point| axis.cross(&(point - origin)))
-        .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
-        .unwrap();
-    // Parry determines dimensionality from the covariance of the normalized
-    // vertices. Use the explicit facets for inputs near its rank cutoff.
-    if cross.norm_squared() <= 1e-6 * width_squared * width_squared {
-        return true;
-    }
-    let normal = cross.normalize();
-    points
-        .iter()
-        .all(|&point| normal.dot(&(point - origin)).abs() <= 1e-3 * width_squared.sqrt())
-}
-
 pub(super) fn faces(points: &[Vec3], limit: usize) -> Result<Vec<[u32; 3]>, String> {
     let extrema = [0, 1, 2]
         .map(|axis| {
@@ -137,95 +113,143 @@ pub(super) fn faces(points: &[Vec3], limit: usize) -> Result<Vec<[u32; 3]>, Stri
         }
     }
 
-    // Expand through the furthest point in the facet outside sets, as Q9 does.
-    for _ in 4..limit {
-        let Some((seed, apex, _)) = facets
+    // Face ids remain stable. Queue only the deepest outside point per
+    // face and discard stale entries lazily when a face is retired.
+    let mut neighbors = adjacency(&facets);
+    let mut retired = vec![false; 4];
+    let mut queue = std::collections::BinaryHeap::new();
+    let candidate = |(i, facet): (usize, &Facet)| {
+        facet
+            .outside
             .iter()
-            .enumerate()
-            .flat_map(|(i, facet)| facet.outside.iter().map(move |&(id, depth)| (i, id, depth)))
-            .reduce(|a, b| {
-                if b.2 <= a.2 {
-                    return a;
-                }
-                let same_plane = b.2 - a.2 <= tolerance
-                    && a.0 != b.0
-                    && (facets[a.0].offset - facets[b.0].offset).abs() <= tolerance
-                    && (facets[a.0].normal - facets[b.0].normal).norm() <= 64. * f64::EPSILON;
-                // Triangles on a shared plane represent one Qhull facet.
-                // Keep its earlier outside point when only roundoff separates
-                // their distances.
-                if same_plane { a } else { b }
-            })
-        else {
+            .copied()
+            .reduce(|a, b| if b.1 > a.1 { b } else { a })
+            .map(|(id, distance)| (distance.to_bits(), std::cmp::Reverse(i), id))
+    };
+    queue.extend(facets.iter().enumerate().filter_map(candidate));
+    let mut inserted = 4;
+    while inserted < limit {
+        let Some((bits, std::cmp::Reverse(seed), apex)) = queue.pop() else {
             break;
         };
-        let neighbors = adjacency(&facets);
-        let mut visible = vec![false; facets.len()];
-        let mut horizon_order = vec![seed];
-        visible[seed] = true;
+        if retired[seed] {
+            continue;
+        }
+        // Qhull treats coplanar triangles as one facet during expansion.
+        // At a vertex cap, even a one-ulp difference can otherwise change
+        // which part of the object is kept. Prefer the older outside set.
+        let mut seed = seed;
+        let mut apex = apex;
+        if limit < points.len() {
+            let plane = &facets[seed];
+            let depth = f64::from_bits(bits);
+            let mut pending = vec![(bits, std::cmp::Reverse(seed), apex)];
+            while let Some(&(other_bits, std::cmp::Reverse(other), id)) = queue.peek() {
+                if depth - f64::from_bits(other_bits) > tolerance {
+                    break;
+                }
+                let item = queue.pop().unwrap();
+                if retired[other] {
+                    continue;
+                }
+                pending.push(item);
+                if other < seed
+                    && (facets[other].offset - plane.offset).abs() <= tolerance
+                    && (facets[other].normal - plane.normal).norm() <= 64. * f64::EPSILON
+                {
+                    seed = other;
+                    apex = id;
+                }
+            }
+            queue.extend(pending.into_iter().filter(|item| item.1.0 != seed));
+        }
+        inserted += 1;
+        let mut visible = vec![seed];
+        retired[seed] = true;
         let mut next = 0;
-        while next < horizon_order.len() {
-            let facet = horizon_order[next];
-            for neighbor in neighbors[facet].into_iter().flatten() {
-                if !visible[neighbor] && facets[neighbor].distance(points[apex]) > tolerance {
-                    visible[neighbor] = true;
-                    horizon_order.push(neighbor);
+        while next < visible.len() {
+            let i = visible[next];
+            for j in neighbors[i].into_iter().flatten() {
+                if !retired[j] && facets[j].distance(points[apex]) > tolerance {
+                    retired[j] = true;
+                    visible.push(j);
                 }
             }
             next += 1;
         }
-        let mut retained = Vec::new();
-        let mut removed = Vec::new();
-        for (facet, visible) in facets.into_iter().zip(&visible) {
-            if *visible {
-                removed.push(Some(facet));
-            } else {
-                removed.push(None);
-                retained.push(facet);
-            }
-        }
-        let first_new = retained.len();
+        // Stitch the new cone to the horizon and pair the two new
+        // edges incident to the apex by their opposite endpoint.
+        let first_new = facets.len();
+        let mut edges = BTreeMap::<usize, (usize, usize)>::new();
         let mut reassign = Vec::new();
-        for i in horizon_order {
-            let facet = removed[i].take().unwrap();
+        for i in visible {
             let mut replacement = first_new;
-            for (slot, neighbor) in neighbors[i].into_iter().enumerate() {
-                if neighbor.is_some_and(|index| !visible[index]) {
-                    let (a, b) = facet.edge(slot);
-                    if let Some(created) = Facet::new([apex, a, b], points, inside) {
-                        replacement = retained.len();
-                        retained.push(created);
+            for (slot, other) in neighbors[i].into_iter().enumerate() {
+                let j = other.ok_or("Open mesh hull")?;
+                if retired[j] {
+                    continue;
+                }
+                let (a, b) = facets[i].edge(slot);
+                let created =
+                    Facet::new([apex, a, b], points, inside).ok_or("Degenerate mesh hull edge")?;
+                let new = facets.len();
+                let reverse = neighbors[j]
+                    .iter()
+                    .position(|n| *n == Some(i))
+                    .ok_or("Invalid mesh hull adjacency")?;
+                neighbors[j][reverse] = Some(new);
+                neighbors.push([Some(j), None, None]);
+                facets.push(created);
+                retired.push(false);
+                replacement = new;
+                for (vertex, slot) in [(b, 1), (a, 2)] {
+                    if let Some((k, t)) = edges.remove(&vertex) {
+                        neighbors[k][t] = Some(new);
+                        neighbors[new][slot] = Some(k);
+                    } else {
+                        edges.insert(vertex, (new, slot));
                     }
                 }
             }
             reassign.extend(
-                facet
-                    .outside
+                std::mem::take(&mut facets[i].outside)
                     .into_iter()
                     .filter_map(|(id, _)| (id != apex).then_some((id, replacement))),
             );
         }
-        let adjacency = adjacency(&retained);
+        if !edges.is_empty() || facets.len() == first_new {
+            return Err("Invalid mesh hull horizon".into());
+        }
         for (id, start) in reassign {
             assign_from(
                 id,
                 points,
-                &mut retained,
-                &adjacency,
+                &mut facets,
+                &neighbors,
                 start,
                 first_new,
                 tolerance,
             );
         }
-        facets = retained;
+        queue.extend(
+            facets
+                .iter()
+                .enumerate()
+                .skip(first_new)
+                .filter_map(candidate),
+        );
     }
     Ok(facets
         .into_iter()
+        .zip(retired)
+        .filter_map(|(facet, removed)| (!removed).then_some(facet))
         .map(|facet| {
             let mut face = facet.vertices;
             let [a, b, c] = face.map(|id| points[id]);
             if (b - a).cross(&(c - a)).dot(&facet.normal) < 0. {
-                face.swap(1, 2);
+                // Use the same index swap as the Qhull export. The starting
+                // vertex affects the order of clipped contacts.
+                face.swap(0, 1);
             }
             face.map(|id| id as u32)
         })
@@ -284,6 +308,40 @@ fn assign(id: usize, points: &[Vec3], facets: &mut [Facet], tolerance: f64) {
         if distance > tolerance {
             facet.outside.push((id, distance));
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_hull_is_closed_and_contains_every_input() {
+        let mut points = Vec::new();
+        for i in 0..400 {
+            let z = 2. * (i as f64 + 0.5) / 400. - 1.;
+            let angle = 2.399963229728653 * i as f64;
+            let radius = (1. - z * z).sqrt();
+            let vertex = Vec3::new(radius * angle.cos(), radius * angle.sin(), z);
+            points.extend([vertex, vertex * 0.4, vertex]);
+        }
+        for limit in [4, 17, points.len()] {
+            let triangles = faces(&points, limit).unwrap();
+            assert_eq!(triangles.len(), 2 * limit.min(400) - 4);
+            let mut edges = BTreeMap::new();
+            for face in triangles {
+                let [a, b, c] = face.map(|id| points[id as usize]);
+                let normal = (b - a).cross(&(c - a)).normalize();
+                if limit == points.len() {
+                    assert!(points.iter().all(|p| normal.dot(&(p - a)) <= 1e-12));
+                }
+                for i in 0..3 {
+                    let edge = (face[i], face[(i + 1) % 3]);
+                    assert!(edges.insert(edge, ()).is_none());
+                }
+            }
+            assert!(edges.keys().all(|&(i, j)| edges.contains_key(&(j, i))));
         }
     }
 }

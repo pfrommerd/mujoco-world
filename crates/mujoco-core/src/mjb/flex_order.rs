@@ -1,12 +1,15 @@
 //! Vertex ordering consumed by MuJoCo's sparse effective-metric factorization.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Image, Model};
+use super::Model;
 use crate::{JointKind, mjcf::Vec3};
 
 const MAX_FACTOR_VERTICES: usize = 8192;
 
-pub(super) fn write(image: &mut Image, model: &Model) {
+pub(crate) fn vertices(model: &Model) -> Vec<i32> {
+    if let Some(order) = &model.flex_factor_order {
+        return order.clone();
+    }
     let direct = model.flexes.iter().enumerate().filter(|(_, flex)| {
         flex.grid.is_none()
             && !flex.is_rigid()
@@ -18,7 +21,7 @@ pub(super) fn write(image: &mut Image, model: &Model) {
         .sum::<usize>()
         .min(model.nv / 3);
     if capacity == 0 {
-        return;
+        return Vec::new();
     }
 
     let mut order = vec![-1; capacity];
@@ -82,8 +85,7 @@ pub(super) fn write(image: &mut Image, model: &Model) {
             order_vertices(&mut order[..links.len()], links);
         }
     }
-    image.count("nefmCvert", capacity);
-    image.integers("efmC_perm", &order);
+    order
 }
 
 fn order_vertices(output: &mut [i32], mut links: BTreeMap<usize, BTreeSet<usize>>) {

@@ -24,10 +24,11 @@ fn joint_moment(actuator: &Actuator, joint: &Joint, parent: bool, qpos: &[f64]) 
     gear
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ActuatorKinematics {
     pub length: f64,
     moment: Vec<(usize, f64)>,
+    sleeping: bool,
 }
 
 impl ActuatorKinematics {
@@ -79,34 +80,98 @@ pub(super) fn wrap_setpoint(value: f64, reference: f64, period: f64) -> f64 {
 }
 
 impl Data {
+    fn transmission_asleep(&self, id: usize) -> bool {
+        // Transmissions filter sleeping actuators only when some DOFs sleep.
+        // Actuation applies its sleep rule whenever sleeping is enabled.
+        self.sleep.as_ref().is_some_and(|sleep| sleep.has_sleepers()) && self.actuator_asleep(id)
+    }
+
     pub(super) fn update_actuator_transmissions(&mut self, model: &Model) {
         let mut states = std::mem::take(&mut self.actuator_kinematics);
-        for actuator in &model.actuators {
+        for (id, actuator) in model.actuators.iter().enumerate() {
             if matches!(actuator.transmission, ActuatorTransmission::Body(_)) {
                 continue;
             }
-            self.compute_actuator_transmission(model, actuator, &mut states[actuator.outputs()]);
+            let outputs = &mut states[actuator.outputs()];
+            if self.transmission_asleep(id) {
+                // Keep length outputs from the last awake stage. Moment arms
+                // can still be needed when constraint assembly wakes a tree.
+                let mut lengths = [0.; 3];
+                for (length, state) in lengths.iter_mut().zip(outputs.iter()) {
+                    *length = state.length;
+                }
+                self.compute_actuator_transmission(model, actuator, outputs);
+                for (state, length) in outputs.iter_mut().zip(lengths) {
+                    state.length = length;
+                }
+            } else {
+                self.compute_actuator_transmission(model, actuator, outputs);
+            }
         }
         self.actuator_kinematics = states;
     }
 
     pub(super) fn update_body_transmissions(&mut self, model: &Model) {
+        self.update_body_transmissions_for_stage(model, false);
+    }
+
+    pub(super) fn update_body_transmissions_for_stage(&mut self, model: &Model, assembled: bool) {
         for actuator in &model.actuators {
             let ActuatorTransmission::Body(body) = actuator.transmission else {
                 continue;
             };
             let mut moment = Vec::new();
             let mut count = 0;
-            for &pair in &self.contacts {
-                let bodies = [model.geoms[pair.a].body, model.geoms[pair.b].body];
-                if !bodies.contains(&body) {
-                    continue;
-                }
+            let detected = self.contacts.iter().filter(|_| !assembled).map(|&pair| {
                 let margin = model
                     .contacts
                     .overrides
                     .margin(pair.parameters(model).softness.margin);
                 let in_gap = !pair.speculative && pair.contact.distance >= margin;
+                (
+                    pair.a,
+                    pair.b,
+                    pair.contact.point,
+                    pair.contact.normal,
+                    in_gap,
+                )
+            });
+            let injected = self.custom_contacts.iter().filter(|_| !assembled).filter_map(|spec| {
+                use crate::ContactSide::Geom;
+                let [Geom(a), Geom(b)] = spec.sides else {
+                    return None;
+                };
+                Some((
+                    a,
+                    b,
+                    Vec3::from(spec.position),
+                    Vec3::from(spec.frame[0]),
+                    spec.excluded,
+                ))
+            });
+            let prepared = self.contact_loads.iter().enumerate().filter(|_| assembled).filter_map(
+                |(id, load)| {
+                    if !load.excluded && self.contact_row_range(id).is_none() {
+                        return None;
+                    }
+                    let contact = self.contact(id)?;
+                    let [Some(a), Some(b)] = contact.geoms else {
+                        return None;
+                    };
+                    Some((
+                        a,
+                        b,
+                        contact.position.into(),
+                        contact.frame[0].into(),
+                        load.excluded,
+                    ))
+                },
+            );
+            for (a, b, point, normal, in_gap) in detected.chain(injected).chain(prepared) {
+                let bodies = [model.geoms[a].body, model.geoms[b].body];
+                if !bodies.contains(&body) {
+                    continue;
+                }
                 if !in_gap
                     && (model.bodies[bodies[0]].weld == model.bodies[bodies[1]].weld
                         || bodies
@@ -121,8 +186,8 @@ impl Data {
                 count += 1;
                 for (id, sign) in bodies.into_iter().zip([1., -1.]) {
                     for &dof in &model.bodies[id].ancestors {
-                        let velocity = self.jacobian_column(dof, pair.contact.point).0;
-                        moment[dof] += sign * velocity.dot(&pair.contact.normal);
+                        let velocity = self.jacobian_column(dof, point).0;
+                        moment[dof] += sign * velocity.dot(&normal);
                     }
                 }
             }
@@ -333,6 +398,72 @@ mod tests {
     }
 
     #[test]
+    fn forward_adhesion_ignores_contacts_dropped_from_the_constraint_arena() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use crate::backends::native::Model as NativeModel;
+        let assets = Assets::new();
+        let xml = r#"<mujoco>
+            <size memory="1024"/>
+            <worldbody><geom type="plane" size="0 0 .1"/>
+                <body name="pad" pos="0 0 .2">
+                    <joint type="slide" axis="0 0 1"/><geom size=".05"/>
+                </body>
+            </worldbody>
+            <actuator><adhesion body="pad" ctrlrange="0 1"/></actuator>
+        </mujoco>"#;
+        let rust_model = Model::from_xml(xml, &assets).unwrap();
+        let native_model = NativeModel::from_xml(xml, &assets).unwrap();
+        let mut rust = rust_model.make_data().unwrap();
+        let mut native = native_model.make_data().unwrap();
+        rust.qpos_mut()[0] = -0.16;
+        native.qpos_mut()[0] = -0.16;
+        rust.ctrl_mut()[0] = 1.;
+        native.ctrl_mut()[0] = 1.;
+        rust.forward().unwrap();
+        native.forward().unwrap();
+        assert_eq!((native.ncon(), native.nefc()), (1, 0));
+        assert_eq!((rust.ncon(), rust.nefc()), (1, 0));
+        close(&[0.], native.qfrc_actuator());
+        close(native.qfrc_actuator(), rust.qfrc_actuator());
+    }
+
+    #[test]
+    fn staged_adhesion_uses_assembled_rows_and_contacts_in_the_gap() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use crate::backends::native::Model as NativeModel;
+        let assets = Assets::new();
+        for (height, before) in [(".04", 0.), (".055", -1.)] {
+            let xml = format!(r#"<mujoco>
+                <worldbody><geom type="plane" size="0 0 .1" gap=".02"/>
+                    <body name="pad" pos="0 0 {height}"><freejoint/><geom size=".05"/></body>
+                </worldbody>
+                <actuator><adhesion body="pad" ctrlrange="0 1"/></actuator>
+            </mujoco>"#);
+            let rust_model = Model::from_xml(&xml, &assets).unwrap();
+            let native_model = NativeModel::from_xml(&xml, &assets).unwrap();
+            let mut rust = rust_model.make_data().unwrap();
+            let mut native = native_model.make_data().unwrap();
+            rust.fwd_kinematics().unwrap();
+            native.fwd_kinematics().unwrap();
+            rust.collision().unwrap();
+            native.collision().unwrap();
+            for expected in [before, -1.] {
+                rust.transmission();
+                native.transmission();
+                let expected_row = [0., 0., expected, 0., 0., 0.];
+                close(&expected_row, &native.actuator_moment().to_dense());
+                close(&expected_row, &rust.actuator_moment().to_dense());
+                rust.make_constraint().unwrap();
+                native.make_constraint().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn adhesion_on_an_attached_urdf_body_matches_native() {
         if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
             return;
@@ -447,5 +578,92 @@ mod tests {
         close(&[-3., -3.], native.qacc());
         close(native.qacc(), rust.qacc());
         close(native.actuator_force(), rust.actuator_force());
+    }
+}
+
+impl Data {
+    pub(crate) fn transmission(&mut self, model: &Model) {
+        self.transmission_stage(model, false);
+    }
+
+    pub(crate) fn prepared_transmission(&mut self, model: &Model) {
+        self.transmission_stage(model, true);
+    }
+
+    fn transmission_stage(&mut self, model: &Model, assembled: bool) {
+        self.update_actuator_transmissions(model);
+        self.update_body_transmissions_for_stage(model, assembled);
+        for (id, actuator) in model.actuators.iter().enumerate() {
+            let sleeping = self.transmission_asleep(id);
+            for state in &mut self.actuator_kinematics[actuator.outputs()] {
+                state.sleeping = sleeping;
+            }
+        }
+    }
+
+    pub(crate) fn actuator_length(&self) -> Vec<f64> {
+        self.actuator_kinematics.iter().map(|s| s.length).collect()
+    }
+
+    pub(crate) fn actuator_moment(&self) -> crate::SparseJacobian {
+        let mut result =
+            crate::SparseJacobian::new(self.qvel.len(), self.actuator_kinematics.len());
+        for state in &self.actuator_kinematics {
+            if state.sleeping {
+                result.push(std::iter::empty());
+            } else {
+                result.push(state.moment.iter().copied());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn ten_length(&self) -> Vec<f64> {
+        self.tendons.iter().map(|s| s.length).collect()
+    }
+    pub(crate) fn ten_velocity(&self) -> Vec<f64> {
+        self.tendons.iter().map(|s| s.speed).collect()
+    }
+    pub(crate) fn tendon_jacobian(&self) -> crate::SparseJacobian {
+        let mut result = crate::SparseJacobian::new(self.qvel.len(), self.tendons.len());
+        for state in &self.tendons {
+            result.push(state.moment.iter().copied().enumerate());
+        }
+        result
+    }
+
+    pub(super) fn cache_actuator_velocities(&mut self, model: &Model) {
+        for (id, actuator) in model.actuators.iter().enumerate() {
+            let sleeping = self.transmission_asleep(id);
+            for output in actuator.outputs() {
+                let state = &mut self.actuator_kinematics[output];
+                // Contact assembly can wake this actuator and retry the solve
+                // without rebuilding all joint and site moment arms.
+                state.sleeping = sleeping;
+                self.actuator_velocity[output] = if model.actuation_enabled && !sleeping {
+                    state.velocity(&self.qvel)
+                } else {
+                    0.
+                };
+            }
+        }
+    }
+}
+
+impl Model {
+    pub(crate) fn actuator_info(&self, id: usize) -> Option<crate::ActuatorInfo> {
+        let a = self.actuators.get(id)?;
+        let activation = a.activation.as_ref().filter(|state| state.count > 0);
+        Some(crate::ActuatorInfo {
+            group: a.group,
+            transmission: a.transmission,
+            controls: a.control_start..a.control_start + a.control_count(),
+            outputs: a.outputs(),
+            activation: activation.map(|state| state.index..state.index + state.count),
+            control_limits: a.control_limits[..a.control_count()].to_vec(),
+            activation_limit: a.activation.as_ref().and_then(|s| s.range),
+            force_limit: a.force_range,
+            length_ranges: a.length_ranges[..a.outputs().len()].to_vec(),
+        })
     }
 }

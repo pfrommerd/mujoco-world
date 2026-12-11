@@ -162,14 +162,20 @@ pub(crate) fn embed_textures<'a>(
     bytes: &'a [u8],
     assets: &Assets,
 ) -> Result<Cow<'a, [u8]>, String> {
-    embed_textures_from(bytes, |path| {
-        resolve_asset(entry, path, assets).map(Cow::Borrowed)
+    embed_available_textures_from(bytes, |path| {
+        let key = find_asset_path(
+            entry,
+            path,
+            |key| assets.contains_key(key),
+            assets.keys().map(String::as_str),
+        )?;
+        Ok(key.map(|key| Cow::Borrowed(assets[&key].as_slice())))
     })
 }
 
-pub(crate) fn embed_textures_from<'a, 'asset>(
+pub(crate) fn embed_available_textures_from<'a, 'asset>(
     bytes: &'a [u8],
-    mut resolve: impl FnMut(&str) -> Result<Cow<'asset, [u8]>, String>,
+    mut resolve: impl FnMut(&str) -> Result<Option<Cow<'asset, [u8]>>, String>,
 ) -> Result<Cow<'a, [u8]>, String> {
     let file = File::read(bytes)?;
     let addresses = file.arrays["tex_adr"]
@@ -187,11 +193,14 @@ pub(crate) fn embed_textures_from<'a, 'asset>(
     let mut payload = Vec::new();
     for (id, address) in addresses.enumerate() {
         let channels = file.int("tex_nchannel", id)?;
-        packed_addresses.extend_from_slice(&(payload.len() as i64).to_le_bytes());
         if address == -1 {
             let path = file.path("tex_pathadr", id)?;
             let content_type = file.path("tex_contenttypeadr", id)?;
-            let source = resolve(&path)?;
+            let Some(source) = resolve(&path)? else {
+                packed_addresses.extend_from_slice(&(-1i64).to_le_bytes());
+                continue;
+            };
+            packed_addresses.extend_from_slice(&(payload.len() as i64).to_le_bytes());
             let mime = asset_content_type(&content_type, &path);
             let kind = TextureKind::from_code(file.int("tex_type", id)?)
                 .ok_or_else(|| invalid("tex_type"))?;
@@ -234,6 +243,7 @@ pub(crate) fn embed_textures_from<'a, 'asset>(
             }
             append_texture(&mut payload, &pixels)?;
         } else {
+            packed_addresses.extend_from_slice(&(payload.len() as i64).to_le_bytes());
             let start = usize::try_from(address).map_err(|_| invalid("tex_adr"))?;
             let width = file.int("tex_width", id)?;
             let height = file.int("tex_height", id)?;
@@ -269,6 +279,7 @@ fn append_texture(payload: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn resolve_asset<'a>(entry: &str, path: &str, assets: &'a Assets) -> Result<&'a [u8], String> {
     let key = resolve_asset_path(
         entry,
@@ -285,16 +296,26 @@ pub(crate) fn resolve_asset_path<'key>(
     contains: impl Fn(&str) -> bool,
     keys: impl Iterator<Item = &'key str>,
 ) -> Result<String, String> {
+    find_asset_path(entry, path, contains, keys)?
+        .ok_or_else(|| format!("Missing bundled texture {path:?}"))
+}
+
+pub(crate) fn find_asset_path<'key>(
+    entry: &str,
+    path: &str,
+    contains: impl Fn(&str) -> bool,
+    keys: impl Iterator<Item = &'key str>,
+) -> Result<Option<String>, String> {
     if path.is_empty() {
         return Err(invalid("tex_pathadr"));
     }
     if contains(path) {
-        return Ok(path.to_owned());
+        return Ok(Some(path.to_owned()));
     }
     if let Some((parent, _)) = entry.rsplit_once('/') {
         let relative = format!("{parent}/{path}");
         if contains(&relative) {
-            return Ok(relative);
+            return Ok(Some(relative));
         }
     }
     // A moved bundle can have a different root directory than the compiled path.
@@ -314,9 +335,9 @@ pub(crate) fn resolve_asset_path<'key>(
         }
     }
     match best_match {
-        Some(key) => Ok(key.to_owned()),
+        Some(key) => Ok(Some(key.to_owned())),
         None if best_depth > 0 => Err(format!("Ambiguous bundled texture {path:?}")),
-        None => Err(format!("Missing bundled texture {path:?}")),
+        None => Ok(None),
     }
 }
 

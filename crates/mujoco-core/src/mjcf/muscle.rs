@@ -184,20 +184,28 @@ fn force_scale(acceleration: f64, parameters: &[f64; 10]) -> f64 {
     }
 }
 
-fn length_gain(length: f64, low: f64, high: f64) -> f64 {
+fn length_gain(length: f64, low: f64, high: f64) -> (f64, f64) {
     if length < low || length > high {
-        return 0.;
+        return (0., 0.);
     }
     let left = 0.5 * (low + 1.);
     let right = 0.5 * (1. + high);
     if length <= left {
-        0.5 * ((length - low) / (left - low).max(MIN_VALUE)).powi(2)
+        let width = (left - low).max(MIN_VALUE);
+        let x = (length - low) / width;
+        (0.5 * x * x, x / width)
     } else if length <= 1. {
-        1. - 0.5 * ((1. - length) / (1. - left).max(MIN_VALUE)).powi(2)
+        let width = (1. - left).max(MIN_VALUE);
+        let x = (1. - length) / width;
+        (1. - 0.5 * x * x, x / width)
     } else if length <= right {
-        1. - 0.5 * ((length - 1.) / (right - 1.).max(MIN_VALUE)).powi(2)
+        let width = (right - 1.).max(MIN_VALUE);
+        let x = (length - 1.) / width;
+        (1. - 0.5 * x * x, -x / width)
     } else {
-        0.5 * ((high - length) / (high - right).max(MIN_VALUE)).powi(2)
+        let width = (high - right).max(MIN_VALUE);
+        let x = (high - length) / width;
+        (0.5 * x * x, -x / width)
     }
 }
 
@@ -207,7 +215,7 @@ pub(crate) fn gain(
     limits: [f64; 2],
     acceleration: f64,
     parameters: &[f64; 10],
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     let (length, optimum) = normalized_length(length, limits, parameters);
     let velocity_scale = (optimum * parameters[6]).max(MIN_VALUE);
     let velocity = velocity / velocity_scale;
@@ -224,9 +232,13 @@ pub(crate) fn gain(
     } else {
         (maximum, 0.)
     };
-    let factor =
-        -force_scale(acceleration, parameters) * length_gain(length, parameters[4], parameters[5]);
-    (factor * velocity_gain, factor * slope / velocity_scale)
+    let (length_gain, length_slope) = length_gain(length, parameters[4], parameters[5]);
+    let force = -force_scale(acceleration, parameters);
+    (
+        force * length_gain * velocity_gain,
+        force * length_gain * slope / velocity_scale,
+        force * length_slope * velocity_gain / optimum.max(MIN_VALUE),
+    )
 }
 
 pub(crate) fn bias(
@@ -234,16 +246,58 @@ pub(crate) fn bias(
     limits: [f64; 2],
     acceleration: f64,
     parameters: &[f64; 10],
-) -> f64 {
-    let (length, _) = normalized_length(length, limits, parameters);
+) -> (f64, f64) {
+    let (length, optimum) = normalized_length(length, limits, parameters);
     let transition = 0.5 * (1. + parameters[5]);
     let width = (transition - 1.).max(MIN_VALUE);
-    let passive = if length <= 1. {
-        0.
+    let (passive, slope) = if length <= 1. {
+        (0., 0.)
     } else if length <= transition {
-        0.5 * ((length - 1.) / width).powi(2)
+        let x = (length - 1.) / width;
+        (0.5 * x * x, x / width)
     } else {
-        0.5 + (length - transition) / width
+        (0.5 + (length - transition) / width, 1. / width)
     };
-    -force_scale(acceleration, parameters) * parameters[7] * passive
+    let force = -force_scale(acceleration, parameters) * parameters[7];
+    (force * passive, force * slope / optimum.max(MIN_VALUE))
+}
+
+#[cfg(test)]
+#[test]
+fn discrete_muscle_integrates_active_and_passive_length_stiffness() {
+    use crate::{Assets, Model, State};
+
+    let xml = r#"<mujoco>
+        <option integrator="discrete" timestep=".02" gravity="0 0 0"/>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1" mass="1"/></body></worldbody>
+        <actuator><muscle joint="j" lengthrange="0 1" range=".5 1.5" force="20"/></actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let source = Model::from_xml(xml, &assets).unwrap();
+    let imported =
+        Model::from_bytes("muscle.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    macro_rules! check {
+        ($model:expr) => {{
+            let model = $model;
+            for (position, activation, acceleration) in [
+                (0.3, 0.6, -7.875172097292338),
+                (0.8, 0., -12.731958762886599),
+            ] {
+                let mut data = model.make_data().unwrap();
+                data.set_state(State::Position, &[position]).unwrap();
+                data.set_state(State::Velocity, &[0.1]).unwrap();
+                data.set_state(State::Activation, &[activation]).unwrap();
+                data.set_state(State::Control, &[activation]).unwrap();
+                data.step().unwrap();
+                let actual = data.qacc()[0];
+                assert!((actual - acceleration).abs() < 1e-9, "{position}: {actual}");
+            }
+        }};
+    }
+    check!(source);
+    check!(imported);
+    #[cfg(feature = "native-bindings")]
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+        check!(crate::backends::native::Model::from_xml(xml, &assets).unwrap());
+    }
 }

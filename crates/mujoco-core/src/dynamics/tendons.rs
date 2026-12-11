@@ -1,12 +1,21 @@
 use nalgebra::DMatrix;
 
 use super::passive::{force_coefficient, force_slope};
-use super::{ConstraintKind, Data, Model, Vec3, dot, solve_factored, tendon_wrap};
+use super::{ConstraintKind, Data, Model, Vec3, dot, tendon_wrap};
 use crate::{
     Shape, TendonPoint,
     mjcf::{ActuatorTransmission, SpatialWrap, TendonPath, Transmission},
 };
 
+fn tendon_constraint_columns(model: &Model, id: usize) -> Vec<usize> {
+    if super::uses_dense_jacobian(model) {
+        Vec::new()
+    } else {
+        model.tendons[id].columns(model)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct TendonState {
     pub actuator_force: f64,
     pub electrical_actuator_force: f64,
@@ -36,18 +45,12 @@ impl TendonState {
                 parents[pair[1]] = Some(pair[0]);
             }
         }
-        let mut armatures: Vec<_> = model.tendons.iter().map(|tendon| tendon.armature).collect();
-        for actuator in &model.actuators {
-            if let crate::mjcf::ActuatorTransmission::Tendon(tendon) = actuator.transmission {
-                armatures[tendon] += actuator.armature * actuator.gear[0].powi(2);
-            }
-        }
         model
             .tendons
             .iter()
-            .zip(armatures)
+            .zip(model.effective_tendon_armatures())
             .map(|(tendon, effective_armature)| {
-                let columns = tendon.path.columns(model);
+                let columns = tendon.columns(model);
                 let mut mass_entries = Vec::new();
                 // MuJoCo projects tendon inertia and damping onto the body tree's sparse matrix.
                 for &row in &columns {
@@ -70,7 +73,7 @@ impl TendonState {
                     speed: 0.,
                     reference_length: 0.,
                     spring_range: [0.; 2],
-                    damping: tendon.damping,
+                    damping: [0., tendon.damping[1], tendon.damping[2]],
                     effective_armature,
                     bias: 0.,
                     moment: vec![0.; model.nv],
@@ -90,6 +93,162 @@ impl TendonState {
     }
 }
 
+#[cfg(all(test, feature = "native-bindings", not(target_arch = "wasm32")))]
+#[test]
+fn imported_tendon_jacobian_uses_compiled_columns() {
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+        return;
+    }
+    use crate::{Assets, Model, backends::native::Model as NativeModel};
+    let assets = Assets::new();
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+            <body><joint name="first" type="slide"/><geom size=".1"/></body>
+            <body pos="1 0 0"><joint type="slide"/><geom size=".1"/></body>
+        </worldbody>
+        <tendon><fixed name="t"><joint joint="first" coef="2"/></fixed></tendon>
+        <actuator><motor tendon="t"/></actuator>
+    </mujoco>"#;
+    let source = NativeModel::from_xml(xml, &assets).unwrap();
+    let mut bytes = source.to_hermetic_mjb().unwrap();
+    let image = crate::mjb_bundle::File::read(&bytes).unwrap();
+    let offset = image.arrays["ten_J_colind"].as_ptr() as usize - bytes.as_ptr() as usize;
+    bytes[offset..offset + 4].copy_from_slice(&1_i32.to_le_bytes());
+    let native_model = NativeModel::from_bytes("tendon.mjb", &bytes, &assets).unwrap();
+    let rust_model = Model::from_bytes("tendon.mjb", &bytes, &assets).unwrap();
+    let mut native = native_model.make_data().unwrap();
+    let mut rust = rust_model.make_data().unwrap();
+    native.qpos_mut()[0] = 0.25;
+    rust.qpos_mut()[0] = 0.25;
+    native.qvel_mut()[0] = 0.5;
+    rust.qvel_mut()[0] = 0.5;
+    native.ctrl_mut()[0] = 1.;
+    rust.ctrl_mut()[0] = 1.;
+    native.forward().unwrap();
+    rust.forward().unwrap();
+    assert_eq!(native.ten_length(), [0.5]);
+    assert_eq!(rust.ten_length(), [0.5]);
+    assert_eq!(native.tendon_jacobian().to_dense(), [0., 0.]);
+    assert_eq!(rust.tendon_jacobian().to_dense(), [0., 0.]);
+    assert_eq!(native.qfrc_actuator(), &[0., 0.]);
+    assert_eq!(rust.qfrc_actuator(), &[0., 0.]);
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_actuator_damping_preserves_intrinsic_joint_and_tendon_damping() {
+    use crate::{Assets, Model, State};
+
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"><flag contact="disable" actuation="disable"/></option>
+        <worldbody>
+            <body><joint name="j" type="slide" damping="1 .25 .125"/><geom size=".1" mass="1"/></body>
+            <body pos="1 0 0"><joint name="k" type="slide"/><geom size=".1" mass="1"/></body>
+        </worldbody>
+        <tendon><fixed name="t" damping="2 .5 .25"><joint joint="k" coef="1"/></fixed></tendon>
+        <actuator>
+            <motor joint="j" damping="1e16"/><motor jointinparent="j" damping="-1e16"/>
+            <motor tendon="t" damping="1e16"/><motor tendon="t" damping="-1e16"/>
+        </actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let source = Model::from_xml(xml, &assets).unwrap();
+    let imported =
+        Model::from_bytes("damping.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    macro_rules! check {
+        ($model:expr) => {{
+            let mut data = $model.make_data().unwrap();
+            for sign in [-1., 1.] {
+                data.set_state(State::Velocity, &[sign * 2.; 2]).unwrap();
+                data.forward().unwrap();
+                assert_eq!(data.qfrc_damper(), &[-sign * 4., -sign * 8.]);
+            }
+        }};
+    }
+    check!(source);
+    check!(imported);
+    #[cfg(feature = "native-bindings")]
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+        check!(crate::backends::native::Model::from_xml(xml, &assets).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_joint_actuator_armatures_preserve_intrinsic_inertia() {
+    use crate::{Assets, Model, State};
+
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"><flag contact="disable"/></option>
+        <worldbody>
+            <body><joint name="slide" type="slide" armature=".125"/><geom size=".1" mass="1"/></body>
+            <body pos="1 0 0"><joint name="hinge" armature=".125"/><geom size=".1" mass="1"/></body>
+        </worldbody>
+        <actuator>
+            <motor joint="slide" armature="1e16"/><motor jointinparent="slide" armature="-1e16"/>
+            <motor joint="hinge" armature="1e16"/><motor jointinparent="hinge" armature="-1e16"/>
+        </actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let source = Model::from_xml(xml, &assets).unwrap();
+    let imported =
+        Model::from_bytes("joints.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    let force = [1.125, 0.129];
+    macro_rules! check {
+        ($model:expr) => {{
+            let mut data = $model.make_data().unwrap();
+            data.set_state(State::AppliedForce, &force).unwrap();
+            data.forward().unwrap();
+            assert!(data.qacc().iter().all(|&a| (a - 1.).abs() < 1e-12));
+            for (actual, expected) in data.inverse_dynamics(&[1., 1.]).unwrap().into_iter().zip(force) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }};
+    }
+    check!(source);
+    check!(imported);
+    #[cfg(feature = "native-bindings")]
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+        check!(crate::backends::native::Model::from_xml(xml, &assets).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_tendon_actuator_armatures_preserve_body_inertia() {
+    use crate::{Assets, Model, State};
+
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"><flag contact="disable"/></option>
+        <worldbody>
+            <site name="a"/>
+            <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/><geom size=".1" mass="1"/><site name="b"/>
+            </body>
+        </worldbody>
+        <tendon><spatial name="t"><site site="a"/><site site="b"/></spatial></tendon>
+        <actuator><motor tendon="t" armature="1e16"/><motor tendon="t" armature="-1e16"/></actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let model = Model::from_xml(xml, &assets).unwrap();
+    let mut data = model.make_data().unwrap();
+    data.set_state(State::AppliedForce, &[1.]).unwrap();
+    data.forward().unwrap();
+    assert_eq!(data.qacc(), &[1.]);
+    assert_eq!(data.inverse_dynamics(&[1.]).unwrap(), [1.]);
+
+    #[cfg(feature = "native-bindings")]
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let mut data = native.make_data().unwrap();
+        data.set_state(State::AppliedForce, &[1.]).unwrap();
+        data.forward().unwrap();
+        assert_eq!(data.qacc(), &[1.]);
+        assert_eq!(data.inverse_dynamics(&[1.]).unwrap(), [1.]);
+    }
+}
+
 impl Data {
     pub(crate) fn tendon_path(&self, id: usize) -> Option<&[TendonPoint]> {
         self.tendons.get(id).map(|state| state.path.as_slice())
@@ -99,12 +258,7 @@ impl Data {
         self.tendons.get(id)?.limit_impedance
     }
 
-    pub(crate) fn tendon_catenary(
-        &self,
-        model: &Model,
-        id: usize,
-        points: u16,
-    ) -> Option<Vec<Vec3>> {
+    pub(crate) fn passive_tendon_span(&self, model: &Model, id: usize) -> Option<(f64, Vec3)> {
         let tendon = model.tendons.get(id)?;
         let TendonPath::Spatial(path) = &tendon.path else {
             return None;
@@ -112,12 +266,11 @@ impl Data {
         let [SpatialWrap::Site(_), SpatialWrap::Site(_)] = path.as_slice() else {
             return None;
         };
-        let [TendonPoint::Site(start), TendonPoint::Site(end)] = self.tendon_path(id)? else {
+        let [TendonPoint::Site(_), TendonPoint::Site(_)] = self.tendon_path(id)? else {
             return None;
         };
         let gravity = model.effective_gravity();
-        if points < 3
-            || gravity.norm() <= 1e-15
+        if gravity.norm() <= 1e-15
             || tendon.damping != [0.; 3]
             || tendon.friction_loss != 0.
             || model.actuators.iter().any(|actuator| {
@@ -133,12 +286,12 @@ impl Data {
             let [lower, upper] = tendon.range?;
             (lower == 0. && self.tendons[id].length < upper).then_some(upper)?
         };
-        Some(catenary(*start, *end, gravity, length, points))
+        Some((length, gravity))
     }
 
     pub(super) fn initialize_tendon_lengths(&mut self, model: &Model) {
         for (state, tendon) in self.tendons.iter_mut().zip(&model.tendons) {
-            state.reference_length = state.length;
+            state.reference_length = tendon.compiled_length.unwrap_or(state.length);
             state.spring_range = tendon.spring_range.unwrap_or([state.length; 2]);
         }
         if !model
@@ -163,10 +316,14 @@ impl Data {
 
     pub(super) fn tendon_kinematics(&mut self, model: &Model) {
         let mut tendons = std::mem::take(&mut self.tendons);
-        for (state, tendon) in tendons.iter_mut().zip(&model.tendons) {
+        for (id, (state, tendon)) in tendons.iter_mut().zip(&model.tendons).enumerate() {
             state.length = 0.;
             state.bias = 0.;
             state.moment.fill(0.);
+            if self.sleep.as_ref().and_then(|sleep| sleep.tendon_asleep(id)) == Some(true) {
+                state.speed = 0.;
+                continue;
+            }
             state.path.clear();
             match &tendon.path {
                 TendonPath::Fixed(terms) => {
@@ -177,10 +334,35 @@ impl Data {
                     }
                 }
                 TendonPath::Spatial(path) => {
-                    self.spatial_tendon(model, path, state.effective_armature != 0., state)
+                    self.spatial_tendon(model, path, true, state)
+                }
+            }
+            if let Some(columns) = &tendon.compiled_columns {
+                let mut columns = columns.iter().copied().peekable();
+                for (index, value) in state.moment.iter_mut().enumerate() {
+                    if columns.peek() == Some(&index) {
+                        columns.next();
+                    } else {
+                        *value = 0.;
+                    }
                 }
             }
             state.speed = dot(&state.moment, &self.qvel);
+        }
+        self.tendons = tendons;
+    }
+
+    pub(super) fn tendon_velocity_kinematics(&mut self, model: &Model) {
+        let mut tendons = std::mem::take(&mut self.tendons);
+        for (id, (state, tendon)) in tendons.iter_mut().zip(&model.tendons).enumerate() {
+            state.speed = dot(&state.moment, &self.qvel);
+            state.bias = 0.;
+            if state.effective_armature != 0.
+                && let TendonPath::Spatial(path) = &tendon.path
+                && self.sleep.as_ref().and_then(|sleep| sleep.tendon_asleep(id)) != Some(true)
+            {
+                self.spatial_tendon(model, path, false, state);
+            }
         }
         self.tendons = tendons;
     }
@@ -189,7 +371,7 @@ impl Data {
         &self,
         model: &Model,
         mut path: &[SpatialWrap],
-        bias: bool,
+        position: bool,
         state: &mut TendonState,
     ) {
         let mut divisor = 1.;
@@ -199,7 +381,9 @@ impl Data {
                 SpatialWrap::Site(id) => id,
                 SpatialWrap::Pulley(value) => {
                     divisor = value;
-                    state.path.push(TendonPoint::Pulley);
+                    if position {
+                        state.path.push(TendonPoint::Pulley);
+                    }
                     continue;
                 }
                 SpatialWrap::Geom { .. } => unreachable!("Wrapping geom must follow a site"),
@@ -215,7 +399,9 @@ impl Data {
                 self.site_poses[start].translation.vector,
                 model.sites[start].body,
             );
-            state.path.push(TendonPoint::Site(a.0));
+            if position {
+                state.path.push(TendonPoint::Site(a.0));
+            }
             let Some(SpatialWrap::Site(end)) = path.first().copied() else {
                 continue;
             };
@@ -233,16 +419,22 @@ impl Data {
                     geom.shape == Shape::Sphere,
                     side,
                 ) {
-                    state.length += arc / divisor;
-                    state.path.extend(
-                        [entry, exit].map(|position| TendonPoint::Wrap { position, geom: id }),
-                    );
-                    self.tendon_segment(model, a, (entry, geom.body), divisor, false, state);
-                    self.tendon_segment(model, (exit, geom.body), b, divisor, false, state);
+                    if position {
+                        state.length += arc / divisor;
+                        state.path.extend(
+                            [entry, exit].map(|position| TendonPoint::Wrap { position, geom: id }),
+                        );
+                        self.tendon_segment(model, a, (entry, geom.body), divisor, true, false, state);
+                        self.tendon_segment(
+                            model, (exit, geom.body), b, divisor, true, false, state,
+                        );
+                    }
                     continue;
                 }
             }
-            self.tendon_segment(model, a, b, divisor, bias, state);
+            self.tendon_segment(
+                model, a, b, divisor, position, state.effective_armature != 0., state,
+            );
         }
     }
 
@@ -252,31 +444,53 @@ impl Data {
         first: (Vec3, usize),
         second: (Vec3, usize),
         divisor: f64,
+        position: bool,
         bias: bool,
         state: &mut TendonState,
     ) {
         let difference = second.0 - first.0;
         let length = difference.norm();
-        state.length += length / divisor;
-        if first.1 == second.1 || length < 1e-15 {
+        if position {
+            state.length += length / divisor;
+        }
+        if first.1 == second.1 {
             return;
         }
-        let direction = difference / length;
-        for ((point, body), sign) in [(first, -1.), (second, 1.)] {
-            for &dof in &model.bodies[body].ancestors {
-                let (linear, _) = self.jacobian_column(dof, point);
-                state.moment[dof] += sign * direction.dot(&linear) / divisor;
+        let direction = if length < 1e-15 {
+            // MuJoCo uses the world x axis when a segment has no usable direction.
+            Vec3::x()
+        } else {
+            difference / length
+        };
+        if position {
+            for ((point, body), sign) in [(first, -1.), (second, 1.)] {
+                for &dof in &model.bodies[body].ancestors {
+                    let (linear, _) = self.jacobian_column(dof, point);
+                    state.moment[dof] += sign * direction.dot(&linear) / divisor;
+                }
             }
         }
         if bias {
-            let [a, b] = [first, second].map(|(point, body)| {
+            let endpoints = [first, second];
+            let raw = endpoints.map(|(point, body)| {
                 self.motion[body].translated(point - self.body_poses[body].translation.vector)
+            });
+            let [a, b] = [0, 1].map(|index| {
+                let body = endpoints[index].1;
+                if self.sleep.as_ref().is_some_and(|sleep| sleep.body_asleep(model, body)) {
+                    super::Motion::default()
+                } else {
+                    raw[index]
+                }
             });
             let velocity = b.velocity - a.velocity;
             let rate = direction.dot(&velocity);
-            state.bias += (direction.dot(&(b.acceleration - a.acceleration))
-                + (velocity - rate * direction).norm_squared() / length)
-                / divisor;
+            let curvature = if length > 1e-15 {
+                (velocity - rate * direction).dot(&(raw[1].velocity - raw[0].velocity)) / length
+            } else {
+                0.
+            };
+            state.bias += (direction.dot(&(b.acceleration - a.acceleration)) + curvature) / divisor;
         }
     }
 
@@ -287,42 +501,39 @@ impl Data {
         }
     }
 
-    pub(super) fn tendon_passive(&mut self, model: &Model) {
-        for (id, tendon) in model.tendons.iter().enumerate() {
-            let state = &self.tendons[id];
-            let force = self.tendon_passive_force(model, id);
-            state.add_matrix(&mut self.mass, tendon.armature);
-            for (dof, &coefficient) in state.moment.iter().enumerate() {
-                self.passive[dof] += coefficient * force;
-                self.bias[dof] += coefficient * tendon.armature * state.bias;
-            }
+    pub(super) fn add_tendon_inertia(&mut self) {
+        for tendon in &self.tendons {
+            tendon.add_matrix(&mut self.mass, tendon.effective_armature);
         }
-        for actuator in model
-            .actuators
-            .iter()
-            .filter(|actuator| actuator.armature != 0.)
-        {
-            let gear_squared = actuator.gear[0].powi(2);
-            let reflected_mass = actuator.armature * gear_squared;
-            match actuator.transmission.target() {
-                Some(Transmission::Joint(id)) => {
-                    for dof in model.joints[id].dofs() {
-                        self.mass[(dof, dof)] += reflected_mass;
-                    }
+    }
+
+    pub(super) fn tendon_passive(&mut self, model: &Model) {
+        self.add_tendon_inertia();
+        self.tendon_passive_forces(model);
+    }
+
+    pub(super) fn tendon_passive_forces(&mut self, model: &Model) {
+        for (id, state) in self.tendons.iter().enumerate() {
+            let (spring, damper) = self.tendon_passive_components(model, id);
+            let force = spring + damper;
+            let bias = state.effective_armature * state.bias;
+            for (dof, &coefficient) in state.moment.iter().enumerate() {
+                self.spring_force[dof] += coefficient * spring;
+                self.damper_force[dof] += coefficient * damper;
+                self.passive[dof] += coefficient * force;
+                if self.sleep.as_ref().is_none_or(|sleep| !sleep.dof_asleep(dof)) {
+                    self.bias[dof] += coefficient * bias;
                 }
-                Some(Transmission::Tendon(id)) => {
-                    let tendon = &self.tendons[id];
-                    tendon.add_matrix(&mut self.mass, reflected_mass);
-                    for (dof, coefficient) in tendon.moment.iter().enumerate() {
-                        self.bias[dof] += coefficient * reflected_mass * tendon.bias;
-                    }
-                }
-                None => {}
             }
         }
     }
 
     pub(super) fn tendon_passive_force(&self, model: &Model, id: usize) -> f64 {
+        let (spring, damper) = self.tendon_passive_components(model, id);
+        spring + damper
+    }
+
+    fn tendon_passive_components(&self, model: &Model, id: usize) -> (f64, f64) {
         let tendon = &model.tendons[id];
         let state = &self.tendons[id];
         let displacement = super::plasticity::tendon_spring_displacement(
@@ -339,36 +550,66 @@ impl Data {
         } else {
             0.
         };
-        -(spring + damper)
+        (-spring, -damper)
     }
 
     pub(super) fn tendon_weights(&mut self, model: &Model) {
-        for id in 0..model.tendons.len() {
-            self.candidate.copy_from_slice(&self.tendons[id].moment);
-            solve_factored(&self.factor, &mut self.candidate);
-            self.tendons[id].inverse_weight = dot(&self.tendons[id].moment, &self.candidate);
+        for (state, tendon) in self.tendons.iter_mut().zip(&model.tendons) {
+            if let Some(weight) = tendon.compiled_inverse_weight {
+                state.inverse_weight = weight;
+                continue;
+            }
+            self.candidate.copy_from_slice(&state.moment);
+            self.inertia_factor.solve(&self.factor, &mut self.candidate);
+            state.inverse_weight = dot(&state.moment, &self.candidate);
         }
     }
 
-    pub(super) fn add_tendon_rows(&mut self, model: &Model) {
+    pub(super) fn add_tendon_friction_rows(&mut self, model: &Model) {
+        if !model.friction_loss_enabled {
+            return;
+        }
         for (id, tendon) in model.tendons.iter().enumerate() {
+            if self
+                .sleep
+                .as_ref()
+                .is_some_and(|s| s.tendon_asleep(id) == Some(true))
+            {
+                continue;
+            }
             let inverse_weight = Some(self.tendons[id].inverse_weight);
-            if model.friction_loss_enabled && tendon.friction_loss > 0. {
+            if tendon.friction_loss > 0. {
                 self.joint_row.copy_from_slice(&self.tendons[id].moment);
                 let row = self.constraints.len();
-                self.add_position_row(
+                let position = -tendon.friction.margin;
+                self.add_position_row_with_columns(
                     tendon.friction,
-                    0.,
+                    position,
                     model,
                     ConstraintKind::FrictionLoss(tendon.friction_loss),
                     inverse_weight,
+                    Self::position_impedance(tendon.friction, position),
+                    0.,
+                    tendon_constraint_columns(model, id),
                 );
-                if let Some(loads) = &mut self.wrench_rows
-                    && self.constraints.len() > row
-                {
-                    loads.tendons.push((id, row, 1.));
+                self.mark_rows(row, crate::ConstraintSource::TendonFriction(id));
+                if self.constraints.len() > row {
+                    self.wrench_rows.tendons.push((id, row, 1.));
                 }
             }
+        }
+    }
+
+    pub(super) fn add_tendon_limit_rows(&mut self, model: &Model) {
+        for (id, tendon) in model.tendons.iter().enumerate() {
+            if self
+                .sleep
+                .as_ref()
+                .is_some_and(|s| s.tendon_asleep(id) == Some(true))
+            {
+                continue;
+            }
+            let inverse_weight = Some(self.tendons[id].inverse_weight);
             if let Some([lower, upper]) = tendon.range.filter(|_| model.limits_enabled) {
                 let length = self.tendons[id].length;
                 for (distance, sign) in [(length - lower, 1.), (upper - length, -1.)] {
@@ -384,7 +625,7 @@ impl Data {
                     let position = distance - tendon.limit.margin;
                     let impedance = Self::position_impedance(tendon.limit, position);
                     if self
-                        .add_position_row_with_impedance(
+                        .add_position_row_with_columns(
                             tendon.limit,
                             position,
                             model,
@@ -392,14 +633,14 @@ impl Data {
                             inverse_weight,
                             impedance,
                             0.,
+                            tendon_constraint_columns(model, id),
                         )
                         .is_some()
                     {
+                        self.mark_rows(index, crate::ConstraintSource::TendonLimit(id));
                         self.tendons[id].limit_impedance = Some(impedance);
                         self.tendons[id].limit_row.get_or_insert((index, position));
-                        if let Some(loads) = &mut self.wrench_rows {
-                            loads.tendons.push((id, index, sign));
-                        }
+                        self.wrench_rows.tendons.push((id, index, sign));
                     }
                 }
             }
@@ -435,6 +676,9 @@ impl Data {
             };
             let scale = dt * (damping + dt * stiffness);
             if scale != 0. {
+                for dof in tendon.columns(model) {
+                    self.discrete_transmission_dofs[dof] = true;
+                }
                 let columns = state
                     .moment
                     .iter()
@@ -467,7 +711,7 @@ impl Data {
         let jacobian = &self.rows[row * n..(row + 1) * n];
         match kind {
             JointLimitPosition | TendonLimitPosition => distance,
-            JointLimitVelocity | TendonLimitVelocity => dot(jacobian, &self.qvel),
+            JointLimitVelocity | TendonLimitVelocity => self.constraints[row].velocity,
             _ => {
                 if let Some(&force) = self.dual_force.get(row) {
                     return force;
@@ -495,50 +739,4 @@ pub(super) fn add_moment(
             }
         }
     }
-}
-
-fn catenary(start: Vec3, end: Vec3, gravity: Vec3, length: f64, points: u16) -> Vec<Vec3> {
-    let displacement = end - start;
-    if displacement.norm() >= length {
-        return vec![start, end];
-    }
-    let up = -gravity.normalize();
-    let rise = displacement.dot(&up);
-    let horizontal = displacement - rise * up;
-    let span = horizontal.norm();
-    let across = horizontal.try_normalize(1e-15).unwrap_or_default();
-    if length > 100. * span {
-        let drop = (length * length - span * span).sqrt();
-        let y = 0.5 * (rise - drop);
-        let x = -span * y / drop;
-        return vec![start, start + x * across + y * up, end];
-    }
-
-    // With a the catenary scale, x = span/(2a) solves sinh(x)/x = horizontal_length/span.
-    let ratio = ((length - rise) * (length + rise)).sqrt() / span;
-    if ratio <= 1. {
-        return vec![start, end];
-    }
-    let (mut low, mut high): (f64, f64) = (0., 8.);
-    for _ in 0..52 {
-        let x = (low + high) * 0.5;
-        if x.sinh() / x < ratio {
-            low = x;
-        } else {
-            high = x;
-        }
-    }
-    let a = span / (low + high);
-    let center = span * 0.5 - a * (rise / length).atanh();
-
-    let mut curve = Vec::with_capacity(points as usize);
-    curve.push(start);
-    // Match MuJoCo's horizontal sampling and explicitly retain the endpoints.
-    for i in 1..points - 1 {
-        let x = span * f64::from(i) / f64::from(points);
-        let y = 2. * a * (x / (2. * a)).sinh() * ((0.5 * x - center) / a).sinh();
-        curve.push(start + x * across + y * up);
-    }
-    curve.push(end);
-    curve
 }

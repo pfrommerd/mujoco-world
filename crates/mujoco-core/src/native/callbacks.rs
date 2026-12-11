@@ -1,6 +1,6 @@
 use std::{cell::Cell, sync::RwLock};
 
-use super::{Advance, Library, mjData, mjModel, view, view_mut};
+use super::{AdvanceCall, Library, mjData, mjModel, view, view_mut};
 use crate::{
     ActuatorStage, ControlContext, ControlOutput, ObjectType, SensorStage, UserActuatorContext,
     UserSensorContext, simulation::EvaluationCallbacks,
@@ -118,14 +118,32 @@ impl<T> Drop for CallbackScope<T> {
 
 pub(super) fn advance(
     library: &Library,
-    function: Advance,
+    function: AdvanceCall,
     model: *const mjModel,
     data: *mut mjData,
     callbacks: &mut EvaluationCallbacks<'_>,
     drag: Option<&mut DragForce>,
 ) -> Result<(), String> {
+    with_callbacks(library, data, callbacks, drag, || unsafe {
+        match function {
+            AdvanceCall::Rk4(call) => call(model, data, 4),
+            AdvanceCall::Standard(call) => call(model, data),
+            AdvanceCall::Skip(call, stage, sensors) => {
+                call(model, data, stage as i32, sensors.into())
+            }
+        }
+    })
+}
+
+pub(super) fn with_callbacks(
+    library: &Library,
+    data: *mut mjData,
+    callbacks: &mut EvaluationCallbacks<'_>,
+    drag: Option<&mut DragForce>,
+    run: impl FnOnce(),
+) -> Result<(), String> {
     if callbacks.sensor.is_none() && callbacks.actuator.is_none() && callbacks.control.is_none() {
-        shared(|| unsafe { function(model, data) });
+        shared(run);
         return Ok(());
     }
     exclusive(|| {
@@ -185,7 +203,7 @@ pub(super) fn advance(
             },
         };
         let _dispatch = DispatchScope(ACTIVE.replace(std::ptr::from_mut(&mut dispatch).cast()));
-        unsafe { function(model, data) };
+        run();
         Ok(())
     })
 }

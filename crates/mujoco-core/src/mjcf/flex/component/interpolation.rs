@@ -166,10 +166,10 @@ pub(super) fn lower(
             offsets.extend([0.; 3]);
         }
     }
-    set(flex, "nodebody", names.join(" "));
-    list(flex, "node", offsets);
+    set(flex, "node", names.join(" "));
+    list(flex, "nodecoord", offsets);
     list(flex, "cellcount", cells);
-    set(flex, "order", order);
+    set(flex, "dof", node.required("dof")?);
     Ok(false)
 }
 

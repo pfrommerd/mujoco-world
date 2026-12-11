@@ -237,7 +237,8 @@ the official 4.0.1 shared library at runtime. Set `MUJOCO_CORE_LIBRARY` to its
 path if it is outside the system library search path. With both features
 enabled, the Rust backend takes precedence. Live and static MJB generation
 use the backend selected for the web extension. For native builds that compile
-controller worlds, set `MUJOCO_CORE_PLUGINS` to the controller shared library.
+controller worlds, install the [controller companion](controllers.md) beside
+the MuJoCo shared library.
 Plugin-bearing MJBs use the native plugin registry on upstream MuJoCo.
 
 CI checks that Chromium with SwiftShader can sustain near-real-time playback

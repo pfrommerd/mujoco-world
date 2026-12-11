@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{Compiler, Element, JointKind, Model, Scale, Softness, values};
+use super::{ActuatorTransmission, Compiler, Element, JointKind, Model, Scale, Softness, values};
 use crate::user_data::UserKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,8 +112,14 @@ impl TendonPath {
 pub(crate) struct Tendon {
     pub name: String,
     pub path: TendonPath,
+    pub compiled_columns: Option<Vec<usize>>,
+    pub compiled_trees: Option<(usize, [i32; 2])>,
+    pub compiled_length: Option<f64>,
+    pub compiled_inverse_weight: Option<f64>,
     pub range: Option<[f64; 2]>,
+    pub inactive_range: [f64; 2],
     pub force_range: Option<[f64; 2]>,
+    pub inactive_force_range: [f64; 2],
     pub stiffness: [f64; 3],
     pub damping: [f64; 3],
     pub armature: f64,
@@ -127,6 +133,36 @@ pub(crate) struct Tendon {
     pub width: f64,
     pub rgba: [f32; 4],
     pub material: Option<usize>,
+}
+
+impl Tendon {
+    pub(crate) fn columns(&self, model: &Model) -> Vec<usize> {
+        self.compiled_columns
+            .as_ref()
+            .map_or_else(|| self.path.columns(model), Vec::clone)
+    }
+}
+
+impl Model {
+    pub(crate) fn effective_tendon_armatures(&self) -> Vec<f64> {
+        let mut armatures = vec![0.; self.tendons.len()];
+        for actuator in &self.actuators {
+            if let ActuatorTransmission::Tendon(id) = actuator.transmission {
+                armatures[id] += actuator.armature * actuator.gear[0].powi(2);
+            }
+        }
+        for (effective, tendon) in armatures.iter_mut().zip(&self.tendons) {
+            *effective += tendon.armature;
+        }
+        armatures
+    }
+
+    pub(crate) fn validate_tendon_armatures(&self) -> Result<(), String> {
+        for (tendon, armature) in self.tendons.iter().zip(self.effective_tendon_armatures()) {
+            tendon.path.validate(armature)?;
+        }
+        Ok(())
+    }
 }
 
 impl Compiler<'_> {
@@ -165,10 +201,8 @@ impl Compiler<'_> {
             };
             let armature = node.number("armature", 0.)?;
             let friction_loss = node.number("frictionloss", 0.)?;
-            if armature < 0. || friction_loss < 0. {
-                return Err(format!(
-                    "Negative armature or frictionloss for fixed tendon {name:?}"
-                ));
+            if armature < 0. {
+                return Err(format!("Negative armature for tendon {name:?}"));
             }
             path.validate(armature)?;
             let plastic_address = (spring_yield > 0.).then(|| {
@@ -176,11 +210,23 @@ impl Compiler<'_> {
                 self.model.nplastic += 2;
                 offset
             });
+            let force_range = self.range(&node, "actuatorfrcrange", "actuatorfrclimited")?;
+            if force_range.is_some_and(|[lo, hi]| lo > 0. || hi < 0.) {
+                return Err(format!(
+                    "Tendon {name:?} actuator force range must contain zero"
+                ));
+            }
             let mut tendon = Tendon {
+                compiled_columns: None,
+                compiled_trees: None,
+                compiled_length: None,
+                compiled_inverse_weight: None,
                 name,
                 path,
-                range: self.range(&node, "range", "limited", false)?,
-                force_range: self.range(&node, "actuatorfrcrange", "actuatorfrclimited", true)?,
+                range: self.range(&node, "range", "limited")?,
+                inactive_range: node.array("range", [0.; 2])?,
+                force_range,
+                inactive_force_range: node.array("actuatorfrcrange", [0.; 2])?,
                 stiffness: node.partial_array("stiffness", [0.; 3])?,
                 damping: node.partial_array("damping", [0.; 3])?,
                 armature,
@@ -194,7 +240,7 @@ impl Compiler<'_> {
                     impedance: node.partial_array("solimpfriction", [0.9, 0.95, 0.001, 0.5, 2.])?,
                     margin: 0.,
                 },
-                group: node.integer("group", 0)?,
+                group: node.parse_integer("group", 0_i32)? as u32,
                 width: node.number("width", 0.003)?,
                 rgba: node
                     .partial_array("rgba", [0.5, 0.5, 0.5, 1.])?
@@ -247,12 +293,14 @@ impl Compiler<'_> {
                 *coef *= coordinate / self.slide_scales.get(id).copied().unwrap_or(1.);
             }
         }
+        tendon.inactive_range = tendon.inactive_range.map(|v| v * coordinate);
         for range in [&mut tendon.range, &mut tendon.spring_range]
             .into_iter()
             .flatten()
         {
             *range = range.map(|value| value * coordinate);
         }
+        tendon.inactive_force_range = tendon.inactive_force_range.map(|value| value * force);
         if let Some(range) = &mut tendon.force_range {
             *range = range.map(|value| value * force);
         }
@@ -340,13 +388,95 @@ impl Compiler<'_> {
                     }
                     SpatialWrap::Geom {
                         id,
-                        side: wrap.attr("sidesite").map(site).transpose()?,
+                        side: wrap
+                            .attr("sidesite")
+                            .filter(|name| !name.is_empty())
+                            .map(site)
+                            .transpose()?,
                     }
                 }
                 other => return Err(format!("Unsupported spatial tendon element <{other}>")),
             });
         }
         Ok(TendonPath::Spatial(path))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_tendons_validate_effective_actuator_armature() {
+    use crate::{Assets, Model};
+
+    let xml = r#"<mujoco>
+        <worldbody>
+            <geom name="guide" size=".2"/>
+            <site name="start" pos="-1 0 0"/>
+            <body pos="1 0 0"><joint/><geom size=".1"/><site name="end"/></body>
+        </worldbody>
+        <tendon><spatial name="rope">
+            <site site="start"/><geom geom="guide"/><site site="end"/>
+        </spatial></tendon>
+        <actuator>ACTUATORS</actuator>
+    </mujoco>"#;
+    let assets = Assets::new();
+    for (actuators, valid) in [
+        (r#"<motor tendon="rope" armature=".3"/>"#, false),
+        (r#"<motor tendon="rope" armature=".3" gear="0"/>"#, true),
+        (r#"<motor tendon="rope" armature=".3"/><motor tendon="rope" armature="-.3"/>"#, true),
+    ] {
+        let xml = xml.replace("ACTUATORS", actuators);
+        let result = Model::from_xml(&xml, &assets);
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(model) = result {
+            let bytes = model.to_hermetic_mjb().unwrap();
+            let imported = Model::from_bytes("rope.mjb", &bytes, &assets).unwrap();
+            imported.make_data().unwrap().step().unwrap();
+        }
+        #[cfg(feature = "native-bindings")]
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+            assert_eq!(crate::backends::native::Model::from_xml(&xml, &assets).is_ok(), valid);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_tendon_accepts_an_empty_side_site() {
+    use crate::{Assets, Model};
+
+    let xml = r#"<mujoco>
+        <worldbody>
+            <geom name="guide" size=".2"/>
+            <site name="start" pos="-1 0 0"/>
+            <body pos="1 0 0"><joint type="slide" axis="1 0 0"/><geom size=".1"/><site name="end"/></body>
+        </worldbody>
+        <tendon>
+            <spatial><site site="start"/><geom geom="guide" sidesite=""/><site site="end"/></spatial>
+        </tendon>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let source = Model::from_xml(xml, &assets).unwrap();
+    let implicit = Model::from_xml(&xml.replace(" sidesite=\"\"", ""), &assets).unwrap();
+    let imported =
+        Model::from_bytes("wrap.mjb", &source.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    let mut data = source.make_data().unwrap();
+    data.forward().unwrap();
+    let length = data.ten_length()[0];
+    assert!(length > 2.);
+    let moment = data.tendon_jacobian().to_dense()[0];
+    for model in [&implicit, &imported] {
+        let mut data = model.make_data().unwrap();
+        data.forward().unwrap();
+        assert!((data.ten_length()[0] - length).abs() < 1e-12);
+        assert!((data.tendon_jacobian().to_dense()[0] - moment).abs() < 1e-12);
+    }
+    #[cfg(feature = "native-bindings")]
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_some() {
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let mut data = native.make_data().unwrap();
+        data.forward().unwrap();
+        assert!((data.ten_length()[0] - length).abs() < 1e-12);
+        assert!((data.tendon_jacobian().to_dense()[0] - moment).abs() < 1e-12);
     }
 }
 
@@ -388,7 +518,7 @@ mod appearance_tests {
     </mujoco>"#;
 
     #[test]
-    fn tendon_materials_and_hanging_curves_match_native_through_mjb() {
+    fn tendon_materials_and_passive_spans_match_native_through_mjb() {
         let assets = Assets::new();
         let model = Model::from_xml(MODEL, &assets).unwrap();
         let check = |tendons: &[TendonInfo]| {
@@ -404,16 +534,10 @@ mod appearance_tests {
         let restored = Model::from_bytes("tendons.mjb", &bytes, &assets).unwrap();
         check(restored.tendons());
         let mut data = restored.make_data().unwrap();
-        let points = 29;
-        let curve = data.tendon_catenary(0, points).unwrap();
-        assert_eq!(curve.len(), points as usize);
-        assert!(curve.iter().any(|point| point.z < 0.9));
-        assert_eq!(data.tendon_catenary(1, points).unwrap().len(), 3);
-        assert_eq!(data.tendon_catenary(2, points).unwrap().len(), 2);
+        let span = data.passive_tendon_span(0).unwrap();
         for id in 3..7 {
-            assert!(data.tendon_catenary(id, points).is_none());
+            assert!(data.passive_tendon_span(id).is_none());
         }
-        assert!(data.tendon_catenary(0, 2).is_none());
         assert!(data.tendon_limit_impedance(0).is_none());
         data.qpos_mut()[0] = 0.82;
         data.forward().unwrap();
@@ -430,7 +554,7 @@ mod appearance_tests {
             disabled
                 .make_data()
                 .unwrap()
-                .tendon_catenary(0, points)
+                .passive_tendon_span(0)
                 .is_none()
         );
         let bad_material = MODEL.replace("material=\"paint\"", "material=\"missing\"");
@@ -448,12 +572,8 @@ mod appearance_tests {
                 .all(|tendon| tendon.material.is_none())
         );
         assert_eq!(
-            pruned
-                .make_data()
-                .unwrap()
-                .tendon_catenary(0, points)
-                .unwrap(),
-            curve,
+            pruned.make_data().unwrap().passive_tendon_span(0).unwrap(),
+            span,
         );
 
         #[cfg(feature = "native-bindings")]
@@ -485,24 +605,13 @@ mod appearance_tests {
                     data.forward().unwrap();
                 }
                 for id in 0..7 {
-                    let expected = native[0].tendon_catenary(id, points);
+                    let expected = native[0].passive_tendon_span(id);
                     for actual in [
-                        rust[0].tendon_catenary(id, points),
-                        rust[1].tendon_catenary(id, points),
-                        native[1].tendon_catenary(id, points),
+                        rust[0].passive_tendon_span(id),
+                        rust[1].passive_tendon_span(id),
+                        native[1].passive_tendon_span(id),
                     ] {
-                        assert_eq!(
-                            actual.as_ref().map(Vec::len),
-                            expected.as_ref().map(Vec::len)
-                        );
-                        if let (Some(actual), Some(expected)) = (actual, &expected) {
-                            for (a, b) in actual.iter().zip(expected) {
-                                assert!(
-                                    (a - b).norm() < 1e-8,
-                                    "tendon {id} at {height}: {a:?} vs {b:?}"
-                                );
-                            }
-                        }
+                        assert_eq!(actual, expected, "tendon {id} at {height}");
                     }
                     let impedance = native[0].tendon_limit_impedance(id);
                     for candidate in [

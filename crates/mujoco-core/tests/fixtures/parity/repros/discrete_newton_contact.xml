@@ -1,0 +1,18 @@
+<mujoco>
+  <option timestep=".005" tolerance=".001" integrator="discrete">
+    <flag ipc="enable"/>
+  </option>
+  <worldbody>
+    <flexcomp name="sheet" type="grid" count="4 4 1" dim="2"
+              spacing=".04 .04 .04" mass=".006" radius=".002">
+      <pin id="0 3 12 15"/>
+      <contact condim="3" selfcollide="none"/>
+      <elasticity young="800000" poisson=".3" thickness=".002"
+                  elastic2d="both" damping=".01"/>
+    </flexcomp>
+    <body pos=".005 .007 .028">
+      <freejoint/>
+      <geom type="sphere" size=".04" mass=".004" condim="3"/>
+    </body>
+  </worldbody>
+</mujoco>

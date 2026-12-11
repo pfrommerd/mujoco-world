@@ -2,17 +2,7 @@ use nalgebra::Translation3;
 
 use super::{Body, Model, Pose};
 
-/// Compiled selectors for the position and rotation of an attached frame.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(u8)]
-pub(crate) enum SameFrame {
-    #[default]
-    None,
-    Body,
-    Inertia,
-    BodyRotation,
-    InertiaRotation,
-}
+pub(crate) use crate::SameFrame;
 
 impl SameFrame {
     pub(crate) fn from_code(code: u8) -> Option<Self> {

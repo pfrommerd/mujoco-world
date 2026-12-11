@@ -1,8 +1,9 @@
 //! Browser WebGPU rendering. Assets are uploaded once per canvas.
+use crate::graphics::skin::{Deform, SkinVertex};
+use crate::graphics::{CameraProjection, ShadowTransform, capsule::capsule_vertices};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use mujoco_core::{
-    Data, HeadlightMode, LightKind, Mesh, MeshAttributes, Model, Shape, SkinVertex, TendonPoint,
-    capsule_vertices,
+    Data, HeadlightMode, LightKind, Mesh, MeshAttributes, Model, Shape, TendonPoint,
 };
 use nalgebra::{Isometry3, Matrix4, Perspective3, Translation3, UnitQuaternion, Vector3};
 use web_sys::HtmlCanvasElement;
@@ -588,7 +589,7 @@ impl Renderer {
             if !visible(tendon.group) || tendon.rgba[3] <= 0. || tendon.width <= 0. {
                 continue;
             }
-            let curve = data.tendon_catenary(id, curve_points);
+            let curve = crate::graphics::tendon_curve(data, id, curve_points);
             let mut rgba = tendon.rgba;
             if curve.is_none()
                 && tendon.material.is_none()

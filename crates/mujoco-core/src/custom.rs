@@ -15,7 +15,6 @@ macro_rules! object_types {
                 }
             }
 
-            #[cfg(feature = "rust-engine")]
             pub(crate) fn from_tag(tag: &str) -> Option<Self> {
                 match tag {
                     $($tag => Some(Self::$kind),)*

@@ -32,6 +32,7 @@ impl Wrench {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::dynamics) struct EqualityLoad {
     pub bodies: [usize; 2],
     pub points: [Vec3; 2],
@@ -58,6 +59,7 @@ impl EqualityLoad {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::dynamics) struct WrenchRows {
     roots: Vec<usize>,
     pub equalities: Vec<EqualityLoad>,
@@ -87,22 +89,62 @@ impl WrenchRows {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::dynamics) struct PostConstraint {
+    pub(super) acceleration: Vec<f64>,
+    internal: Vec<Wrench>,
+    external: Vec<Wrench>,
+}
+
 impl Data {
+    pub(super) fn post_constraint(&self, model: &Model) -> &PostConstraint {
+        self.post_constraint.get_or_init(|| {
+            let acceleration = self.spatial_accelerations(model, true);
+            let (internal, external) = self.wrench_balance(model, &acceleration);
+            PostConstraint { acceleration, internal, external }
+        })
+    }
+
     pub(super) fn body_wrenches(&self, model: &Model) -> Vec<Wrench> {
-        let rows = self
-            .wrench_rows
-            .as_ref()
-            .expect("body wrenches require a force or torque sensor");
+        let mut internal = self.post_constraint(model).internal.clone();
+        for (wrench, &root) in internal.iter_mut().zip(&self.wrench_rows.roots) {
+            wrench.origin = self.body_subtree_centers[root];
+        }
+        internal
+    }
+
+    pub(crate) fn rne_post_constraint(&mut self, model: &Model) -> Vec<crate::BodyDynamics> {
+        self.post_constraint.take();
+        let post = self.post_constraint(model);
+        let spatial = |w: Wrench| {
+            [
+                w.moment.x, w.moment.y, w.moment.z, w.force.x, w.force.y, w.force.z,
+            ]
+        };
+        post.internal
+            .iter().copied()
+            .zip(post.external.iter().copied())
+            .zip(post.acceleration.chunks_exact(6))
+            .map(|((i, e), a)| crate::BodyDynamics {
+                acceleration: a.try_into().unwrap(),
+                internal: spatial(i),
+                external: spatial(e),
+            })
+            .collect()
+    }
+
+    fn wrench_balance(&self, model: &Model, acceleration: &[f64]) -> (Vec<Wrench>, Vec<Wrench>) {
+        let rows = &self.wrench_rows;
         let mut internal: Vec<_> = rows
             .roots
             .iter()
             .map(|&root| Wrench {
-                origin: self.view_centers[root],
+                origin: self.body_subtree_centers[root],
                 ..Wrench::default()
             })
             .collect();
         let mut external = internal.clone();
-        for contact in self.contact_loads.iter().flatten() {
+        for contact in &self.contact_loads {
             contact.add_rigid_wrenches(&self.dual_force, &mut external);
         }
         for equality in &rows.equalities {
@@ -110,25 +152,20 @@ impl Data {
         }
         self.add_spatial_tendon_wrenches(model, rows, &mut external);
 
-        let gravity = model.effective_gravity();
         for (id, body) in model.bodies.iter().enumerate().skip(1).rev() {
             let pose = &self.body_poses[id];
             let center = pose.transform_point(&body.inertia.center.into()).coords;
             let [fx, fy, fz, tx, ty, tz] = self.applied_body_wrenches[id];
             external[id].add_at(center, Vec3::new(fx, fy, fz), Vec3::new(tx, ty, tz));
-            let mut motion = self.motion_at(id, center);
-            for &dof in &body.ancestors {
-                let (linear, angular) = self.jacobian_column(dof, center);
-                motion.acceleration += linear * self.qacc[dof];
-                motion.alpha += angular * self.qacc[dof];
-            }
+            let (alpha, linear) = self.acceleration_at(model, id, center, acceleration);
+            let (angular, _) = self.cached_velocity_at(model, id, center);
             let inertia_times = |value| {
                 let local = pose.inverse_transform_vector(&value);
                 pose.transform_vector(&(body.inertia.tensor * local))
             };
-            let force = body.inertia.mass * (motion.acceleration - gravity);
+            let force = body.inertia.mass * linear;
             let torque =
-                inertia_times(motion.alpha) + motion.angular.cross(&inertia_times(motion.angular));
+                inertia_times(alpha) + angular.cross(&inertia_times(angular));
             internal[id].add_at(center, force, torque);
             internal[id].force -= external[id].force;
             internal[id].moment -= external[id].moment;
@@ -136,7 +173,8 @@ impl Data {
             internal[body.parent].force += wrench.force;
             internal[body.parent].moment += wrench.moment;
         }
-        internal
+        external[0] = Wrench::default();
+        (internal, external)
     }
 
     fn add_spatial_tendon_wrenches(
@@ -161,6 +199,13 @@ impl Data {
             let TendonPath::Spatial(authored) = &tendon.path else {
                 continue;
             };
+            if self
+                .sleep
+                .as_ref()
+                .is_some_and(|s| s.tendon_asleep(id) == Some(true))
+            {
+                continue;
+            }
             let state = &self.tendons[id];
             let acceleration = state.bias + super::super::dot(&state.moment, &self.qacc);
             let force = forces[id] + self.tendon_passive_force(model, id)

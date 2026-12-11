@@ -11,11 +11,16 @@ pub(crate) fn plane_mesh(
     margin: f64,
     mut emit: impl FnMut(Contact),
 ) {
+    // Model mesh coordinates are already rounded through MuJoCo's f32 storage.
     let normal = contact_rotation(plane).column(2).into_owned();
     let origin = plane.translation.vector;
     let center = mesh.translation.vector;
     let rotation = contact_rotation(mesh);
-    let local_normal = rotation.transpose() * normal;
+    let local_normal = Vec3::new(
+        rotation[(0, 0)] * normal.x + rotation[(1, 0)] * normal.y + rotation[(2, 0)] * normal.z,
+        rotation[(0, 1)] * normal.x + rotation[(1, 1)] * normal.y + rotation[(2, 1)] * normal.z,
+        rotation[(0, 2)] * normal.x + rotation[(1, 2)] * normal.y + rotation[(2, 2)] * normal.z,
+    );
     let Some(first) = vertices.first() else {
         return;
     };
@@ -23,9 +28,11 @@ pub(crate) fn plane_mesh(
         support.deepest(vertices, local_normal)
     } else {
         let mut deepest = 0;
-        let mut depth = local_normal.dot(first);
+        let mut depth =
+            local_normal.x * first.x + local_normal.y * first.y + local_normal.z * first.z;
         for (id, vertex) in vertices.iter().enumerate().skip(1) {
-            let projection = local_normal.dot(vertex);
+            let projection =
+                local_normal.x * vertex.x + local_normal.y * vertex.y + local_normal.z * vertex.z;
             if projection < depth {
                 depth = projection;
                 deepest = id;
@@ -53,7 +60,9 @@ pub(crate) fn plane_mesh(
     let mut best_dot = 1.;
     let mut face = None;
     for polygon in &frame.polygons {
-        let alignment = polygon.normal.dot(&local_normal);
+        let alignment = polygon.normal.x * local_normal.x
+            + polygon.normal.y * local_normal.y
+            + polygon.normal.z * local_normal.z;
         if alignment < best_dot
             && let Some(anchor) = polygon.vertices.iter().position(|&id| id == deepest)
         {

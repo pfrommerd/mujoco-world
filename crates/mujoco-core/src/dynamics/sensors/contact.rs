@@ -1,53 +1,18 @@
 //! Contact selection and reduction in the MuJoCo sensor format.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use super::{ContactLoad, Data, Model, Sensor, Vec3};
 use crate::{
     Shape,
-    sensor::{ContactField, Object, ObjectType, SensorKind},
+    sensor::{ContactField, Object, ObjectType},
 };
 
-pub(in crate::dynamics) fn mesh_filter_planes(model: &Model) -> BTreeMap<usize, Vec<(Vec3, f64)>> {
-    let meshes: BTreeSet<_> = model
-        .sensors
-        .iter()
-        .filter(|sensor| model.sensors_enabled || sensor.sampling.delay > 0.)
-        .filter_map(|sensor| {
-            let site = match sensor.kind {
-                SensorKind::Contact if sensor.object.kind == ObjectType::Site => sensor.object.id,
-                SensorKind::InsideSite if sensor.int_parameters[0] == 0 => sensor.reference?.id,
-                _ => return None,
-            };
-            match model.sites[site].shape {
-                Shape::Mesh(id) => Some(id),
-                _ => None,
-            }
-        })
-        .collect();
-    meshes
-        .into_iter()
-        .map(|id| {
-            let mesh = &model.meshes[id];
-            let planes = crate::mjcf::mesh_polygons(mesh)
-                .into_iter()
-                .map(|polygon| {
-                    let vertex = mesh.vertices[polygon.vertices[0]]
-                        .cast::<f32>()
-                        .cast::<f64>();
-                    (polygon.normal, polygon.normal.dot(&vertex))
-                })
-                .collect();
-            (id, planes)
-        })
-        .collect()
-}
-
 struct Match<'a> {
+    id: usize,
     record: &'a ContactLoad,
     flip: bool,
     force: Vec3,
     torque: Vec3,
+    velocity: (Vec3, Vec3),
 }
 
 #[derive(Default)]
@@ -111,8 +76,8 @@ impl Match<'_> {
             tangent: record.tangent * sign(self.flip),
             force: orient(self.force),
             torque: orient(self.torque),
-            linear: orient(project(record.velocity.0)),
-            angular: orient(project(record.velocity.1)),
+            linear: orient(project(self.velocity.0)),
+            angular: orient(project(self.velocity.1)),
         }
     }
 }
@@ -155,15 +120,43 @@ impl Data {
         let mut contacts: Vec<_> = self
             .contact_loads
             .iter()
-            .flatten()
-            .filter_map(|record| {
+            .enumerate()
+            .filter_map(|(id, record)| {
                 let flip = self.match_contact(model, record, sensor.object, sensor.reference)?;
                 let [force, torque] = record.local_load(&self.dual_force);
+                let velocity = if fields & ContactField::VELOCITY == 0 {
+                    (Vec3::zeros(), Vec3::zeros())
+                } else if record.sensor_uses_body_velocities {
+                    let [(a_angular, a_linear), (b_angular, b_linear)] = record
+                        .bodies
+                        .map(|body| self.cached_velocity_at(model, body, record.contact.point));
+                    (b_linear - a_linear, b_angular - a_angular)
+                } else {
+                    let snapshot = &record.snapshot;
+                    let geometry = snapshot.geometry(self, model);
+                    let mut columns = vec![(Vec3::zeros(), Vec3::zeros()); model.nv];
+                    self.contact_motion_columns(
+                        model,
+                        snapshot.contact,
+                        [&geometry.weights[0], &geometry.weights[1]],
+                        geometry.objects,
+                        geometry.rods,
+                        &mut columns,
+                    );
+                    columns.into_iter().zip(&self.qvel).fold(
+                        (Vec3::zeros(), Vec3::zeros()),
+                        |(linear, angular), ((v, w), &speed)| {
+                            (linear + speed * v, angular + speed * w)
+                        },
+                    )
+                };
                 Some(Match {
+                    id,
                     record,
                     flip,
                     force,
                     torque,
+                    velocity,
                 })
             })
             .collect();
@@ -183,7 +176,7 @@ impl Data {
                 2 => b.force.norm_squared().total_cmp(&a.force.norm_squared()),
                 _ => std::cmp::Ordering::Equal,
             };
-            criterion.then(a.record.order.cmp(&b.record.order))
+            criterion.then(a.id.cmp(&b.id))
         });
         if reduction == 3 {
             net_sample(&contacts).write(&mut output[..slot_width], fields, found);
@@ -229,15 +222,25 @@ impl Data {
         }
     }
 
-    pub(super) fn inside_site(&self, model: &Model, site: usize, point: Vec3) -> bool {
-        let local = self.site_poses[site]
-            .inverse_transform_point(&point.into())
-            .coords;
+    pub(crate) fn inside_site(&self, model: &Model, site: usize, point: Vec3) -> bool {
+        let pose = &self.site_poses[site];
         let site = &model.sites[site];
         let size = site.size;
+        let offset = point - pose.translation.vector;
+        if site.shape == Shape::Sphere {
+            // Sphere membership is independent of the site's orientation.
+            return offset.x * offset.x + offset.y * offset.y + offset.z * offset.z
+                < size.x * size.x;
+        }
+        let rotation = crate::collision::geometry_query::rotation_matrix(pose);
+        let local = rotation.transpose() * offset;
         match site.shape {
-            Shape::Sphere => local.norm_squared() < size.x.powi(2),
-            Shape::Ellipsoid => local.component_div(&size).norm_squared() < 1.,
+            Shape::Ellipsoid => {
+                local.x * local.x / (size.x * size.x)
+                    + local.y * local.y / (size.y * size.y)
+                    + local.z * local.z / (size.z * size.z)
+                    < 1.
+            }
             Shape::Capsule => {
                 let z = local.z - local.z.clamp(-size.y, size.y);
                 local.xy().norm_squared() + z * z < size.x.powi(2)
@@ -250,23 +253,22 @@ impl Data {
                 .all(|(x, extent)| x < extent),
             Shape::Plane => local.z < 0.,
             Shape::Mesh(id) => {
-                let canonical = model.mesh_frames[id]
-                    .pose
-                    .inverse_transform_point(&local.into());
+                let frame = &model.mesh_frames[id];
+                let rotation = crate::collision::geometry_query::rotation_matrix(&frame.pose);
+                let canonical = rotation.transpose() * (local - frame.pose.translation.vector);
                 canonical
-                    .coords
                     .abs()
                     .iter()
                     .zip(size.iter())
                     .all(|(x, extent)| x <= extent)
-                    && self.contact_mesh_planes.get(&id).is_some_and(|planes| {
-                        !planes.is_empty()
-                            && planes
-                                .iter()
-                                .all(|(normal, offset)| normal.dot(&canonical.coords) <= *offset)
+                    && !frame.polygons.is_empty()
+                    && frame.polygons.iter().all(|polygon| {
+                        let vertex = model.meshes[id].vertices[polygon.vertices[0]];
+                        polygon.normal.dot(&canonical) <= polygon.normal.dot(&vertex)
                     })
             }
             Shape::HeightField(_) => false,
+            Shape::Sphere => unreachable!("sphere membership handled in world coordinates"),
         }
     }
 }
@@ -424,6 +426,96 @@ mod tests {
         assert_eq!(values[1..4], [0.; 3]);
         assert!((values[4] - 0.05).abs() < 1e-12);
         assert_eq!(values[5..11], [0., 0., 1., 0., 1., 0.]);
+    }
+
+    #[test]
+    fn contact_sensor_clears_slots_as_contacts_disappear() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <worldbody>
+                <geom type="plane" size="0 0 .1"/>
+                <body pos="-.2 0 .09">
+                    <joint type="slide" axis="0 0 1"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+                <body pos=".2 0 .08">
+                    <joint type="slide" axis="0 0 1"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+            </worldbody>
+            <sensor>
+                <contact num="2" data="found dist"/>
+                <contact num="2" reduce="mindist" data="found dist"/>
+                <contact num="2" reduce="maxforce" data="found force"/>
+                <contact reduce="netforce" data="found normal"/>
+            </sensor>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let mut rust = Model::from_xml(xml, &assets).unwrap().make_data().unwrap();
+        let mut native = crate::backends::native::Model::from_xml(xml, &assets)
+            .unwrap()
+            .make_data()
+            .unwrap();
+
+        for (positions, count) in [
+            ([0., 0.], 2.),
+            ([0.2, 0.], 1.),
+            ([0.2, 0.2], 0.),
+            ([0., 0.], 2.),
+        ] {
+            rust.qpos_mut().copy_from_slice(&positions);
+            native.qpos_mut().copy_from_slice(&positions);
+            rust.forward().unwrap();
+            native.forward().unwrap();
+            for (actual, expected) in rust.sensordata().iter().zip(native.sensordata()) {
+                assert!(
+                    (actual - expected).abs() < 1e-8,
+                    "{positions:?}: {actual} vs {expected}"
+                );
+            }
+            let values = rust.sensordata();
+            for first in [0, 4, 8, 16] {
+                assert_eq!(values[first], count);
+            }
+            if count <= 1. {
+                assert_eq!(values[2..4], [0.; 2]);
+                assert_eq!(values[6..8], [0.; 2]);
+                assert_eq!(values[12..16], [0.; 4]);
+            }
+            if count == 0. {
+                assert_eq!(values, &[0.; 20]);
+            }
+        }
+    }
+
+    #[test]
+    fn contact_sensor_separates_surface_motion_from_body_motion() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option cone="elliptic" timestep=".001" tolerance="1e-13"/>
+            <worldbody>
+                <geom type="plane" name="belt" size="0 0 .1" surfacevel=".7 .2 0 0 0 .9"/>
+                <body pos=".2 .1 .096">
+                    <freejoint/>
+                    <geom name="ball" size=".1" mass="1"/>
+                </body>
+            </worldbody>
+            <contact><pair geom1="belt" geom2="ball" condim="6"/></contact>
+            <sensor>
+                <contact name="belt" geom1="belt" geom2="ball" data="found force torque linvel angvel"/>
+                <contact name="ball" geom1="ball" geom2="belt" data="found force torque linvel angvel"/>
+            </sensor>
+        </mujoco>"#;
+        let values = compare_contacts(xml, &[0.; 6], 4);
+        for sample in values.chunks_exact(13) {
+            assert_eq!(sample[0], 1.);
+            assert!(sample[2].abs() + sample[3].abs() > 0.);
+            assert_eq!(sample[7..13], [0.; 6]);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use nalgebra::{DMatrix, SMatrix, SVector};
 
-use super::{Constraint, ConstraintKind, Data, Model, dot, elliptic, factor, solve_factored};
+use super::{Constraint, ConstraintKind, Data, Model, elliptic};
 
 mod noslip;
 
@@ -33,14 +33,40 @@ impl Data {
                 self.dual_force.fill(0.);
             }
         }
-        for island in self.constraint_islands(model) {
+        for (index, island) in self.constraint_islands(model).into_iter().enumerate() {
             let physical_mass = bare_mass.unwrap_or(&self.mass);
             let trace = island
                 .dofs
                 .iter()
                 .map(|&i| physical_mass[(i, i)])
                 .sum::<f64>();
+            let stats = if index < 20 {
+                let nonzeros = if super::uses_dense_jacobian(model) {
+                    island.rows.len().pow(2)
+                } else {
+                    island
+                        .rows
+                        .iter()
+                        .map(|&i| {
+                            island
+                                .rows
+                                .iter()
+                                .filter(|&&j| matrix[(i, j)] != 0.)
+                                .count()
+                        })
+                        .sum()
+                };
+                self.solver_stats.push(crate::SolverStats {
+                    nonzeros,
+                    ..Default::default()
+                });
+                self.solver_stats.last_mut()
+            } else {
+                None
+            };
             sweep(
+                stats,
+                trace.max(1e-15),
                 &self.constraints,
                 &matrix,
                 &rhs,
@@ -52,9 +78,6 @@ impl Data {
         }
 
         if model.noslip_iterations > 0 {
-            for i in 0..count {
-                matrix[(i, i)] -= self.constraints[i].inverse_regularizer.recip();
-            }
             self.noslip_sweeps(model, bare_mass, &matrix, &rhs);
         }
         self.map_dual_force();
@@ -74,15 +97,47 @@ impl Data {
             // With discrete integration, the dual pass uses the backbone
             // Delassus operator even when the primal metric includes couplings.
             let dofs: Vec<_> = (0..self.qvel.len()).collect();
-            self.factor_cg_mass(&dofs, Some(bare_mass), false)?;
+            self.factor_cg_mass(&dofs, Some(bare_mass), true)?;
         } else {
             self.factor.copy_from(&self.mass);
-            factor(&mut self.factor)?;
+            self.inertia_factor
+                .factor_mass(&mut self.factor, &self.mass, false)?;
         }
-        let matrix = self.delassus();
+        let mut noslip_metric = self.mass.clone();
+        if let Some(bare_mass) = bare_mass {
+            noslip_metric.copy_from(bare_mass);
+            for dof in 0..self.qvel.len() {
+                noslip_metric[(dof, dof)] = self.discrete_qh_diagonal(dof);
+            }
+        }
+        let (matrix, _whitened, _factor) = self.noslip_delassus(model, &noslip_metric);
+        #[cfg(test)]
+        {
+            let count = matrix.nrows();
+            self.noslip_delassus_trace.clear();
+            self.noslip_whitened_trace = _whitened;
+            self.noslip_factor_trace = _factor;
+            for row in 0..count {
+                for column in 0..count {
+                    self.noslip_delassus_trace.push(matrix[(row, column)]);
+                }
+            }
+        }
         let rhs = self.dual_rhs(smooth);
-        self.noslip_sweeps(model, bare_mass, &matrix, &rhs);
+        #[cfg(test)]
+        self.noslip_rhs_trace.clone_from(&rhs);
+        // `noslip_delassus` returns J M^-1 J^T. The upstream residual path
+        // first forms AR = J M^-1 J^T + R, then subtracts R after its dot
+        // product. Retain that operation order in `noslip_sweeps`.
+        let mut regularized_matrix = matrix.clone();
+        for (index, constraint) in self.constraints.iter().enumerate() {
+            regularized_matrix[(index, index)] += constraint.regularizer;
+        }
+        self.noslip_sweeps(model, bare_mass, &regularized_matrix, &rhs);
         self.map_dual_force();
+        #[cfg(test)]
+        self.generalized_constraint_force_trace
+            .copy_from_slice(&self.candidate);
         if let Some(bare_mass) = bare_mass
             && self.has_discrete_cg_couplings(model)
         {
@@ -99,9 +154,10 @@ impl Data {
 
     pub(super) fn store_primal_forces(&mut self) {
         self.dual_force.resize(self.constraints.len(), 0.);
-        read_primal_forces(
+        read_primal_forces_sparse(
             &self.constraints,
             &self.rows,
+            &self.constraint_columns,
             &self.acceleration,
             &mut self.dual_force,
         );
@@ -111,7 +167,14 @@ impl Data {
         self.rows
             .chunks_exact(smooth.len())
             .zip(&self.constraints)
-            .map(|(row, constraint)| dot(row, smooth) - constraint.acceleration)
+            .enumerate()
+            .map(|(index, (row, constraint))| {
+                let product = self.constraint_columns.get(index).map_or_else(
+                    || super::mujoco_dot(row, smooth),
+                    |columns| super::mujoco_sparse_dot(columns.iter().copied(), row, smooth),
+                );
+                product - constraint.acceleration
+            })
             .collect()
     }
 
@@ -122,21 +185,76 @@ impl Data {
         // is the Delassus operator J M^-1 Jᵀ.
         let mut whitened = self.rows.clone();
         for row in whitened.chunks_exact_mut(n) {
-            for i in 0..n {
-                let correction = (0..i).map(|j| self.factor[(i, j)] * row[j]).sum::<f64>();
-                row[i] = (row[i] - correction) / self.factor[(i, i)];
-            }
+            self.inertia_factor.forward(&self.factor, row);
         }
         let mut matrix = DMatrix::zeros(count, count);
         for (i, row) in whitened.chunks_exact(n).enumerate() {
             for (j, column) in whitened[..i * n].chunks_exact(n).enumerate() {
-                let entry = dot(row, column);
+                let entry = super::mujoco_dot(row, column);
                 matrix[(i, j)] = entry;
                 matrix[(j, i)] = entry;
             }
-            matrix[(i, i)] = dot(row, row);
+            matrix[(i, i)] = super::mujoco_dot(row, row);
         }
         matrix
+    }
+
+    fn noslip_delassus(
+        &self,
+        model: &Model,
+        metric: &DMatrix<f64>,
+    ) -> (DMatrix<f64>, Vec<f64>, Vec<f64>) {
+        let nv = self.qvel.len();
+        let count = self.constraints.len();
+        if nv == 0 || count == 0 {
+            return (DMatrix::zeros(count, count), Vec::new(), Vec::new());
+        }
+
+        // MuJoCo forms efc_Y with mj_solveM2: first apply L^-T, then D^-1/2
+        // from its sparse LDL factor. Using the smooth solver's Cholesky
+        // whitening is algebraically equivalent, but changes the last bits
+        // that NoSlip's ill-conditioned contact QCQPs can amplify.
+        let (row_adr, row_columns, qld, inverse_diagonal) = super::reference_ldlt(metric, model);
+        let factor = qld.iter().copied().chain(inverse_diagonal).collect();
+        let mut whitened = self.rows.clone();
+        for row in whitened.chunks_exact_mut(nv) {
+            for i in (0..nv).rev() {
+                let value = row[i];
+                if value == 0. {
+                    continue;
+                }
+                let start = row_adr[i];
+                let end = row_adr[i + 1] - 1;
+                for address in start..end {
+                    row[row_columns[address]] -= qld[address] * value;
+                }
+            }
+            for i in 0..nv {
+                let diagonal = qld[row_adr[i + 1] - 1];
+                row[i] *= 1. / diagonal.sqrt();
+            }
+        }
+
+        // Match mju_sqrMatTD's reduction order: accumulate one mass-coordinate
+        // at a time into the lower triangle, then mirror it.
+        let mut matrix = DMatrix::zeros(count, count);
+        for k in 0..nv {
+            for row in 0..count {
+                let value = whitened[row * nv + k];
+                if value == 0. {
+                    continue;
+                }
+                for column in 0..=row {
+                    matrix[(row, column)] += value * whitened[column * nv + k];
+                }
+            }
+        }
+        for row in 0..count {
+            for column in 0..row {
+                matrix[(column, row)] = matrix[(row, column)];
+            }
+        }
+        (matrix, whitened, factor)
     }
 
     fn map_dual_force(&mut self) {
@@ -150,7 +268,7 @@ impl Data {
     }
 
     fn add_factored_dual_update(&mut self) {
-        solve_factored(&self.factor, &mut self.candidate);
+        self.inertia_factor.solve(&self.factor, &mut self.candidate);
         for (acceleration, &update) in self.acceleration.iter_mut().zip(&self.candidate) {
             *acceleration += update;
         }
@@ -168,13 +286,90 @@ pub(super) fn read_primal_forces(
         let rows = &jacobian[block.start * n..block.end * n];
         if block.len() == 1 {
             let constraint = constraints[block.start];
-            let residual = dot(rows, acceleration) - constraint.acceleration;
+            let residual = super::mujoco_dot(rows, acceleration) - constraint.acceleration;
             force[block.start] = -constraint.derivatives(residual).0;
         } else {
             let cone = elliptic::evaluate_block(&constraints[block.clone()], rows, acceleration);
             for (force, &gradient) in force[block].iter_mut().zip(cone.gradient.iter()) {
                 *force = -gradient;
             }
+        }
+    }
+}
+
+fn read_primal_forces_sparse(
+    constraints: &[Constraint],
+    jacobian: &[f64],
+    columns: &[Vec<usize>],
+    acceleration: &[f64],
+    force: &mut [f64],
+) {
+    let n = acceleration.len();
+    for block in blocks(constraints) {
+        if block.len() == 1 {
+            let constraint = constraints[block.start];
+            let row = &jacobian[block.start * n..(block.start + 1) * n];
+            let product = columns.get(block.start).map_or_else(
+                || super::mujoco_dot(row, acceleration),
+                |columns| super::mujoco_sparse_dot(columns.iter().copied(), row, acceleration),
+            );
+            let residual = product - constraint.acceleration;
+            force[block.start] = -constraint.derivatives(residual).0;
+        } else {
+            let residuals = constraints[block.clone()]
+                .iter()
+                .zip(jacobian[block.start * n..block.end * n].chunks_exact(n))
+                .enumerate()
+                .map(|(offset, (&constraint, row))| {
+                    let index = block.start + offset;
+                    let product = columns.get(index).map_or_else(
+                        || super::mujoco_dot(row, acceleration),
+                        |columns| {
+                            super::mujoco_sparse_dot(columns.iter().copied(), row, acceleration)
+                        },
+                    );
+                    product - constraint.acceleration
+                })
+                .collect::<Vec<_>>();
+            read_elliptic_primal_force(&constraints[block.clone()], &residuals, &mut force[block]);
+        }
+    }
+}
+
+fn read_elliptic_primal_force(constraints: &[Constraint], residual: &[f64], force: &mut [f64]) {
+    let ConstraintKind::EllipticContact { dimension, mu } = constraints[0].kind else {
+        unreachable!("elliptic force block starts with its normal row");
+    };
+    let normal_scaled = residual[0] * mu;
+    let mut tangent = [0.; 5];
+    let mut friction = [0.; 5];
+    for j in 1..dimension {
+        let ConstraintKind::EllipticFriction(coefficient) = constraints[j].kind else {
+            unreachable!("elliptic force block has a non-friction tangent row");
+        };
+        friction[j - 1] = coefficient;
+        tangent[j - 1] = residual[j] * coefficient;
+    }
+    let tangent = &tangent[..dimension - 1];
+    let tangent_norm = super::mujoco_dot(tangent, tangent).sqrt();
+    if normal_scaled >= mu * tangent_norm || (tangent_norm <= 0. && normal_scaled >= 0.) {
+        force[..dimension].fill(0.);
+    } else if mu * normal_scaled + tangent_norm <= 0. || (tangent_norm <= 0. && normal_scaled < 0.)
+    {
+        for (force, (&constraint, &residual)) in force[..dimension]
+            .iter_mut()
+            .zip(constraints.iter().zip(residual))
+        {
+            *force = -constraint.inverse_regularizer * residual;
+        }
+    } else {
+        let inverse_regularizer = constraints[0].inverse_regularizer;
+        let dm = inverse_regularizer / (mu * mu * (1. + mu * mu));
+        let normal_minus_tangent = normal_scaled - mu * tangent_norm;
+        force[0] = -dm * normal_minus_tangent * mu;
+        for j in 1..dimension {
+            let tangent_unit = tangent[j - 1] / tangent_norm;
+            force[j] = -force[0] * tangent_unit * friction[j - 1];
         }
     }
 }
@@ -190,14 +385,28 @@ fn blocks(constraints: &[Constraint]) -> impl Iterator<Item = std::ops::Range<us
 }
 
 fn product(matrix: &DMatrix<f64>, i: usize, force: &[f64]) -> f64 {
-    force
-        .iter()
-        .enumerate()
-        .map(|(j, &f)| matrix[(i, j)] * f)
-        .sum()
+    let mut lanes = [0.; 4];
+    let columns = matrix.ncols().min(force.len());
+    let mut column = 0;
+    while column + 4 <= columns {
+        for lane in 0..4 {
+            // Keep zero-valued entries in the reduction. MuJoCo's dense
+            // mju_dot assigns lanes by column index; compacting zeros changes
+            // the reduction order for sparse-looking rows in a dense matrix.
+            lanes[lane] += matrix[(i, column + lane)] * force[column + lane];
+        }
+        column += 4;
+    }
+    let mut result = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+    for column in column..columns {
+        result += matrix[(i, column)] * force[column];
+    }
+    result
 }
 
 fn sweep(
+    stats: Option<&mut crate::SolverStats>,
+    trace: f64,
     constraints: &[Constraint],
     matrix: &DMatrix<f64>,
     rhs: &[f64],
@@ -221,6 +430,7 @@ fn sweep(
         i += constraints[row].block_len();
     }
 
+    let mut stats = super::stats::DualStats::new(stats, constraints, &rows, force);
     let mut rng = 1_u64; // PCG32 state after the fixed seed is advanced once.
     let mut momentum_steps = 0_u32;
     let mut previous: Vec<_> = rows.iter().map(|&row| force[row]).collect();
@@ -313,6 +523,7 @@ fn sweep(
                 }
             }
         }
+        stats.record(constraints, &rows, force, improvement / trace);
         let correction: f64 = rows
             .iter()
             .zip(&extrapolated)
@@ -333,7 +544,9 @@ fn sweep(
 fn project_scalar(kind: ConstraintKind, force: f64) -> f64 {
     match kind {
         ConstraintKind::Equality => force,
-        ConstraintKind::FrictionLoss(limit) => force.clamp(-limit, limit),
+        ConstraintKind::FrictionLoss(limit) if force < -limit => -limit,
+        ConstraintKind::FrictionLoss(limit) if force > limit => limit,
+        ConstraintKind::FrictionLoss(_) => force,
         _ => force.max(0.),
     }
 }
@@ -346,13 +559,17 @@ fn friction_coefficient(constraint: &Constraint) -> f64 {
 }
 
 fn project_friction(force: &mut [f64], rows: &[Constraint], normal: f64, boundary: bool) {
-    let length_squared: f64 = force
-        .iter()
-        .zip(rows)
-        .map(|(&f, row)| (f / friction_coefficient(row)).powi(2))
-        .sum();
-    if boundary || length_squared > normal * normal {
-        let scale = normal / length_squared.max(1e-15).sqrt();
+    // Match MuJoCo's projectEllipsoid accumulation and scale order. Squaring
+    // the force and friction separately can round differently from (f / mu)^2
+    // near a friction boundary, where the NoSlip pass is sensitive to ulps.
+    let mut length_squared = 0.;
+    for (&friction, row) in force.iter().zip(rows) {
+        let coefficient = friction_coefficient(row);
+        length_squared += friction * friction / (coefficient * coefficient);
+    }
+    let normal_squared = normal * normal;
+    if boundary || length_squared > normal_squared {
+        let scale = (normal_squared / length_squared.max(1e-15)).sqrt();
         force.iter_mut().for_each(|f| *f *= scale);
     }
 }
@@ -443,5 +660,25 @@ fn solve_friction(
     force[1..].copy_from_slice(&solution.component_mul(&mu).as_slice()[..n]);
     if multiplier != 0. {
         project_friction(&mut force[1..], friction_rows, normal, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nalgebra::DMatrix;
+
+    use super::product;
+
+    #[test]
+    fn dense_noslip_product_preserves_zero_positions_in_four_lane_reduction() {
+        let row = [
+            0., 2., 0., -3., 5., 0., 7., 11., 0., 13., 17., 0., -19., 23., 0., 29., 31.,
+        ];
+        let force = [
+            3., -2., 7., 5., -11., 13., 17., -19., 23., 29., -31., 37., 41., -43., 47., 53., -59.,
+        ];
+        let matrix = DMatrix::from_row_slice(1, row.len(), &row);
+        let expected = super::super::mujoco_dot(&row, &force);
+        assert_eq!(product(&matrix, 0, &force), expected);
     }
 }

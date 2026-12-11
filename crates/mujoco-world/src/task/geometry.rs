@@ -215,7 +215,7 @@ pub(crate) fn surface(model: &impl ModelView, geom: usize) -> Result<Vec<Vec3>, 
     let kind = model.geom_type(geom);
     let mut points = Vec::new();
     match kind {
-        GeomType::Mesh => return Ok(model.geom_mesh_vertices(geom)),
+        GeomType::Mesh | GeomType::Sdf => return Ok(model.geom_mesh_vertices(geom)),
         GeomType::Box => {
             for axis in 0..3 {
                 let others: Vec<usize> = (0..3).filter(|&i| i != axis).collect();

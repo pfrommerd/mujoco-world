@@ -281,20 +281,23 @@ pub(crate) fn read_binary<R: Read + Seek>(
     let model = read_named(entry, archive, root)?
         .ok_or_else(|| format!("{entry}: missing binary model {root:?}"))?;
     let keys = file_names(entry, archive)?;
-    let model = match crate::mjb_bundle::embed_textures_from(&model, |path| {
-        let key = crate::mjb_bundle::resolve_asset_path(
+    let model = match crate::mjb_bundle::embed_available_textures_from(&model, |path| {
+        let Some(key) = crate::mjb_bundle::find_asset_path(
             root,
             path,
             |key| keys.contains(key) || supplied.contains_key(key),
             keys.iter()
                 .chain(supplied.keys().filter(|key| !keys.contains(*key)))
                 .map(String::as_str),
-        )?;
+        )? else {
+            return Ok(None);
+        };
         if !keys.contains(&key) {
-            return Ok(Cow::Borrowed(&supplied[&key]));
+            return Ok(Some(Cow::Borrowed(&supplied[&key])));
         }
         read_named(entry, archive, &key)?
             .map(Cow::Owned)
+            .map(Some)
             .ok_or_else(|| format!("{entry}: missing bundled texture {key:?}"))
     })? {
         Cow::Borrowed(_) => model,

@@ -46,14 +46,20 @@ fn first_dynamic_body(model: &Model, mut bodies: impl Iterator<Item = usize>) ->
         .unwrap_or(first)
 }
 
+#[derive(Clone)]
 pub(in crate::dynamics) struct ContactLoad {
+    pub(in crate::dynamics) snapshot: crate::dynamics::ContactSnapshot,
     pub(super) contact: Contact,
-    pub(super) bodies: [usize; 2],
+    pub(in crate::dynamics) bodies: [usize; 2],
     pub(super) geoms: [Option<usize>; 2],
     pub(super) canonical_flip: bool,
-    pub(super) order: [usize; 4],
+    sides: [crate::ContactSide; 2],
+    parameters: crate::mjcf::ContactParameters,
+    friction_reference: [f64; 2],
+    surface_velocity: [f64; 3],
+    pub(in crate::dynamics) excluded: bool,
     pub(super) tangent: Vec3,
-    pub(super) velocity: (Vec3, Vec3),
+    pub(in crate::dynamics) sensor_uses_body_velocities: bool,
     first_row: usize,
     rows: usize,
     adhesion: f64,
@@ -66,20 +72,56 @@ pub(in crate::dynamics) struct ContactFriction {
     pub pyramid: bool,
 }
 
-pub(in crate::dynamics) fn contact_tangent(normal: Vec3, hint: Option<Vec3>) -> Vec3 {
-    let basis = if normal.y.abs() < 0.5 {
-        Vec3::y()
+pub(in crate::dynamics) fn contact_tangents(
+    mut normal: Vec3,
+    hint: Option<Vec3>,
+    normal_is_frame_normalized: bool,
+) -> (Vec3, Vec3) {
+    // Port the tangent and bitangent construction from mju_makeFrame,
+    // preserving its scalar operation order and reciprocal-then-scale
+    // normalization. The caller retains the original contact normal for its
+    // normal constraint row.
+    if !normal_is_frame_normalized {
+        let normal_norm =
+            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if normal_norm < 0.5 {
+            return (Vec3::y(), Vec3::z());
+        }
+        let normal_inverse = 1. / normal_norm;
+        for component in 0..3 {
+            normal[component] *= normal_inverse;
+        }
+    }
+    let mut tangent = hint
+        .filter(|vector| {
+            vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2] >= 0.25
+        })
+        .unwrap_or_else(|| {
+            if normal.y.abs() < 0.5 {
+                Vec3::y()
+            } else {
+                Vec3::z()
+            }
+        });
+    let projection = normal[0] * tangent[0] + normal[1] * tangent[1] + normal[2] * tangent[2];
+    for component in 0..3 {
+        tangent[component] -= projection * normal[component];
+    }
+    let norm = (tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2]).sqrt();
+    if norm < 1e-15 {
+        tangent = Vec3::x();
     } else {
-        Vec3::z()
-    };
-    let project = |direction: Vec3| direction - normal.dot(&direction) * normal;
-    project(
-        hint.filter(|vector| vector.norm_squared() >= 0.25)
-            .unwrap_or(basis),
-    )
-    .try_normalize(1e-15)
-    // Match mju_normalize3 when the tangent hint projects to zero.
-    .unwrap_or_else(Vec3::x)
+        let inverse = 1. / norm;
+        for component in 0..3 {
+            tangent[component] *= inverse;
+        }
+    }
+    let bitangent = Vec3::new(
+        normal[1] * tangent[2] - normal[2] * tangent[1],
+        normal[2] * tangent[0] - normal[0] * tangent[2],
+        normal[0] * tangent[1] - normal[1] * tangent[0],
+    );
+    (tangent, bitangent)
 }
 
 impl ContactLoad {
@@ -96,7 +138,9 @@ impl ContactLoad {
     }
 
     pub(super) fn local_load(&self, solved: &[f64]) -> [Vec3; 2] {
-        let rows = &solved[self.first_row..self.first_row + self.rows];
+        let Some(rows) = solved.get(self.first_row..self.first_row + self.rows) else {
+            return [Vec3::zeros(); 2];
+        };
         let mut force = Vec3::new(self.normal_force(rows), 0., 0.);
         let mut torque = Vec3::zeros();
         if let Some(frame) = self.friction {
@@ -137,80 +181,171 @@ impl ContactLoad {
 }
 
 impl Data {
+    pub(in crate::dynamics) fn clear_contact_constraint_rows(&mut self) {
+        self.truncate_contact_constraint_rows(0);
+    }
+
+    pub(in crate::dynamics) fn truncate_contact_constraint_rows(&mut self, rows: usize) {
+        for record in &mut self.contact_loads {
+            if record.first_row + record.rows > rows {
+                record.first_row = 0;
+                record.rows = 0;
+                record.friction = None;
+            }
+        }
+    }
+
     pub(in crate::dynamics) fn begin_contact_load(
         &mut self,
         model: &Model,
-        contact: Contact,
-        objects: [ContactObject<'_>; 2],
+        input: &crate::dynamics::ContactInput<'_>,
         tangent: Vec3,
-    ) -> Option<usize> {
+    ) -> usize {
         use ContactObject::*;
-        let contacts = self.contact_loads.as_mut()?;
+        let contact = input.contact;
+        let objects = input.objects;
+        let contacts = &mut self.contact_loads;
         let geoms = objects.map(|object| match object {
             Geom(id) => Some(id),
             _ => None,
         });
-        let canonical_flip = match geoms {
-            [Some(a), Some(b)] => {
-                model.geoms[a].shape.mujoco_type() > model.geoms[b].shape.mujoco_type()
-            }
-            _ => false,
+        let canonical_flip = input.custom_excluded.is_none()
+            && match geoms {
+                [Some(a), Some(b)] => model.geoms[a].mujoco_type() > model.geoms[b].mujoco_type(),
+                _ => false,
+            };
+        let flex_id = |flex: &EdgeFlex| {
+            model
+                .flexes
+                .partition_point(|f| f.info.vertices.start < flex.info.vertices.start)
         };
-        let order = match objects {
-            [Geom(a), Geom(b)] if canonical_flip => [0, b, a, 0],
-            [Geom(a), Geom(b)] => [0, a, b, 0],
-            [Geom(g), FlexVertex(f, v)] | [FlexVertex(f, v), Geom(g)] => {
-                [1, g, f.info.vertices.start, v]
-            }
-            [Geom(g), FlexElement(f, e)] | [FlexElement(f, e), Geom(g)] => {
-                [2, g, e, f.info.vertices.start]
-            }
-            [FlexElement(f, a), FlexElement(_, b)] => [3, a, b, f.info.vertices.start],
-            _ => [3, 0, 0, 0],
+        let mut sides = objects.map(|object| match object {
+            Geom(id) => crate::ContactSide::Geom(id),
+            FlexVertex(f, vertex) => crate::ContactSide::FlexVertex {
+                flex: flex_id(f),
+                vertex,
+            },
+            FlexElement(f, element) => crate::ContactSide::FlexElement {
+                flex: flex_id(f),
+                element,
+            },
+        });
+        let snapshot = crate::dynamics::ContactSnapshot {
+            custom_excluded: input.custom_excluded,
+            contact,
+            speculative: input.speculative,
+            sides,
+            parameters: input.parameters,
+            tangent_hint: input.tangent_hint,
+            surface_velocity: input.surface_velocity,
+            friction_reference: input.friction_reference,
+            self_collision: input.self_collision,
+            passive_flex: input.passive_flex,
+            rods: input.rods.map(|rod| rod.map(|rod| (rod.element, rod.vertex))),
         };
+        let (linear, angular) = input.surface_velocity;
+        let mut surface_velocity = [
+            linear.dot(&tangent),
+            linear.dot(&contact.normal.cross(&tangent)),
+            angular.dot(&contact.normal),
+        ];
+        if canonical_flip {
+            sides.swap(0, 1);
+            surface_velocity[0] = -surface_velocity[0];
+        }
+        let mut parameters = input.parameters;
+        let in_gap = !input.speculative && contact.distance >= parameters.softness.margin;
+        if in_gap && parameters.adhesion != 0. {
+            parameters.dimension = 1;
+        }
         let index = contacts.len();
         contacts.push(ContactLoad {
+            snapshot,
+            sides,
+            parameters,
+            surface_velocity,
+            friction_reference: input.friction_reference,
+            excluded: input
+                .custom_excluded
+                .unwrap_or(in_gap && parameters.adhesion == 0.),
             contact,
             bodies: objects.map(|object| object.body(model)),
             geoms,
             canonical_flip,
-            order,
             tangent,
-            velocity: (Vec3::zeros(), Vec3::zeros()),
+            sensor_uses_body_velocities: objects.iter().all(|object| match object {
+                Geom(_) => true,
+                FlexVertex(flex, _) => flex.grid.is_none(),
+                FlexElement(..) => false,
+            }),
             first_row: 0,
             rows: 0,
             adhesion: 0.,
             friction: None,
         });
-        Some(index)
-    }
-
-    pub(in crate::dynamics) fn record_contact_velocity(&mut self, index: Option<usize>) {
-        if let Some(index) = index
-            && self.contact_fields & crate::sensor::ContactField::VELOCITY != 0
-        {
-            let mut velocity = (Vec3::zeros(), Vec3::zeros());
-            for (&speed, (linear, angular)) in self.qvel.iter().zip(&self.field) {
-                velocity.0 += speed * linear;
-                velocity.1 += speed * angular;
-            }
-            self.contact_loads.as_mut().unwrap()[index].velocity = velocity;
-        }
+        index
     }
 
     pub(in crate::dynamics) fn finish_contact_load(
         &mut self,
-        index: Option<usize>,
+        index: usize,
         first_row: usize,
         adhesion: f64,
         friction: Option<ContactFriction>,
     ) {
-        if let Some(index) = index {
-            let record = &mut self.contact_loads.as_mut().unwrap()[index];
-            record.first_row = first_row;
-            record.rows = self.constraints.len() - first_row;
-            record.adhesion = adhesion;
-            record.friction = friction;
+        let record = &mut self.contact_loads[index];
+        record.first_row = first_row;
+        record.rows = self.constraints.len() - first_row;
+        record.adhesion = adhesion;
+        record.friction = friction;
+        use crate::ConstraintSource::*;
+        let source = match friction {
+            Some(f) if f.pyramid => PyramidalContact(index),
+            Some(_) => EllipticContact(index),
+            None => FrictionlessContact(index),
+        };
+        self.mark_rows(first_row, source);
+    }
+
+    pub(super) fn sample_touch_grid(
+        &self,
+        model: &Model,
+        site_id: usize,
+        grid: &crate::mjcf::touch_grid::TouchGrid,
+        output: &mut [f64],
+    ) {
+        output.fill(0.);
+        let pose = &self.site_poses[site_id];
+        let weld = model.bodies[model.sites[site_id].body].weld;
+        let frame = grid.size[0] * grid.size[1];
+        for record in &self.contact_loads {
+            if record.rows == 0 || record.geoms.iter().any(Option::is_none) {
+                continue;
+            }
+            let [first, second] = record.bodies.map(|body| model.bodies[body].weld);
+            let sign = if first == weld {
+                -1.
+            } else if second == weld {
+                1.
+            } else {
+                continue;
+            };
+            let offset = pose
+                .rotation
+                .inverse_transform_vector(&(record.contact.point - pose.translation.vector));
+            let Some(pixel) = grid.pixel(offset.into()) else {
+                continue;
+            };
+            let [force, torque] = record.local_load(&self.dual_force).map(|v| {
+                let world = record.contact.normal * v.x
+                    + record.tangent * v.y
+                    + record.contact.normal.cross(&record.tangent) * v.z;
+                pose.rotation.inverse_transform_vector(&world)
+            });
+            let values = [force.z, force.x, force.y, torque.z, torque.x, torque.y];
+            for channel in 0..grid.channels {
+                output[channel * frame + pixel] += sign * values[channel];
+            }
         }
     }
 
@@ -218,7 +353,7 @@ impl Data {
         let site = &model.sites[site_id];
         let pose = &self.site_poses[site_id];
         let mut force = 0.;
-        for record in self.contact_loads.iter().flatten() {
+        for record in &self.contact_loads {
             let [first, second] = record.bodies;
             if site.body != first && site.body != second {
                 continue;
@@ -336,9 +471,8 @@ mod tests {
         .unwrap();
         for (path, model) in [("XML", &rust), ("MJB", &imported)] {
             let mut data = super::Data::new(model);
-            data.contact_loads = Some(Vec::new());
             data.forward(model).unwrap();
-            let contacts = data.contact_loads.unwrap();
+            let contacts = data.contact_loads;
             assert_eq!(contacts.len(), expected.len());
             for (id, (actual, expected)) in contacts.iter().zip(&expected).enumerate() {
                 assert!(
@@ -552,5 +686,90 @@ mod tests {
             <sensor><touch site="zone"/><touch site="ground"/></sensor>
         </mujoco>"#;
         assert_eq!(compare_touch(xml, &[0.], 4), [0., 0.]);
+    }
+}
+
+impl Data {
+    // Tasks consume the same ordered rigid contacts as mjData.contact.
+    // The exclusion flag can change when constraints are assembled.
+    pub(crate) fn contact_records(&self) -> Vec<crate::view::ContactRecord> {
+        self.contact_loads
+            .iter()
+            .filter_map(|load| {
+                let [Some(a), Some(b)] = load.geoms else {
+                    return None;
+                };
+                Some(crate::view::ContactRecord {
+                    geoms: if load.canonical_flip { [b, a] } else { [a, b] },
+                    dist: load.contact.distance,
+                    exclude: load.excluded,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn ncon(&self) -> usize {
+        self.contact_loads.len()
+    }
+
+    pub(crate) fn contact(&self, id: usize) -> Option<crate::ContactInfo> {
+        let record = self.contact_loads.get(id)?;
+        let mut geoms = record.geoms;
+        let mut normal = record.contact.normal;
+        if record.canonical_flip {
+            geoms.swap(0, 1);
+            normal = -normal;
+        }
+        Some(crate::ContactInfo {
+            geoms,
+            distance: record.contact.distance,
+            position: record.contact.point.into(),
+            frame: [
+                normal.into(),
+                record.tangent.into(),
+                normal.cross(&record.tangent).into(),
+            ],
+        })
+    }
+
+    pub(crate) fn contact_spec(&self, id: usize) -> Option<crate::ContactSpec> {
+        let load = self.contact_loads.get(id)?;
+        let geometry = self.contact(id)?;
+        let p = load.parameters;
+        Some(crate::ContactSpec {
+            sides: load.sides,
+            position: geometry.position,
+            frame: geometry.frame,
+            distance: geometry.distance,
+            include_margin: p.softness.margin,
+            dimension: p.dimension as usize,
+            friction: p.friction,
+            solref: p.softness.reference,
+            solreffriction: load.friction_reference,
+            solimp: p.softness.impedance,
+            adhesion: p.adhesion,
+            surface_velocity: load.surface_velocity,
+            excluded: load.excluded,
+        })
+    }
+
+    pub(crate) fn contact_row_range(&self, id: usize) -> Option<std::ops::Range<usize>> {
+        let load = self.contact_loads.get(id)?;
+        let end = load.first_row + load.rows;
+        (!load.excluded && load.rows != 0 && end <= self.constraints.len())
+            .then_some(load.first_row..end)
+    }
+
+    pub(crate) fn contact_force(&self, id: usize) -> [f64; 6] {
+        if self.contact_row_range(id).is_none() {
+            return [0.; 6];
+        }
+        let record = &self.contact_loads[id];
+        let [mut force, mut torque] = record.local_load(&self.dual_force);
+        if record.canonical_flip {
+            force.y = -force.y;
+            torque.y = -torque.y;
+        }
+        [force.x, force.y, force.z, torque.x, torque.y, torque.z]
     }
 }

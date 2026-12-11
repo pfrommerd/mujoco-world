@@ -113,7 +113,7 @@ impl Compiler<'_> {
         &'a self,
         body: &'a Element,
         children: &[FramedChild<'_>],
-    ) -> Option<&'a RangeInclusive<u32>> {
+    ) -> Option<&'a RangeInclusive<i32>> {
         if body.tag == "worldbody" {
             return None;
         }
@@ -131,13 +131,13 @@ impl Compiler<'_> {
     pub(super) fn geom_usage(
         &self,
         node: &Element,
-        groups: Option<&RangeInclusive<u32>>,
+        groups: Option<&RangeInclusive<i32>>,
     ) -> Result<GeomUsage, String> {
         let Some(pruning) = &self.visual_pruning else {
             return Ok(GeomUsage::Keep);
         };
-        if node.integer("contype", 1)? != 0
-            || node.integer("conaffinity", 1)? != 0
+        if node.collision_mask("contype")? != 0
+            || node.collision_mask("conaffinity")? != 0
             || node.attr("fluidshape") == Some("ellipsoid")
             || node
                 .attr("name")
@@ -146,7 +146,7 @@ impl Compiler<'_> {
             return Ok(GeomUsage::Keep);
         }
         if let Some(groups) = groups
-            && groups.contains(&node.integer("group", 0)?)
+            && groups.contains(&node.parse_integer("group", 0_i32)?)
             && node.attr("type") != Some("plane")
         {
             let has_mass = if node.attr("mass").is_some() {

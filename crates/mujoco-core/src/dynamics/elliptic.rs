@@ -9,6 +9,7 @@ pub(super) struct ConeEvaluation {
     pub cost: f64,
     pub gradient: ConeVector,
     pub hessian: ConeMatrix,
+    pub state: crate::ConstraintState,
 }
 
 /// Evaluate the convex contact potential in residual coordinates. The normal
@@ -18,54 +19,93 @@ pub(super) fn evaluate(mut rows: impl Iterator<Item = (Constraint, f64)>) -> Con
     let ConstraintKind::EllipticContact { mu, .. } = normal.kind else {
         unreachable!("elliptic contact block must start with its normal");
     };
-    let mut tangent = ConeVector::zeros();
+    let mut dual = ConeVector::zeros();
     let mut friction = ConeVector::zeros();
     let mut gradient = ConeVector::zeros();
     let mut hessian = ConeMatrix::zeros();
+    let mut dimension = 1;
     let mut quadratic = 0.5 * normal.inverse_regularizer * n * n;
     gradient[0] = normal.inverse_regularizer * n;
     hessian[(0, 0)] = normal.inverse_regularizer;
+    dual[0] = n * mu;
     for (i, (row, residual)) in rows.enumerate() {
         let ConstraintKind::EllipticFriction(coefficient) = row.kind else {
             unreachable!("elliptic contact block has a non-friction row");
         };
         let i = i + 1;
-        tangent[i] = coefficient * residual;
+        dimension += 1;
+        dual[i] = residual * coefficient;
         friction[i] = coefficient;
         gradient[i] = row.inverse_regularizer * residual;
         hessian[(i, i)] = row.inverse_regularizer;
         quadratic += 0.5 * gradient[i] * residual;
     }
-    let length = tangent.norm();
-    if n >= length {
+    let normal_dual = dual[0];
+    let tangent_norm = super::mujoco_dot(
+        &dual.as_slice()[1..dimension],
+        &dual.as_slice()[1..dimension],
+    )
+    .sqrt();
+    if normal_dual >= mu * tangent_norm || (tangent_norm <= 0. && normal_dual >= 0.) {
         return ConeEvaluation {
             cost: 0.,
             gradient: ConeVector::zeros(),
             hessian: ConeMatrix::zeros(),
+            state: crate::ConstraintState::Satisfied,
         };
     }
-    if mu * mu * n + length <= 0. || length == 0. {
+    if mu * normal_dual + tangent_norm <= 0. || (tangent_norm <= 0. && normal_dual < 0.) {
         return ConeEvaluation {
             cost: quadratic,
             gradient,
             hessian,
+            state: crate::ConstraintState::Quadratic,
         };
     }
 
-    // Between the cone and its polar, the potential is quadratic in the
-    // distance n-|t|. The norm's curvature couples the friction dimensions.
-    let gap = n - length;
-    let weight = normal.inverse_regularizer / (1. + mu * mu);
-    let tangent_gradient = tangent.component_mul(&friction) / length;
-    let mut gap_gradient = -tangent_gradient;
-    gap_gradient[0] = 1.;
-    let tangent_curvature = ConeMatrix::from_diagonal(&friction.component_mul(&friction))
-        - tangent_gradient * tangent_gradient.transpose();
+    // Match MuJoCo 4.0.1's mj_constraintUpdate_impl dual-cone force and local
+    // Hessian arithmetic, including its normalized tangent vector and order.
+    let diagonal_scale = normal.inverse_regularizer / (mu * mu * (1. + mu * mu));
+    let normal_minus_tangent = normal_dual - mu * tangent_norm;
+    let normal_gradient = diagonal_scale * normal_minus_tangent * mu;
+    gradient[0] = normal_gradient;
+    let mut unit_tangent = ConeVector::zeros();
+    for i in 1..dimension {
+        unit_tangent[i] = dual[i] / tangent_norm;
+        gradient[i] = -normal_gradient * unit_tangent[i] * friction[i];
+    }
+    let cost = 0.5 * diagonal_scale * normal_minus_tangent * normal_minus_tangent;
+
+    hessian[(0, 0)] = 1.;
+    for j in 1..dimension {
+        hessian[(0, j)] = -mu * unit_tangent[j];
+    }
+    let mut scale = mu * (normal_dual / tangent_norm);
+    for k in 1..dimension {
+        for j in k..dimension {
+            hessian[(k, j)] = scale * unit_tangent[j] * unit_tangent[k];
+        }
+    }
+    scale = mu * mu - scale;
+    for j in 1..dimension {
+        hessian[(j, j)] += scale;
+    }
+    for k in 0..dimension {
+        scale = diagonal_scale * if k == 0 { mu } else { friction[k] };
+        for j in k..dimension {
+            hessian[(k, j)] *= scale * if j == 0 { mu } else { friction[j] };
+        }
+    }
+    for k in 0..dimension {
+        for j in k + 1..dimension {
+            hessian[(j, k)] = hessian[(k, j)];
+        }
+    }
     ConeEvaluation {
-        cost: 0.5 * weight * gap * gap,
-        gradient: (weight * gap) * gap_gradient,
-        hessian: weight
-            * (gap_gradient * gap_gradient.transpose() - (gap / length) * tangent_curvature),
+        cost,
+        gradient,
+        hessian,
+        state: crate::ConstraintState::Cone,
     }
 }
 

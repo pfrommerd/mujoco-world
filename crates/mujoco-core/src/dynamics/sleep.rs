@@ -1,9 +1,9 @@
 use std::ops::Range;
 
-use super::{Data, Integrator, Model};
+use super::{Data, Integrator, Model, Pose};
 use crate::{
     SensorStage,
-    mjcf::{EqualityKind, SleepPolicy},
+    mjcf::{EqualityKind, EqualityTargets, SleepPolicy, Transmission},
     simulation::EvaluationCallbacks,
 };
 
@@ -16,31 +16,33 @@ enum State {
     Asleep(usize),
 }
 
+#[derive(Clone)]
 struct Tree {
     policy: SleepPolicy,
     state: State,
     dofs: Range<usize>,
-    positions: Range<usize>,
     bodies: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Sleep {
     trees: Vec<Tree>,
     dof_tree: Vec<usize>,
-    snapshot: Vec<f64>,
+    sleeping_poses: Vec<Pose>,
     smooth_acceleration: Vec<f64>,
     asleep: usize,
-    actuator_trees: Vec<Vec<usize>>,
-    tendon_trees: Vec<Vec<usize>>,
+    // None means always evaluated. Some(empty) means a two-site actuator
+    // has only static targets and is skipped while sleep filtering is active.
+    actuator_trees: Vec<Option<Vec<usize>>>,
+    tendon_trees: Vec<(usize, Vec<usize>)>,
     flex_trees: Vec<Vec<usize>>,
     nonmetric_flex_tree: Vec<bool>,
-    pub(super) flex_contact_woke: bool,
     pub(super) passive_contact_roots: Vec<Vec<usize>>,
 }
 
 impl Sleep {
     pub(super) fn new(model: &Model, roots: &[usize]) -> Option<Self> {
-        if !model.sleep || roots.is_empty() {
+        if !model.sleep {
             return None;
         }
         let mut trees = Vec::<Tree>::new();
@@ -51,21 +53,18 @@ impl Sleep {
                 continue;
             };
             let dofs = first.dof..last.dofs().end;
-            let positions = first.qpos..last.qpos + last.kind.widths().0;
             let root = roots[first.dof];
             let tree = if root == first.dof {
                 trees.push(Tree {
                     policy: body.sleep,
                     state: State::Awake(0),
                     dofs: dofs.clone(),
-                    positions,
                     bodies: Vec::new(),
                 });
                 trees.len() - 1
             } else {
                 let tree = dof_tree[root];
                 trees[tree].dofs.end = dofs.end;
-                trees[tree].positions.end = positions.end;
                 tree
             };
             dof_tree[dofs].fill(tree);
@@ -86,17 +85,38 @@ impl Sleep {
             targets.dedup();
             targets
         };
-        let tendon_trees = tendon_dofs.iter().map(|dofs| unique_trees(dofs)).collect();
+        let tendon_trees: Vec<_> = model
+            .tendons
+            .iter()
+            .zip(&tendon_dofs)
+            .map(|(tendon, dofs)| match tendon.compiled_trees {
+                Some((count, ids)) if count <= 2 => {
+                    (count, ids.into_iter().take(count).map(|id| id as usize).collect())
+                }
+                Some((count, _)) => (count, unique_trees(&tendon.columns(model))),
+                None => {
+                    let trees = unique_trees(dofs);
+                    (trees.len(), trees)
+                }
+            })
+            .collect();
         let actuator_trees = model
             .actuators
             .iter()
             .map(|actuator| {
-                let (dofs, mocap) =
-                    model.actuator_sleep_targets(actuator.transmission, &tendon_dofs);
-                if mocap {
-                    return Vec::new();
+                if let crate::ActuatorTransmission::Tendon(id) = actuator.transmission {
+                    let (count, trees) = &tendon_trees[id];
+                    return (1..=2).contains(count).then(|| trees.clone());
                 }
-                unique_trees(&dofs)
+                let (dofs, mocap) =
+                    model.actuator_sleep_targets(actuator.transmission, |id| tendon_dofs[id].clone());
+                let trees = unique_trees(&dofs);
+                let two_site = matches!(
+                    actuator.transmission,
+                    crate::ActuatorTransmission::SliderCrank { .. }
+                        | crate::ActuatorTransmission::SiteOrientation { .. }
+                );
+                (!mocap && (two_site || !trees.is_empty())).then_some(trees)
             })
             .collect();
         let flex_trees: Vec<_> = model
@@ -124,14 +144,13 @@ impl Sleep {
         Some(Self {
             trees,
             dof_tree,
-            snapshot: model.qpos0.clone(),
+            sleeping_poses: vec![Pose::identity(); model.bodies.len()],
             smooth_acceleration: vec![0.; model.nv],
             asleep: 0,
             actuator_trees,
             tendon_trees,
             flex_trees,
             nonmetric_flex_tree,
-            flex_contact_woke: false,
             passive_contact_roots: Vec::new(),
         })
     }
@@ -158,9 +177,9 @@ impl Sleep {
             .map(|&dof| self.dof_tree[dof])
     }
 
-    fn wake_contact_pair(&mut self, model: &Model, bodies: [usize; 2]) -> bool {
+    fn wake_contact_pair(&mut self, model: &Model, bodies: [usize; 2], before: &[State]) -> bool {
         let trees = bodies.map(|body| self.body_tree(model, body));
-        let states = trees.map(|tree| tree.map(|tree| self.trees[tree].state));
+        let states = trees.map(|tree| tree.map(|tree| before[tree]));
         for (index, state) in states.into_iter().enumerate() {
             if !matches!(state, Some(State::Asleep(_))) {
                 continue;
@@ -190,9 +209,9 @@ impl Sleep {
     }
 
     pub(super) fn tendon_asleep(&self, id: usize) -> Option<bool> {
-        let trees = &self.tendon_trees[id];
-        (!trees.is_empty()).then(|| {
-            trees.len() <= 2
+        let (count, trees) = &self.tendon_trees[id];
+        (*count != 0).then(|| {
+            *count <= 2
                 && trees
                     .iter()
                     .all(|&tree| matches!(self.trees[tree].state, State::Asleep(_)))
@@ -275,39 +294,61 @@ impl Data {
         flex: usize,
         body: usize,
     ) -> bool {
-        self.sleep.as_ref().is_none_or(|sleep| {
-            !sleep.has_sleepers()
-                || sleep.awake_flex_roots(flex).next().is_some()
-                || (!model.bodies[body].ancestors.is_empty() && !sleep.body_asleep(model, body))
-        })
+        self.flex_has_awake_dofs(model, flex)
+            || (!model.bodies[body].ancestors.is_empty()
+                && self
+                    .sleep
+                    .as_ref()
+                    .is_none_or(|sleep| !sleep.body_asleep(model, body)))
     }
 
-    pub(super) fn flexes_can_collide(&self, flexes: [usize; 2]) -> bool {
-        self.sleep.as_ref().is_none_or(|sleep| {
-            !sleep.has_sleepers()
-                || flexes
-                    .iter()
-                    .any(|&id| sleep.awake_flex_roots(id).next().is_some())
-        })
+    pub(super) fn flexes_can_collide(&self, model: &Model, flexes: [usize; 2]) -> bool {
+        flexes.iter().any(|&id| self.flex_has_awake_dofs(model, id))
     }
 
-    pub(super) fn wake_flex_contact(
-        &mut self,
-        model: &Model,
-        objects: [super::sensors::ContactObject<'_>; 2],
-    ) -> bool {
-        let Some(sleep) = self.sleep.as_mut().filter(|sleep| sleep.has_sleepers()) else {
-            return false;
-        };
-        if objects
-            .iter()
-            .all(|object| matches!(object, super::sensors::ContactObject::Geom(_)))
-        {
-            return false;
+    fn flex_has_awake_dofs(&self, model: &Model, id: usize) -> bool {
+        if let Some(sleep) = &self.sleep {
+            return sleep.awake_flex_roots(id).next().is_some();
         }
-        let woke = sleep.wake_contact_pair(model, objects.map(|object| object.body(model)));
-        sleep.flex_contact_woke |= woke;
-        woke
+        let flex = &model.flexes[id];
+        flex.attachment_bodies()
+            .any(|body| !model.bodies[body].ancestors.is_empty())
+            || flex.twist_joints().next().is_some()
+    }
+
+    pub(super) fn check_sleeping_contact_rows(
+        &self,
+        model: &Model,
+        contacts: &[super::sensors::ContactLoad],
+    ) -> Result<(), String> {
+        use crate::ContactSide::*;
+        let Some(sleep) = self.sleep.as_ref().filter(|sleep| sleep.has_sleepers()) else {
+            return Ok(());
+        };
+        if !model.constraints_enabled || !model.contacts.enabled {
+            return Ok(());
+        }
+        for (id, contact) in contacts.iter().enumerate() {
+            if contact.excluded || contact.snapshot.passive_flex {
+                continue;
+            }
+            let sides = contact.snapshot.sides;
+            let both_geoms = sides.iter().all(|side| matches!(side, Geom(_)));
+            for (side, body) in sides.into_iter().zip(contact.bodies) {
+                if sleep.body_asleep(model, body) {
+                    match side {
+                        Geom(geom) if both_geoms => {
+                            return Err(format!("contact {id} involves sleeping geom {geom}"));
+                        }
+                        FlexVertex { flex, .. } | FlexElement { flex, .. } => {
+                            return Err(format!("contact {id} involves sleeping flex {flex}"));
+                        }
+                        Geom(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn flex_asleep(&self, id: usize) -> bool {
@@ -318,22 +359,109 @@ impl Data {
         })
     }
 
-    pub(super) fn wake_flex_equalities(&mut self, model: &Model) -> bool {
+    pub(super) fn wake_tendon_trees(&mut self, model: &Model) -> bool {
         let Some(sleep) = self.sleep.as_mut().filter(|sleep| sleep.has_sleepers()) else {
             return false;
         };
+        // Tendon lengths were computed using the current awake set. A tree
+        // woken in this sweep cannot make another tendon eligible until its
+        // kinematics have been evaluated.
+        let awake_steps: Vec<_> = sleep
+            .trees
+            .iter()
+            .map(|tree| match tree.state {
+                State::Awake(steps) => Some(steps),
+                State::Asleep(_) => None,
+            })
+            .collect();
+        let mut woke = false;
+        for (id, tendon) in model.tendons.iter().enumerate() {
+            let count = sleep.tendon_trees[id].0;
+            if count < 2 {
+                continue;
+            }
+            let length = self.tendons[id].length;
+            let constrained = count == 2
+                && model.constraints_enabled
+                && ((model.friction_loss_enabled && tendon.friction_loss > 0.)
+                    || (model.limits_enabled
+                        && tendon.range.is_some_and(|[lo, hi]| {
+                            (length - lo).min(hi - length) < tendon.limit.margin
+                        })));
+            let metric = model.integrator == Integrator::Discrete
+                && model.tendon_has_metric_terms(id);
+            if !constrained && !metric {
+                continue;
+            }
+            let steps = sleep.tendon_trees[id].1
+                .iter()
+                .filter_map(|&tree| awake_steps[tree])
+                .min();
+            if let Some(steps) = steps {
+                for index in 0..sleep.tendon_trees[id].1.len() {
+                    woke |= sleep.wake(sleep.tendon_trees[id].1[index], steps);
+                }
+            }
+        }
+        woke
+    }
+
+    pub(super) fn wake_equalities(&mut self, model: &Model) -> bool {
+        if model.equalities.is_empty() {
+            return false;
+        }
+        let Some(sleep) = self.sleep.as_mut().filter(|sleep| sleep.has_sleepers()) else {
+            return false;
+        };
+        // The wake flags are published after the entire equality pass.
+        let states: Vec<_> = sleep.trees.iter().map(|tree| tree.state).collect();
         let mut woke = false;
         for (equality, active) in model.equalities.iter().zip(&self.equality_active) {
             if !active {
                 continue;
             }
-            let flex = match equality.kind {
-                EqualityKind::FlexEdges(flex) | EqualityKind::FlexStrain { flex, .. } => flex,
-                _ => continue,
+            let flex = match &equality.kind {
+                EqualityKind::FlexEdges(flex) | EqualityKind::FlexStrain { flex, .. } => *flex,
+                kind => {
+                    let trees = match kind {
+                        EqualityKind::Spatial { targets, .. } => {
+                            let bodies = match targets {
+                                EqualityTargets::Bodies { ids, .. } => *ids,
+                                EqualityTargets::Sites(ids) => ids.map(|id| model.sites[id].body),
+                            };
+                            bodies.map(|body| {
+                                let tree = sleep.body_tree(model, body);
+                                let mocap =
+                                    model.bodies[model.bodies[body].weld].mocap_id.is_some();
+                                (tree, mocap)
+                            })
+                        }
+                        EqualityKind::Scalar {
+                            first: Transmission::Joint(first),
+                            second: Some(Transmission::Joint(second)),
+                            ..
+                        } => [*first, *second]
+                            .map(|id| (Some(sleep.dof_tree[model.joints[id].dof]), false)),
+                        _ => continue,
+                    };
+                    let endpoints = trees.map(|(tree, mocap)| {
+                        tree.map(|tree| states[tree])
+                            .or_else(|| mocap.then_some(State::Awake(0)))
+                    });
+                    for side in 0..2 {
+                        if let (Some(tree), Some(State::Asleep(group)), Some(other)) =
+                            (trees[side].0, endpoints[side], endpoints[1 - side])
+                            && other != State::Asleep(group)
+                        {
+                            woke |= sleep.wake(tree, 0);
+                        }
+                    }
+                    continue;
+                }
             };
             let steps = sleep.flex_trees[flex]
                 .iter()
-                .filter_map(|&tree| match sleep.trees[tree].state {
+                .filter_map(|&tree| match states[tree] {
                     State::Awake(steps) => Some(steps),
                     State::Asleep(_) => None,
                 })
@@ -349,12 +477,11 @@ impl Data {
 
     pub(super) fn actuator_asleep(&self, id: usize) -> bool {
         self.sleep.as_ref().is_some_and(|sleep| {
-            let trees = &sleep.actuator_trees[id];
-            sleep.asleep != 0
-                && !trees.is_empty()
-                && trees
+            sleep.actuator_trees[id].as_ref().is_some_and(|trees| {
+                trees
                     .iter()
                     .all(|&tree| matches!(sleep.trees[tree].state, State::Asleep(_)))
+            })
         })
     }
 
@@ -375,11 +502,15 @@ impl Data {
         {
             self.sleep_ready_islands(model, true);
             self.sleep.as_mut().unwrap().smooth_acceleration.fill(0.);
+            self.smooth_acceleration.fill(0.);
+            self.smooth_force.fill(0.);
+            self.physical_smooth_force.fill(0.);
         }
         // The first forward evaluation regenerates rows using the initial sleep states.
         self.contacts.clear();
         self.constraints.clear();
         self.rows.clear();
+        self.constraint_islands_prepared = false;
     }
 
     pub(super) fn wake_perturbed_trees(&mut self, model: &Model) {
@@ -393,10 +524,15 @@ impl Data {
             let tree = &sleep.trees[id];
             if matches!(tree.state, State::Asleep(_))
                 && (sleep.nonmetric_flex_tree[id]
-                    || self.qpos[tree.positions.clone()]
-                        .iter()
-                        .zip(&sleep.snapshot[tree.positions.clone()])
-                        .any(|(&value, &saved)| value.to_bits() != saved.to_bits())
+                    || tree.bodies.iter().any(|&body| {
+                        if model.bodies[body].joints.is_empty() {
+                            return false;
+                        }
+                        let pose = self.body_poses[body];
+                        let saved = sleep.sleeping_poses[body];
+                        pose.translation != saved.translation
+                            || pose.rotation.quaternion() != saved.rotation.quaternion()
+                    })
                     || !is_zero(&self.applied_force[tree.dofs.clone()])
                     || tree
                         .bodies
@@ -407,6 +543,18 @@ impl Data {
                 sleep.wake(id, 0);
             }
         }
+    }
+
+    pub(super) fn explicit_contact_is_awake(&self, model: &Model, bodies: [usize; 2]) -> bool {
+        !model.sleep
+            || bodies.into_iter().any(|body| {
+                model.bodies[model.bodies[body].weld].mocap_id.is_some()
+                    || (!model.bodies[body].ancestors.is_empty()
+                        && self
+                            .sleep
+                            .as_ref()
+                            .is_none_or(|sleep| !sleep.body_asleep(model, body)))
+            })
     }
 
     pub(super) fn can_collide_while_sleeping(&self, model: &Model, bodies: [usize; 2]) -> bool {
@@ -431,11 +579,9 @@ impl Data {
             return false;
         };
         let mut woke = false;
-        for contact in &self.contacts {
-            woke |= sleep.wake_contact_pair(
-                model,
-                [contact.a, contact.b].map(|geom| model.geoms[geom].body),
-            );
+        let states: Vec<_> = sleep.trees.iter().map(|tree| tree.state).collect();
+        for contact in &self.contact_loads {
+            woke |= sleep.wake_contact_pair(model, contact.bodies, &states);
         }
         woke
     }
@@ -487,7 +633,12 @@ impl Data {
         }
         let candidate = self.candidate.clone();
         let energy = self.energy;
-        let result = self.forward_with_sensor_stage(model, callbacks, SensorStage::Velocity);
+        let result = self.evaluate_forward(
+            model,
+            callbacks,
+            crate::ForwardSkip::None,
+            Some(SensorStage::Velocity),
+        );
         self.candidate = candidate;
         if !model.energy_enabled {
             self.energy = energy;
@@ -575,8 +726,9 @@ impl Data {
         }
         for &(id, _) in &settled {
             let tree = &sleep.trees[id];
-            sleep.snapshot[tree.positions.clone()]
-                .copy_from_slice(&self.qpos[tree.positions.clone()]);
+            for &body in &tree.bodies {
+                sleep.sleeping_poses[body] = self.body_poses[body];
+            }
             self.qvel[tree.dofs.clone()].fill(0.);
             self.qacc[tree.dofs.clone()].fill(0.);
         }
@@ -618,6 +770,72 @@ mod tests {
                 "component {id}: native {a} vs Rust {b}"
             );
         }
+    }
+
+    #[test]
+    fn imported_tendon_sleep_uses_compiled_tree_membership() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use crate::backends::native::Model as NativeModel;
+        let assets = crate::Assets::new();
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable"/></option>
+            <worldbody>
+                <body sleep="init"><joint name="j" type="slide" ref=".2"/><geom size=".1"/></body>
+                <body sleep="never" pos="2 0 0"><freejoint/><geom size=".1"/></body>
+            </worldbody>
+            <tendon><fixed name="t"><joint joint="j" coef="2"/></fixed></tendon>
+        </mujoco>"#;
+        let source = NativeModel::from_xml(xml, &assets).unwrap();
+        let mut bytes = source.to_hermetic_mjb().unwrap();
+        let image = crate::mjb_bundle::File::read(&bytes).unwrap();
+        let count = image.arrays["tendon_treenum"].as_ptr() as usize - bytes.as_ptr() as usize;
+        let ids = image.arrays["tendon_treeid"].as_ptr() as usize - bytes.as_ptr() as usize;
+        for expected in [0., 0.4] {
+            let native_model = NativeModel::from_bytes("sleep.mjb", &bytes, &assets).unwrap();
+            let rust_model = crate::Model::from_bytes("sleep.mjb", &bytes, &assets).unwrap();
+            let mut native = native_model.make_data().unwrap();
+            let mut rust = rust_model.make_data().unwrap();
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            assert_eq!(native.sleep_status().tree_awake, [false, true]);
+            assert_eq!(rust.sleep_status().tree_awake, [false, true]);
+            close(&native.ten_length(), &[expected]);
+            close(&native.ten_length(), &rust.ten_length());
+            bytes[count..count + 4].copy_from_slice(&0_i32.to_le_bytes());
+            bytes[ids..ids + 4].copy_from_slice(&(-1_i32).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn static_slider_crank_transmission_updates_when_all_trees_are_awake() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option><flag sleep="enable"/></option>
+            <worldbody>
+                <site name="crank" pos=".1 0 .1"/><site name="slider"/>
+                <body sleep="never" pos="2 0 0"><freejoint/><geom size=".1"/></body>
+            </worldbody>
+            <actuator>
+                <general cranksite="crank" slidersite="slider" cranklength=".5"/>
+            </actuator>
+        </mujoco>"#;
+        let assets = crate::Assets::new();
+        let native_model = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust_model = crate::Model::from_xml(xml, &assets).unwrap();
+        let mut native = native_model.make_data().unwrap();
+        let mut rust = rust_model.make_data().unwrap();
+        native.ctrl_mut()[0] = 2.;
+        rust.ctrl_mut()[0] = 2.;
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        assert!(native.actuator_length()[0].abs() > 0.1);
+        close(&native.actuator_length(), &rust.actuator_length());
+        close(native.actuator_force(), &[0.]);
+        close(native.actuator_force(), rust.actuator_force());
     }
 
     #[test]
@@ -795,6 +1013,50 @@ mod tests {
     }
 
     #[test]
+    fn imported_dof_length_controls_tree_sleep() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use crate::backends::native::Model as NativeModel;
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0" sleep_tolerance=".001">
+                <flag sleep="enable" contact="disable"/>
+            </option>
+            <worldbody>
+                <body sleep="allowed"><joint type="slide"/><geom size=".1"/></body>
+                <body sleep="allowed"><joint type="slide"/><geom size=".1"/></body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let model = NativeModel::from_xml(xml, &assets).unwrap();
+        let mut bytes = model.to_hermetic_mjb().unwrap();
+        let image = crate::mjb_bundle::File::read(&bytes).unwrap();
+        let offset = image.arrays["dof_length"].as_ptr() as usize - bytes.as_ptr() as usize;
+        bytes[offset..offset + 8].copy_from_slice(&0.1_f64.to_le_bytes());
+
+        let native = NativeModel::from_bytes("sleep.mjb", &bytes, &assets).unwrap();
+        let rust = Model::from_bytes("sleep.mjb", &bytes, &assets).unwrap();
+        let reexported = NativeModel::from_bytes(
+            "reexported.mjb",
+            &rust.to_hermetic_mjb().unwrap(),
+            &assets,
+        )
+        .unwrap();
+        for reference in [native, reexported] {
+            let mut native = reference.make_data().unwrap();
+            let mut rust = rust.make_data().unwrap();
+            native.qvel_mut().fill(0.002);
+            rust.qvel_mut().fill(0.002);
+            for _ in 0..15 {
+                native.step().unwrap();
+                rust.step().unwrap();
+                close(native.qvel(), rust.qvel());
+            }
+            assert_eq!(native.qvel(), &[0., 0.002]);
+        }
+    }
+
+    #[test]
     fn automatic_sleep_respects_actuated_and_connected_trees() {
         let xml = r#"<mujoco>
             <option gravity="0 0 0"><flag sleep="enable" contact="disable"/></option>
@@ -946,6 +1208,389 @@ mod tests {
     }
 
     #[test]
+    fn velocity_stage_preserves_passive_forces_until_position_stage_wakes_tree() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" contact="disable"/></option>
+            <worldbody>
+                <body sleep="init">
+                    <joint type="slide" damping="2" stiffness="3" springref=".1"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        let cached = native.qfrc_passive()[0];
+        close(native.qfrc_passive(), rust.qfrc_passive());
+        native.qvel_mut()[0] = 0.2;
+        rust.qvel_mut()[0] = 0.2;
+        native.fwd_velocity().unwrap();
+        rust.fwd_velocity().unwrap();
+        assert_eq!(native.qfrc_passive(), &[cached]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+        native
+            .forward_skip(crate::ForwardSkip::Position, true)
+            .unwrap();
+        rust.forward_skip(crate::ForwardSkip::Position, true)
+            .unwrap();
+        assert_eq!(native.qfrc_passive(), &[cached]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+        let sleeping = native.sleep_status();
+        let skip = crate::DynamicsSkip::Position;
+        let expected = native.inverse_skip(&[0.], skip, true).unwrap();
+        let actual = rust.inverse_skip(&[0.], skip, true).unwrap();
+        assert_eq!(native.sleep_status(), sleeping);
+        assert_eq!(rust.sleep_status(), sleeping);
+        assert_eq!(native.qfrc_passive(), &[cached]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+        close(&expected, &actual);
+
+        let expected = native.inverse_dynamics(&[0.]).unwrap();
+        let actual = rust.inverse_dynamics(&[0.]).unwrap();
+        assert_ne!(native.sleep_status(), sleeping);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        assert_ne!(native.qfrc_passive(), &[cached]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+        close(&expected, &actual);
+    }
+
+    #[test]
+    fn tendon_wake_sweep_uses_awake_state_from_kinematics() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0" jacobian="dense">
+                <flag sleep="enable" contact="disable"/>
+            </option>
+            <worldbody>
+                <body sleep="init"><joint name="a" type="slide"/><geom size=".1"/></body>
+                <body sleep="init"><joint name="b" type="slide" ref=".4"/><geom size=".1"/></body>
+                <body sleep="init"><joint name="c" type="slide" ref=".4"/><geom size=".1"/></body>
+            </worldbody>
+            <tendon>
+                <fixed limited="true" range=".3 .5">
+                    <joint joint="a" coef="1"/><joint joint="b" coef="1"/>
+                </fixed>
+                <fixed limited="true" range=".7 .9">
+                    <joint joint="b" coef="1"/><joint joint="c" coef="1"/>
+                </fixed>
+            </tendon>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [false, false, false]);
+        native.qpos_mut()[0] = 0.3;
+        rust.qpos_mut()[0] = 0.3;
+        native.fwd_kinematics().unwrap();
+        rust.fwd_kinematics().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true, true, false]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(&native.ten_length(), &rust.ten_length());
+
+        native.reset();
+        rust.reset();
+        native.qpos_mut()[0] = 0.3;
+        rust.qpos_mut()[0] = 0.3;
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true, true, false]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(&native.ten_length(), &rust.ten_length());
+    }
+
+    #[test]
+    fn velocity_stage_keeps_tendon_jacobian_at_last_position_stage() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" contact="disable"/></option>
+            <worldbody>
+                <body sleep="init">
+                    <joint name="a" type="slide"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+                <body sleep="init">
+                    <joint name="b" type="slide" ref=".4"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+            </worldbody>
+            <tendon>
+                <fixed><joint joint="b" coef="2"/></fixed>
+                <fixed limited="true" range=".7 .9">
+                    <joint joint="a" coef="1"/><joint joint="b" coef="2"/>
+                </fixed>
+            </tendon>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [false, false]);
+        native.qpos_mut()[0] = 0.3;
+        rust.qpos_mut()[0] = 0.3;
+        native.fwd_kinematics().unwrap();
+        rust.fwd_kinematics().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true, true]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        let cached = native.tendon_jacobian();
+        assert!(cached.row(0).unwrap().is_empty());
+        assert_eq!(rust.tendon_jacobian(), native.tendon_jacobian());
+        native.qvel_mut()[1] = 0.2;
+        rust.qvel_mut()[1] = 0.2;
+        native.fwd_velocity().unwrap();
+        rust.fwd_velocity().unwrap();
+        assert_eq!(native.tendon_jacobian(), cached);
+        assert_eq!(rust.tendon_jacobian(), cached);
+        close(&native.ten_velocity(), &[0., 0.4]);
+        close(&native.ten_velocity(), &rust.ten_velocity());
+    }
+
+    #[test]
+    fn sleeping_spatial_tendon_skips_armature_bias_until_wake() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" contact="disable"/></option>
+            <worldbody>
+                <body sleep="ANCHOR_SLEEP">
+                    <joint type="slide" axis="1 0 0"/>
+                    <geom size=".1" mass="1"/>
+                    <site name="anchor"/>
+                </body>
+                <body sleep="init" pos="1 0 0">
+                    <joint type="slide" axis="1 0 0"/>
+                    <joint type="slide" axis="0 1 0"/>
+                    <geom size=".1" mass="1"/>
+                    <site name="tip"/>
+                </body>
+            </worldbody>
+            <tendon><spatial armature=".7"><site site="anchor"/><site site="tip"/></spatial></tendon>
+        </mujoco>"#;
+        let assets = Assets::new();
+        for anchor_sleep in ["init", "never"] {
+            let xml = xml.replace("ANCHOR_SLEEP", anchor_sleep);
+            let native = crate::backends::native::Model::from_xml(&xml, &assets).unwrap();
+            let rust = Model::from_xml(&xml, &assets).unwrap();
+            let mut native = native.make_data().unwrap();
+            let mut rust = rust.make_data().unwrap();
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            native.qvel_mut()[2] = 0.5;
+            rust.qvel_mut()[2] = 0.5;
+            native.fwd_velocity().unwrap();
+            rust.fwd_velocity().unwrap();
+            let body = crate::ObjectType::Body;
+            assert_eq!(native.object_velocity(body, 2, false), Some([0.; 6]));
+            assert_eq!(rust.object_velocity(body, 2, false), Some([0.; 6]));
+            close(native.qfrc_bias(), &[0.; 3]);
+            close(native.qfrc_bias(), rust.qfrc_bias());
+
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            assert!(native.sleep_status().tree_awake[1]);
+            let anchor_bias = if native.sleep_status().tree_awake[0] { -0.175 } else { 0. };
+            close(native.qfrc_bias(), &[anchor_bias, 0.175, 0.]);
+            close(native.qfrc_bias(), rust.qfrc_bias());
+
+            let skip = crate::DynamicsSkip::Position;
+            let expected = native.inverse_skip(&[0.; 3], skip, true).unwrap();
+            let actual = rust.inverse_skip(&[0.; 3], skip, true).unwrap();
+            close(&expected, &[-0.175, 0.175, 0.]);
+            close(&expected, &actual);
+        }
+    }
+
+    #[test]
+    fn inverse_skip_uses_zero_spatial_velocity_for_sleeping_free_body() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0" integrator="discrete">
+                <flag sleep="enable" contact="disable"/>
+            </option>
+            <worldbody>
+                <body sleep="init">
+                    <freejoint/><geom type="box" size=".1 .2 .3" mass="1"/>
+                </body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        let angular_velocity = [2., 3., 4.];
+        native.qvel_mut()[3..].copy_from_slice(&angular_velocity);
+        rust.qvel_mut()[3..].copy_from_slice(&angular_velocity);
+        let acceleration = [0., 0., 0., 0.4, 0.5, 0.6];
+        let skip = crate::DynamicsSkip::Position;
+        let expected = native.inverse_skip(&acceleration, skip, true).unwrap();
+        let actual = rust.inverse_skip(&acceleration, skip, true).unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [false]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(&expected, &actual);
+        close(native.qfrc_bias(), rust.qfrc_bias());
+
+        let expected = native.inverse_dynamics(&acceleration).unwrap();
+        let actual = rust.inverse_dynamics(&acceleration).unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(&expected, &actual);
+    }
+
+    #[test]
+    fn constraint_stage_matches_discrete_free_body_with_sleeping_dofs() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0" integrator="discrete">
+                <flag sleep="enable" contact="disable"/>
+            </option>
+            <worldbody>
+                <body sleep="init"><freejoint/><geom size=".1" mass="1"/></body>
+                <body sleep="never"><freejoint/><geom size=".1" mass="1"/></body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        let mut wrenches = [0.; 18];
+        wrenches[6] = 1.;
+        wrenches[12] = 2.;
+        native.set_state(State::AppliedBodyWrench, &wrenches).unwrap();
+        rust.set_state(State::AppliedBodyWrench, &wrenches).unwrap();
+        native.fwd_acceleration().unwrap();
+        rust.fwd_acceleration().unwrap();
+        close(native.qacc_smooth(), rust.qacc_smooth());
+        native.fwd_constraint().unwrap();
+        rust.fwd_constraint().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [false, true]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(native.qacc(), rust.qacc());
+        close(&native.qacc()[..6], &[0.; 6]);
+        close(&native.qacc()[6..], &[2., 0., 0., 0., 0., 0.]);
+
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true, true]);
+        close(&native.qacc()[..6], &[1., 0., 0., 0., 0., 0.]);
+        close(native.qacc(), rust.qacc());
+    }
+
+    #[test]
+    fn acceleration_stage_keeps_sleeping_smooth_force_cached() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0" integrator="INTEGRATOR">
+                <flag sleep="enable" contact="disable"/>
+            </option>
+            <worldbody>
+                <body sleep="init">
+                    <joint type="slide" stiffness="3" springref=".1"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+                <body sleep="never">
+                    <joint type="slide"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        for integrator in ["Euler", "discrete"] {
+            let xml = xml.replace("INTEGRATOR", integrator);
+            let native = crate::backends::native::Model::from_xml(&xml, &assets).unwrap();
+            let rust = Model::from_xml(&xml, &assets).unwrap();
+            let mut native = native.make_data().unwrap();
+            let mut rust = rust.make_data().unwrap();
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            let cached = native.qfrc_smooth()[0];
+            close(native.qfrc_smooth(), rust.qfrc_smooth());
+            native.set_state(State::AppliedForce, &[1., 2.]).unwrap();
+            rust.set_state(State::AppliedForce, &[1., 2.]).unwrap();
+            native.fwd_acceleration().unwrap();
+            rust.fwd_acceleration().unwrap();
+            close(native.qfrc_smooth(), &[cached, 2.]);
+            close(native.qfrc_smooth(), rust.qfrc_smooth());
+            close(native.qacc_smooth(), rust.qacc_smooth());
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            close(native.qfrc_smooth(), &[1.3, 2.]);
+            close(native.qfrc_smooth(), rust.qfrc_smooth());
+        }
+    }
+
+    #[test]
+    fn forward_preserves_passive_cache_for_trees_that_stay_asleep() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" contact="disable"/></option>
+            <worldbody>
+                <body sleep="init">
+                    <joint type="slide" stiffness="4" springyield=".1"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+                <body sleep="init">
+                    <joint type="slide" damping="2"/>
+                    <geom size=".1" mass="1"/>
+                </body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        native.set_state(State::Plastic, &[0.5]).unwrap();
+        rust.set_state(State::Plastic, &[0.5]).unwrap();
+        native.qvel_mut()[1] = 0.2;
+        rust.qvel_mut()[1] = 0.2;
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [false, true]);
+        assert_eq!(rust.sleep_status(), native.sleep_status());
+        close(native.qfrc_passive(), &[0., -0.4]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+
+        native.qvel_mut()[0] = 0.1;
+        rust.qvel_mut()[0] = 0.1;
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        assert_eq!(native.sleep_status().tree_awake, [true, true]);
+        close(native.qfrc_passive(), &[2., -0.4]);
+        close(native.qfrc_passive(), rust.qfrc_passive());
+    }
+
+    #[test]
     fn elastic_flex_trees_sleep_as_a_discrete_island() {
         let xml = r#"<mujoco>
             <option integrator="INTEGRATOR" gravity="0 0 0" tolerance="1e-13">
@@ -1040,6 +1685,234 @@ mod tests {
     }
 
     #[test]
+    fn tendon_limit_wakes_bodies_named_by_zero_weight_terms() {
+        let xml = r#"<mujoco><option gravity=".1 0 0"><flag sleep="enable"/></option>
+            <default><joint type="slide" axis="1 0 0"/><geom size=".1" mass="1" contype="0" conaffinity="0"/></default>
+            <worldbody>
+                <body sleep="init"><joint name="a"/><geom/></body>
+                <body sleep="init" pos="1 0 0"><joint name="b"/><geom/></body>
+            </worldbody><tendon>
+                <fixed range="-.1 .1"><joint joint="a" coef="1"/><joint joint="b" coef="0"/></fixed>
+            </tendon></mujoco>"#;
+        for (mut native, mut rust) in data_pairs("sleep-tendon-limit.xml", xml) {
+            for (position, awake) in [(0.05, 1), (0.2, 2)] {
+                native.qpos_mut()[0] = position;
+                rust.qpos_mut()[0] = position;
+                native.forward();
+                rust.forward().unwrap();
+                assert_eq!(native.awake_tree_count(), awake);
+                close(native.qacc(), rust.qacc());
+            }
+        }
+    }
+
+    #[test]
+    fn enabling_equalities_wakes_separate_sleeping_islands_and_mocap_welds() {
+        for (second, equality, expected_awake) in [
+            (
+                r#"<body name="two" pos="1 0 0" sleep="init"><joint name="j2"/><geom/></body>"#,
+                r#"<joint joint1="j1" joint2="j2" active="false"/>"#,
+                2,
+            ),
+            (
+                r#"<body name="two" mocap="true"/>"#,
+                r#"<weld body1="one" body2="two" active="false"/>"#,
+                1,
+            ),
+        ] {
+            let xml = format!(
+                r#"<mujoco>
+                <option gravity=".1 0 0"><flag sleep="enable" contact="disable"/></option>
+                <default><joint type="slide" axis="1 0 0"/><geom size=".1" mass="1"/></default>
+                <worldbody>
+                    <body name="one" sleep="init"><joint name="j1"/><geom/></body>
+                    {second}
+                </worldbody>
+                <equality>{equality}</equality>
+                </mujoco>"#
+            );
+            for (mut native, mut rust) in data_pairs("wake-equality.xml", &xml) {
+                native.forward();
+                rust.forward().unwrap();
+                assert_eq!(native.awake_tree_count(), 0);
+                close(native.qacc(), rust.qacc());
+                if expected_awake == 1 {
+                    native
+                        .set_state(State::MocapPosition, &[0.02, 0., 0.])
+                        .unwrap();
+                    rust.set_state(State::MocapPosition, &[0.02, 0., 0.])
+                        .unwrap();
+                }
+                native.set_state(State::EqualityActive, &[1.]).unwrap();
+                rust.set_state(State::EqualityActive, &[1.]).unwrap();
+                native.forward();
+                rust.forward().unwrap();
+                assert_eq!(native.awake_tree_count(), expected_awake);
+                assert!(rust.qacc()[0] > 0.);
+                close(native.qacc(), rust.qacc());
+            }
+        }
+    }
+
+    #[test]
+    fn active_equalities_wake_trees_without_creating_disabled_rows() {
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" contact="disable" FLAG="disable"/></option>
+            <default><joint type="slide"/><geom size=".1"/></default>
+            <worldbody>
+                <body sleep="init"><joint name="a"/><geom/></body>
+                <body sleep="init" pos="1 0 0"><joint name="b"/><geom/></body>
+            </worldbody>
+            <equality><joint joint1="a" joint2="b" active="false"/></equality>
+        </mujoco>"#;
+        for flag in ["equality", "constraint"] {
+            for (mut native, mut rust) in data_pairs("wake-disabled.xml", &xml.replace("FLAG", flag)) {
+                assert_eq!(native.awake_tree_count(), 0);
+                assert_eq!(rust.sleep_status().tree_awake, [false, false]);
+                native.set_state(State::EqualityActive, &[1.]).unwrap();
+                rust.set_state(State::EqualityActive, &[1.]).unwrap();
+                native.forward();
+                rust.forward().unwrap();
+                assert_eq!(native.awake_tree_count(), 2);
+                assert_eq!(rust.sleep_status().tree_awake, [true, true]);
+                assert!(native.efc_force().is_empty());
+                assert_eq!(rust.nefc(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn flex_collision_wakes_tree_before_equality_pass() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable" equality="disable"/></option>
+            <default><joint type="slide" axis="0 0 1"/><geom size=".05" mass="1"/></default>
+            <worldbody>
+                <body sleep="never" pos="0 0 .4"><joint/><geom/></body>
+                <body name="flex" sleep="init"><joint name="b"/><geom contype="0" conaffinity="0"/></body>
+                <body name="far" sleep="init" pos="1 0 0"><joint name="c"/><geom contype="0" conaffinity="0"/></body>
+            </worldbody>
+            <deformable>
+                <flex name="line" body="flex" dim="1" radius=".04"
+                      vertex="-.1 0 0 .1 0 0" element="0 1"/>
+                <flex name="link" body="flex far" dim="1" element="0 1">
+                    <contact contype="0" conaffinity="0"/>
+                </flex>
+            </deformable>
+            <equality><flex flex="link"/></equality>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        for position_only in [true, false] {
+            native.reset();
+            rust.reset();
+            assert_eq!(native.sleep_status().tree_awake, [true, false, false]);
+            native.qpos_mut()[0] = -0.34;
+            rust.qpos_mut()[0] = -0.34;
+            if position_only {
+                native.fwd_position().unwrap();
+                rust.fwd_position().unwrap();
+            } else {
+                native.forward().unwrap();
+                rust.forward().unwrap();
+            }
+            assert_eq!(native.sleep_status().tree_awake, [true, true, true]);
+            assert_eq!(rust.sleep_status(), native.sleep_status());
+            assert_eq!(rust.ncon(), native.ncon());
+            assert_eq!(rust.nefc(), native.nefc());
+        }
+    }
+
+    #[test]
+    fn collision_wake_pass_does_not_repeat_after_collision_refresh() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0"><flag sleep="enable"/></option>
+            <default><joint type="slide" axis="1 0 0"/><geom size=".1" condim="1" gap=".02"/></default>
+            <worldbody>
+                <body sleep="never" pos="-1 0 0"><joint/><geom/></body>
+                <body sleep="init"><joint/><geom/></body>
+                <body sleep="init" pos=".21 0 0"><joint/><geom/></body>
+            </worldbody>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        for position_only in [true, false] {
+            native.reset();
+            rust.reset();
+            assert_eq!(native.sleep_status().tree_awake, [true, false, false]);
+            native.qpos_mut()[0] = 0.82;
+            rust.qpos_mut()[0] = 0.82;
+            if position_only {
+                native.fwd_position().unwrap();
+                rust.fwd_position().unwrap();
+            } else {
+                native.forward().unwrap();
+                rust.forward().unwrap();
+            }
+            assert_eq!(native.sleep_status().tree_awake, [true, true, false]);
+            assert_eq!(rust.sleep_status(), native.sleep_status());
+            assert_eq!(rust.ncon(), native.ncon());
+            assert_eq!(rust.nefc(), native.nefc());
+        }
+    }
+
+    #[test]
+    fn flex_equality_waits_for_next_wake_sweep_after_joint_equality() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let xml = r#"<mujoco>
+            <option gravity="0 0 0">
+                <flag sleep="enable" contact="disable" equality="disable"/>
+            </option>
+            <default><joint type="slide" axis="1 0 0"/><geom size=".03" mass="1"/></default>
+            <worldbody>
+                <body name="a" sleep="init"><joint name="a"/><geom/></body>
+                <body name="b" sleep="init" pos="1 0 0"><joint name="b"/><geom/></body>
+                <body name="c" sleep="init" pos="2 0 0"><joint/><geom/></body>
+            </worldbody>
+            <deformable><flex name="line" body="b c" dim="1" element="0 1"/></deformable>
+            <equality><joint joint1="a" joint2="b"/><flex flex="line"/></equality>
+        </mujoco>"#;
+        let assets = Assets::new();
+        let native = crate::backends::native::Model::from_xml(xml, &assets).unwrap();
+        let rust = Model::from_xml(xml, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        for position_only in [true, false] {
+            native.reset();
+            rust.reset();
+            assert_eq!(native.sleep_status().tree_awake, [false, false, false]);
+            native.qvel_mut()[0] = 0.2;
+            rust.qvel_mut()[0] = 0.2;
+            if position_only {
+                native.fwd_position().unwrap();
+                rust.fwd_position().unwrap();
+            } else {
+                native.forward().unwrap();
+                rust.forward().unwrap();
+            }
+            assert_eq!(native.sleep_status().tree_awake, [true, true, false]);
+            assert_eq!(rust.sleep_status(), native.sleep_status());
+            native.forward().unwrap();
+            rust.forward().unwrap();
+            assert_eq!(native.sleep_status().tree_awake, [true, true, true]);
+            assert_eq!(rust.sleep_status(), native.sleep_status());
+        }
+    }
+
+    #[test]
     fn flex_equality_wakes_all_its_sleeping_trees() {
         let xml = r#"<mujoco>
             <option gravity=".01 0 0"><flag sleep="enable" contact="disable"/></option>
@@ -1116,6 +1989,36 @@ mod tests {
                 close(native.qvel(), rust.qvel());
             }
             assert_eq!(native.awake_tree_count(), 0);
+        }
+    }
+}
+
+impl Data {
+    pub(crate) fn sleep_status(&self, model: &Model) -> crate::SleepStatus {
+        use crate::SleepState::*;
+        let mut body_states = vec![Static; model.bodies.len()];
+        for (i, b) in model.bodies.iter().enumerate() {
+            if b.mocap_id.is_some() || body_states[b.parent] == Awake {
+                body_states[i] = Awake;
+            }
+        }
+        let mut tree_awake = vec![];
+        let mut awake_dofs = vec![];
+        for (id, tree) in model.kinematic_trees().into_iter().enumerate() {
+            let awake = self
+                .sleep
+                .as_ref()
+                .is_none_or(|s| matches!(s.trees[id].state, State::Awake(_)));
+            tree_awake.push(awake);
+            body_states[tree.bodies].fill(if awake { Awake } else { Asleep });
+            if awake {
+                awake_dofs.extend(tree.dofs);
+            }
+        }
+        crate::SleepStatus {
+            tree_awake,
+            body_states,
+            awake_dofs,
         }
     }
 }

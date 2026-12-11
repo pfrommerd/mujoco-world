@@ -5,6 +5,177 @@ use crate::{Assets, Model, mjb, native::Library};
 use super::Vec3;
 
 #[test]
+fn empty_mesh_file_attribute_keeps_inline_collision_geometry() {
+    use crate::backends::native::Model as NativeModel;
+
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+        return;
+    }
+    let assets = Assets::new();
+    let xml = r#"<mujoco><asset>
+        <mesh name="tetra" file="" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+        </asset><worldbody><geom type="mesh" mesh="tetra"/></worldbody></mujoco>"#;
+    let native = NativeModel::from_xml(xml, &assets).unwrap();
+    let rust = Model::from_xml(xml, &assets).unwrap();
+    let imported =
+        Model::from_bytes("inline.mjb", &native.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    let native = native.make_data().unwrap();
+    let expected = native
+        .ray_geom(0, [0.2, 0.2, 2.], [0., 0., -1.])
+        .unwrap()
+        .unwrap();
+    for model in [&rust, &imported] {
+        let data = model.make_data().unwrap();
+        let actual = data
+            .ray_geom(0, [0.2, 0.2, 2.], [0., 0., -1.])
+            .unwrap()
+            .unwrap();
+        assert!((actual.distance - expected.distance).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn mesh_hulls_are_compiled_for_the_same_uses_as_upstream() {
+    let Ok(library) = Library::open_installed() else {
+        return;
+    };
+    let faces = r#"face="0 2 1 0 1 3 0 3 2 1 2 3""#;
+    for (name, attrs, body, contact, expect_hull) in [
+        ("unused", faces, "", "", false),
+        (
+            "visual",
+            faces,
+            r#"<geom type="mesh" mesh="asset" contype="0" conaffinity="0"/>"#,
+            "",
+            false,
+        ),
+        (
+            "fit",
+            faces,
+            r#"<geom type="box" mesh="asset"/>"#,
+            "",
+            false,
+        ),
+        ("points", "", "", "", true),
+        (
+            "convex inertia",
+            r#"face="0 2 1 0 1 3 0 3 2 1 2 3" inertia="convex""#,
+            "",
+            "",
+            true,
+        ),
+        (
+            "site",
+            faces,
+            r#"<site type="mesh" mesh="asset"/>"#,
+            "",
+            true,
+        ),
+        (
+            "automatic",
+            faces,
+            r#"<geom type="mesh" mesh="asset"/>"#,
+            "",
+            true,
+        ),
+        (
+            "shared",
+            faces,
+            r#"<geom type="mesh" mesh="asset" contype="0" conaffinity="0"/>
+              <geom type="mesh" mesh="asset"/>"#,
+            "",
+            true,
+        ),
+        (
+            "explicit",
+            faces,
+            r#"<body pos="0 0 .04"><freejoint/>
+                <geom name="target" type="mesh" mesh="asset" contype="0" conaffinity="0"/>
+              </body>"#,
+            r#"<contact><pair geom1="ground" geom2="target"/></contact>"#,
+            true,
+        ),
+    ] {
+        let xml = format!(
+            r#"<mujoco>
+              <asset><mesh name="asset" vertex="0 0 0 .2 0 0 0 .17 0 0 0 .13" {attrs}/></asset>
+              <worldbody><geom name="ground" type="plane" size="1 1 .1"/>{body}</worldbody>
+              {contact}
+            </mujoco>"#
+        );
+        let assets = Assets::new();
+        let native = library
+            .load_bundle("mesh.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let rust = Model::from_xml(&xml, &assets).unwrap();
+        for bytes in [
+            native.to_hermetic_mjb().unwrap(),
+            rust.to_hermetic_mjb().unwrap(),
+        ] {
+            let model = mjb::read(&bytes).unwrap();
+            assert_eq!(model.mesh_frames.len(), 1, "{name}");
+            let frame = &model.mesh_frames[0];
+            assert_eq!(frame.support.is_some(), expect_hull, "{name}");
+            assert_eq!(
+                frame.polygons.len(),
+                if expect_hull { 4 } else { 0 },
+                "{name}"
+            );
+        }
+        let mut native_data = native.make_data().unwrap();
+        let mut rust_data = rust.make_data().unwrap();
+        native_data.forward();
+        rust_data.forward().unwrap();
+        for (&a, &b) in native_data.qacc().iter().zip(rust_data.qacc()) {
+            assert!((a - b).abs() < 1e-7, "{name}: {a} vs {b}");
+        }
+    }
+}
+
+#[cfg(feature = "native-bindings")]
+#[test]
+fn mesh_reference_frame_composition_matches_upstream_precision() {
+    use crate::backends::native::Model as NativeModel;
+
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+        return;
+    }
+    let xml = r#"<mujoco>
+      <asset>
+        <mesh name="asset" vertex="0 0 0 .2 0 0 0 .17 0 0 0 .13"
+          face="0 2 1 0 1 3 0 3 2 1 2 3"
+          refpos=".07 -.11 .05" refquat=".9238795325112867 .10227644939320316 .20455289878640632 .3068293481796095"/>
+      </asset>
+      <worldbody>
+        <geom name="mesh" type="mesh" mesh="asset" pos="-.03 .07 .02"
+          quat=".8660254037844386 .2886751345948129 .2886751345948129 .2886751345948129"/>
+      </worldbody>
+    </mujoco>"#;
+    let assets = Assets::new();
+    let native = NativeModel::from_xml(xml, &assets).unwrap();
+    let rust = Model::from_xml(xml, &assets).unwrap();
+    assert_eq!(native.geoms().len(), 1);
+    assert_eq!(rust.geoms().len(), 1);
+    let native_pose = native.geoms()[0].pose;
+    let rust_pose = rust.geoms()[0].pose;
+    for (actual, expected) in native_pose
+        .translation
+        .vector
+        .iter()
+        .chain(native_pose.rotation.quaternion().as_vector().iter())
+        .zip(
+            rust_pose
+                .translation
+                .vector
+                .iter()
+                .chain(rust_pose.rotation.quaternion().as_vector().iter()),
+        )
+    {
+        assert!((actual - expected).abs() <= 1e-14, "{actual} vs {expected}");
+    }
+}
+
+#[test]
 fn urdf_meshes_use_requested_resource_names_and_survive_mjb_transfer() {
     if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
         return;
@@ -846,6 +1017,8 @@ fn authored_and_imported_hull_graphs_survive_mjb_for_mjcf_and_urdf() {
             let native = library.load_bundle(entry, source, &assets).unwrap();
             let native_bytes = native.to_hermetic_mjb().unwrap();
             let authored_bytes = authored.to_hermetic_mjb().unwrap();
+            let imported = Model::from_bytes("prism.mjb", &native_bytes, &Assets::new()).unwrap();
+            let imported_roundtrip = mjb::read(&imported.to_hermetic_mjb().unwrap()).unwrap();
             let rust_compiled = mjb::read(&authored_bytes).unwrap();
             let mut native_compiled = mjb::read(&native_bytes).unwrap();
             let exported = library.load_mjb(&authored_bytes).unwrap();
@@ -892,6 +1065,16 @@ fn authored_and_imported_hull_graphs_survive_mjb_for_mjcf_and_urdf() {
             let actual = reencoded.mesh_frames[0].support.as_ref().unwrap();
             assert_eq!(actual.graph, expected.graph, "{entry}");
             assert_eq!(actual.extrema, expected.extrema, "{entry}");
+            let expected_polygons = &native_compiled.mesh_frames[0].polygons;
+            let actual_polygons = &imported_roundtrip.mesh_frames[0].polygons;
+            assert_eq!(actual_polygons.len(), expected_polygons.len(), "{entry}");
+            for (actual, expected) in actual_polygons.iter().zip(expected_polygons) {
+                assert_eq!(actual.vertices, expected.vertices, "{entry}");
+                assert_eq!(actual.normal, expected.normal, "{entry}");
+            }
+            let imported_support = imported_roundtrip.mesh_frames[0].support.as_ref().unwrap();
+            assert_eq!(imported_support.graph, expected.graph, "{entry}");
+            assert_eq!(imported_support.extrema, expected.extrema, "{entry}");
         }
     }
 }

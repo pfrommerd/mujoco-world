@@ -65,6 +65,7 @@ pub enum GeomType {
     Cylinder,
     Box,
     Mesh,
+    Sdf,
     Other,
 }
 
@@ -80,6 +81,7 @@ impl GeomType {
             5 => Self::Cylinder,
             6 => Self::Box,
             7 => Self::Mesh,
+            8 => Self::Sdf,
             _ => Self::Other,
         }
     }
@@ -119,7 +121,7 @@ pub trait ModelView {
     /// Whether the geom has a nonzero `contype` or `conaffinity`.
     fn geom_collides(&self, geom: usize) -> bool;
     fn geom_margin(&self, geom: usize) -> f64;
-    /// Mesh vertices in the geom frame, or an empty list for other geom types.
+    /// Mesh or SDF vertices in the geom frame, or an empty list for other geom types.
     fn geom_mesh_vertices(&self, geom: usize) -> Vec<[f64; 3]>;
     /// Control slots driven by an actuator.
     fn actuator_controls(&self, actuator: usize) -> Range<usize>;
@@ -144,9 +146,43 @@ pub trait DataView {
     fn contacts(&self) -> Vec<ContactRecord>;
     fn forward(&mut self) -> Result<(), String>;
     fn step(&mut self) -> Result<(), String>;
+    /// Compute position and velocity stages before changing controls or applied forces.
+    fn step1(&mut self) -> Result<(), String> {
+        Err("This data view does not support split steps".into())
+    }
+    /// Finish a prepared step. RK4 uses Euler when stepping in two phases.
+    fn step2(&mut self) -> Result<(), String> {
+        Err("This data view does not support split steps".into())
+    }
     fn normalize_quaternions(&mut self);
     /// Seed a controller plugin's reference from the listed joints' positions.
     fn set_controller_reference(&mut self, plugin: usize, joints: &[usize]) -> Result<(), String>;
+}
+
+// Read the entire request before mutating plugin state, including when a
+// task supplies a subset or a different ordering of the configured joints.
+pub(crate) fn controller_reference(
+    qpos: &[f64],
+    joints: &[usize],
+    address: impl Fn(usize) -> Option<usize>,
+) -> Result<Vec<f64>, String> {
+    joints
+        .iter()
+        .map(|&joint| {
+            address(joint)
+                .and_then(|i| qpos.get(i))
+                .copied()
+                .ok_or_else(|| format!("Unknown controller joint {joint}"))
+        })
+        .collect()
+}
+
+pub(crate) fn seed_reference(state: &mut [f64], values: &[f64]) -> Result<(), String> {
+    state
+        .get_mut(..values.len())
+        .ok_or("Controller plugin state is smaller than its joint list")?
+        .copy_from_slice(values);
+    Ok(())
 }
 
 /// Row-major rotation matrix of a unit quaternion, as `mju_quat2Mat`.

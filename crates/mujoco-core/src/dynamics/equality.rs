@@ -14,6 +14,7 @@ impl Data {
             if !self.equality_active[id] {
                 continue;
             }
+            let start = self.constraints.len();
             match equality.kind {
                 EqualityKind::Scalar {
                     first,
@@ -43,6 +44,7 @@ impl Data {
                     );
                 }
             }
+            self.mark_rows(start, crate::ConstraintSource::Equality(id));
         }
     }
 
@@ -54,6 +56,15 @@ impl Data {
         polynomial: [f64; 5],
         softness: Softness,
     ) {
+        if let Some(sleep) = &self.sleep {
+            let asleep = |target| match target {
+                Transmission::Joint(id) => sleep.dof_asleep(model.joints[id].dof),
+                Transmission::Tendon(id) => sleep.tendon_asleep(id) == Some(true),
+            };
+            if asleep(first) && second.is_none_or(asleep) {
+                return;
+            }
+        }
         let displacement = |target: Transmission| {
             let initial = match target {
                 Transmission::Joint(id) => model.qpos0[model.joints[id].qpos],
@@ -80,32 +91,65 @@ impl Data {
             add_moment(model, &self.tendons, second, &mut self.joint_row, scale);
         }
         let row = self.constraints.len();
-        self.add_position_row(
+        let mut columns = Vec::new();
+        if !super::uses_dense_jacobian(model) {
+            for target in std::iter::once(first).chain(second.map(|(target, _)| target)) {
+                match target {
+                    Transmission::Joint(id) => columns.push(model.joints[id].dof),
+                    Transmission::Tendon(id) => columns.extend(model.tendons[id].columns(model)),
+                }
+            }
+            columns.sort_unstable();
+            columns.dedup();
+        }
+        let position = error - softness.margin;
+        self.add_position_row_with_columns(
             softness,
-            error,
+            position,
             model,
             ConstraintKind::Equality,
             Some(inverse_weight),
+            Self::position_impedance(softness, position),
+            0.,
+            columns,
         );
-        if let Some(loads) = &mut self.wrench_rows
-            && self.constraints.len() > row
+        if self.constraints.len() > row
             && let Transmission::Tendon(from) = first
         {
-            loads.tendons.push((from, row, 1.));
+            self.wrench_rows.tendons.push((from, row, 1.));
             if let Some((Transmission::Tendon(to), scale)) = second {
-                loads.tendons.push((to, row, scale));
+                self.wrench_rows.tendons.push((to, row, scale));
             }
         }
     }
 
-    fn add_spatial_equality(
-        &mut self,
+    pub(super) fn spatial_constraint_bias(
+        &self,
+        model: &Model,
+        source: crate::ConstraintSource,
+        axis: usize,
+    ) -> f64 {
+        let crate::ConstraintSource::Equality(id) = source else {
+            unreachable!("Spatial constraint must be an equality");
+        };
+        let EqualityKind::Spatial { targets, weld } = model.equalities[id].kind else {
+            unreachable!("Spatial constraint must have frame targets");
+        };
+        let (bodies, points, poses) = self.spatial_equality_frames(model, targets);
+        let (translation, rotation) = self.spatial_equality_bias(bodies, points, poses, weld);
+        if axis < 3 {
+            translation[axis]
+        } else {
+            rotation[axis - 3]
+        }
+    }
+
+    fn spatial_equality_frames(
+        &self,
         model: &Model,
         targets: EqualityTargets,
-        weld: Option<Weld>,
-        softness: Softness,
-    ) {
-        let (bodies, points, poses) = match targets {
+    ) -> ([usize; 2], [Vec3; 2], [super::Pose; 2]) {
+        match targets {
             EqualityTargets::Bodies { ids, anchors } => {
                 let poses = ids.map(|id| self.body_poses[id]);
                 let points =
@@ -120,30 +164,26 @@ impl Data {
                     poses,
                 )
             }
-        };
-        let translation = points[0] - points[1];
-        self.field.fill((Vec3::zeros(), Vec3::zeros()));
-        for ((body, point), sign) in bodies.into_iter().zip(points).zip([1., -1.]) {
-            for &dof in &model.bodies[body].ancestors {
-                let (linear, angular) = self.jacobian_column(dof, point);
-                self.field[dof].0 += sign * linear;
-                self.field[dof].1 += sign * angular;
-            }
         }
+    }
 
+    fn spatial_equality_bias(
+        &self,
+        bodies: [usize; 2],
+        points: [Vec3; 2],
+        poses: [super::Pose; 2],
+        weld: Option<Weld>,
+    ) -> (Vec3, Vec3) {
         let motion = bodies.map(|body| self.motion[body]);
         let point_acceleration = std::array::from_fn::<_, 2, _>(|i| {
             let offset = points[i] - self.body_poses[bodies[i]].translation.vector;
             motion[i].translated(offset).acceleration
         });
         let translational_bias = point_acceleration[0] - point_acceleration[1];
-        let mut rotation = Vec3::zeros();
         let mut rotational_bias = Vec3::zeros();
         if let Some(weld) = weld {
             let left = poses[1].rotation.inverse().into_inner();
             let right = (poses[0].rotation * weld.rotation).into_inner();
-            rotation = (left * right).imag() * weld.torque_scale;
-
             // Jdot*qvel is the velocity-only acceleration of the anchor
             // residual. Differentiate the quaternion product for the weld rows.
             let omega = motion.map(|motion| Quaternion::from_parts(0., motion.angular));
@@ -156,6 +196,38 @@ impl Data {
                 + left * relative_omega * right_dot)
                 .imag()
                 * (0.5 * weld.torque_scale);
+        }
+        (translational_bias, rotational_bias)
+    }
+
+    fn add_spatial_equality(
+        &mut self,
+        model: &Model,
+        targets: EqualityTargets,
+        weld: Option<Weld>,
+        softness: Softness,
+    ) {
+        let (bodies, points, poses) = self.spatial_equality_frames(model, targets);
+        if !self.can_collide_while_sleeping(model, bodies) {
+            return;
+        }
+        let translation = points[0] - points[1];
+        self.field.fill((Vec3::zeros(), Vec3::zeros()));
+        for ((body, point), sign) in bodies.into_iter().zip(points).zip([1., -1.]) {
+            for &dof in &model.bodies[body].ancestors {
+                let (linear, angular) = self.jacobian_column(dof, point);
+                self.field[dof].0 += sign * linear;
+                self.field[dof].1 += sign * angular;
+            }
+        }
+
+        let (translational_bias, rotational_bias) =
+            self.spatial_equality_bias(bodies, points, poses, weld);
+        let mut rotation = Vec3::zeros();
+        if let Some(weld) = weld {
+            let left = poses[1].rotation.inverse().into_inner();
+            let right = (poses[0].rotation * weld.rotation).into_inner();
+            rotation = (left * right).imag() * weld.torque_scale;
             for (_, angular) in &mut self.field {
                 // Derivative of the imaginary part of q1^-1 * q0 * q_relative.
                 let omega = Quaternion::from_parts(0., *angular);
@@ -169,6 +241,15 @@ impl Data {
         let errors = translation.iter().chain(rotation.iter());
         let bias = translational_bias.iter().chain(rotational_bias.iter());
         let dimension = if weld.is_some() { 6 } else { 3 };
+        let mut columns: Vec<_> = bodies.iter()
+            .flat_map(|&body| model.bodies[body].ancestors.iter().copied()).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        if super::uses_dense_jacobian(model) && !self.field.iter().any(|(linear, angular)| {
+            *linear != Vec3::zeros() || (weld.is_some() && *angular != Vec3::zeros())
+        }) {
+            columns.clear();
+        }
         let first_row = self.constraints.len();
         let mut rows = [None; 6];
         let mut unprojected = [0.; 6];
@@ -182,7 +263,8 @@ impl Data {
             }
             let axis_type = usize::from(index >= 3);
             let row = self.constraints.len();
-            if let Some(constraint) = self.add_position_row_with_impedance(
+            // MuJoCo adds the spatial block together, including zero axes.
+            if let Some(constraint) = self.add_position_row_with_columns(
                 softness,
                 error,
                 model,
@@ -190,10 +272,12 @@ impl Data {
                 Some(first[axis_type] + second[axis_type]),
                 impedance,
                 0.,
+                columns.clone(),
             ) {
                 constraint.acceleration -= bias * constraint.reference_scale;
+                constraint.spatial_bias = Some((index, bias));
                 rows[index] = Some(row);
-            } else if self.wrench_rows.is_some() {
+            } else {
                 // A spatial equality can transmit force along a blocked axis
                 // even when that axis contributes zero to generalized dynamics.
                 let constraint = self.position_constraint(
@@ -204,16 +288,15 @@ impl Data {
                     Some(first[axis_type] + second[axis_type]),
                     impedance,
                     0.,
+                    &[],
                 );
                 unprojected[index] = (constraint.acceleration - bias * constraint.reference_scale)
                     * constraint.inverse_regularizer;
             }
         }
         self.mark_constraint_bodies(model, bodies, first_row);
-        if let Some(loads) = &mut self.wrench_rows
-            && self.constraints.len() > first_row
-        {
-            loads.equalities.push(EqualityLoad {
+        if self.constraints.len() > first_row {
+            self.wrench_rows.equalities.push(EqualityLoad {
                 bodies,
                 points,
                 weld: weld.map(|weld| {

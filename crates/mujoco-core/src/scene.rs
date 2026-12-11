@@ -1,13 +1,23 @@
+#[cfg(feature = "rust-engine")]
+use nalgebra::Matrix3;
 use nalgebra::{Isometry3, Vector3};
 use std::rc::Rc;
 
-mod capsule;
 pub(crate) mod image;
-mod texture;
-pub use capsule::{CapsuleVertex, capsule_vertices};
-pub use texture::TextureRgba8;
 
 pub type Pose = Isometry3<f64>;
+
+/// Compiled selectors for the position and rotation of an attached frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SameFrame {
+    #[default]
+    None,
+    Body,
+    Inertia,
+    BodyRotation,
+    InertiaRotation,
+}
 type Vec3 = Vector3<f64>;
 
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +156,7 @@ impl Texture {
 
     /// The embedded KTX payload. MuJoCo stores its byte count as the texture width
     /// and sets height and channels to one.
+    #[cfg(any(test, feature = "viewer-metadata"))]
     pub fn ktx_bytes(&self) -> Option<&[u8]> {
         (self.ktx && !self.pixels.is_empty()).then_some(&self.pixels)
     }
@@ -191,6 +202,7 @@ pub(crate) fn is_ktx_file(content_type: &str, path: &str) -> bool {
 
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "viewer-metadata")), allow(dead_code))]
 pub enum TextureRole {
     User,
     Rgb,
@@ -219,6 +231,7 @@ pub struct Material {
     pub roughness: f32,
 }
 
+#[cfg(any(test, feature = "viewer-metadata"))]
 impl Material {
     pub fn texture(&self, role: TextureRole) -> Option<usize> {
         self.textures[role as usize]
@@ -251,8 +264,8 @@ impl HeightField {
     pub fn vertex(&self, row: usize, col: usize) -> Vec3 {
         let [x, y, elevation, _] = self.size;
         Vec3::new(
-            2. * x * col as f64 / (self.cols - 1) as f64 - x,
-            2. * y * row as f64 / (self.rows - 1) as f64 - y,
+            2. * x * col as f64 / (self.cols.max(2) - 1) as f64 - x,
+            2. * y * row as f64 / (self.rows.max(2) - 1) as f64 - y,
             f64::from(self.elevations[row * self.cols + col]) * elevation,
         )
     }
@@ -271,31 +284,54 @@ impl HeightField {
 
     /// Triangles of the surface, sides, and base in local coordinates.
     pub fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-        let top = (0..self.rows - 1).flat_map(move |row| {
-            (0..self.cols - 1).flat_map(move |col| self.cell_triangles(row, col))
-        });
         let [x, y, _, base] = self.size;
+        let base_only = self.rows < 2 || self.cols < 2;
+        let (rows, cols) = if base_only {
+            (2, 2)
+        } else {
+            (self.rows, self.cols)
+        };
+        let surface = move |row, col| {
+            if base_only {
+                Vec3::new(
+                    if col == 0 { -x } else { x },
+                    if row == 0 { -y } else { y },
+                    0.,
+                )
+            } else {
+                self.vertex(row, col)
+            }
+        };
+        let top = (0..rows - 1).flat_map(move |row| {
+            (0..cols - 1).flat_map(move |col| {
+                let a = surface(row, col);
+                let b = surface(row, col + 1);
+                let c = surface(row + 1, col + 1);
+                let d = surface(row + 1, col);
+                [[a, c, d], [a, b, c]]
+            })
+        });
         let lower = move |point: Vec3| Vec3::new(point.x, point.y, -base);
         let a = Vec3::new(-x, -y, -base);
         let b = Vec3::new(x, -y, -base);
         let c = Vec3::new(x, y, -base);
         let d = Vec3::new(-x, y, -base);
-        let edges = (0..self.cols - 1)
+        let edges = (0..cols - 1)
             .flat_map(move |col| {
                 [
-                    [self.vertex(0, col), self.vertex(0, col + 1)],
+                    [surface(0, col), surface(0, col + 1)],
                     [
-                        self.vertex(self.rows - 1, col + 1),
-                        self.vertex(self.rows - 1, col),
+                        surface(rows - 1, col + 1),
+                        surface(rows - 1, col),
                     ],
                 ]
             })
-            .chain((0..self.rows - 1).flat_map(move |row| {
+            .chain((0..rows - 1).flat_map(move |row| {
                 [
-                    [self.vertex(row + 1, 0), self.vertex(row, 0)],
+                    [surface(row + 1, 0), surface(row, 0)],
                     [
-                        self.vertex(row, self.cols - 1),
-                        self.vertex(row + 1, self.cols - 1),
+                        surface(row, cols - 1),
+                        surface(row + 1, cols - 1),
                     ],
                 ]
             }));
@@ -350,51 +386,6 @@ pub struct CameraIntrinsics {
     pub principal_point: [f32; 2],
 }
 
-impl Camera {
-    /// Camera-space projection with an OpenGL depth range of -1 to 1.
-    pub fn projection(&self, aspect: f64, near: f64, far: f64) -> nalgebra::Matrix4<f64> {
-        let near = near as f32;
-        let far = far as f32;
-        let [left, right, bottom, top] = if self.orthographic {
-            let height = (self.fovy / 2.) as f32;
-            let width = height * aspect as f32;
-            [-width, width, -height, height]
-        } else if self.intrinsics.sensor_size[1] != 0. {
-            let [width, height] = self.intrinsics.sensor_size.map(|size| size / 2.);
-            let [fx, fy] = self.intrinsics.focal_length;
-            let [cx, cy] = self.intrinsics.principal_point;
-            [
-                -near / fx * (width - cx),
-                near / fx * (width + cx),
-                -near / fy * (height + cy),
-                near / fy * (height - cy),
-            ]
-        } else {
-            let height = (f64::from(near) * (self.fovy.to_radians() / 2.).tan()) as f32;
-            let width = height * aspect as f32;
-            [-width, width, -height, height]
-        }
-        .map(f64::from);
-        let (near, far) = (f64::from(near), f64::from(far));
-        if left == right || bottom == top || near == far {
-            return nalgebra::Matrix4::identity();
-        }
-        if self.orthographic {
-            return nalgebra::Orthographic3::new(left, right, bottom, top, near, far)
-                .to_homogeneous();
-        }
-
-        let mut projection = nalgebra::Matrix4::zeros();
-        projection[(0, 0)] = 2. * near / (right - left);
-        projection[(1, 1)] = 2. * near / (top - bottom);
-        projection[(0, 2)] = (right + left) / (right - left);
-        projection[(1, 2)] = (top + bottom) / (top - bottom);
-        projection[(2, 2)] = -(far + near) / (far - near);
-        projection[(2, 3)] = -2. * far * near / (far - near);
-        projection[(3, 2)] = -1.;
-        projection
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -442,57 +433,6 @@ pub struct Light {
     pub bulb_radius: f32,
 }
 
-impl Light {
-    /// Projects world coordinates into the classic shadow volume, with clip depth in `[0, 1]`.
-    /// Use the world-space pose from `Data::light_pose`.
-    pub fn shadow_transform(
-        &self,
-        position: Vec3,
-        direction: Vec3,
-        statistics: &crate::SceneStatistics,
-        visual: &crate::VisualSettings,
-    ) -> Option<nalgebra::Matrix4<f64>> {
-        use nalgebra::{Isometry3, Matrix4, Orthographic3, Perspective3, Point3};
-
-        if !self.cast_shadow || visual.quality.shadowsize <= 0 {
-            return None;
-        }
-        let near = f64::from(visual.map.znear) * statistics.extent;
-        let far = f64::from(visual.map.zfar) * statistics.extent;
-        if !near.is_finite() || !far.is_finite() || near <= 0. || far <= near {
-            return None;
-        }
-        let projection = match self.kind {
-            LightKind::Directional => {
-                let half_size = f64::from(visual.map.shadowclip) * statistics.extent;
-                if !half_size.is_finite() || half_size <= 0. {
-                    return None;
-                }
-                Orthographic3::new(-half_size, half_size, -half_size, half_size, near, far)
-                    .to_homogeneous()
-            }
-            LightKind::Spot => {
-                let fovy = 2. * f64::from(self.cutoff) * f64::from(visual.map.shadowscale);
-                if !fovy.is_finite() || fovy <= 0. {
-                    return None;
-                }
-                Perspective3::new(1., fovy.min(160.).to_radians(), near, far).to_homogeneous()
-            }
-            LightKind::Point | LightKind::Image => return None,
-        };
-        let direction = direction.try_normalize(1e-15)?;
-        let mut up = direction.cross(&-Vec3::x());
-        if up.norm_squared() <= 0.01 {
-            up = direction.cross(&Vec3::y());
-        }
-        let mut view = Isometry3::look_at_rh(&Point3::origin(), &Point3::from(direction), &up);
-        view.translation.vector = -(view.rotation * position);
-        let mut depth = Matrix4::identity();
-        depth[(2, 2)] = 0.5;
-        depth[(2, 3)] = 0.5;
-        Some(depth * projection * view.to_homogeneous())
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct TendonInfo {
@@ -562,10 +502,18 @@ pub struct FlexBox {
     pub half_size: Vec3,
 }
 
+#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "rust-engine")]
+pub(crate) struct FlexBoxData {
+    pub geometry: FlexBox,
+    pub rotation_matrix: Matrix3<f64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub name: String,
     pub timestep: f64,
+    #[cfg_attr(not(any(test, feature = "viewer-metadata")), allow(dead_code))]
     pub visual: crate::VisualSettings,
     pub statistics: crate::SceneStatistics,
     pub geoms: Vec<Geom>,
@@ -578,6 +526,7 @@ pub(crate) struct Scene {
     pub skins: Vec<crate::Skin>,
     pub sites: Vec<Site>,
     pub cameras: Vec<Camera>,
+    #[cfg_attr(not(any(test, feature = "viewer-metadata")), allow(dead_code))]
     pub lights: Vec<Light>,
     pub bodies: Vec<(String, bool)>,
     pub body_mocap_ids: Rc<[Option<usize>]>,

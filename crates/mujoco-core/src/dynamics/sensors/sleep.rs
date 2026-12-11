@@ -13,7 +13,10 @@ impl Data {
             return false;
         };
         if sensor.sampling.samples > 0
-            || matches!(sensor.kind, SensorKind::User | SensorKind::Rangefinder)
+            || matches!(
+                sensor.kind,
+                SensorKind::User | SensorKind::TouchGrid | SensorKind::Rangefinder
+            )
         {
             return false;
         }
@@ -122,4 +125,25 @@ impl Data {
         }
         status
     }
+}
+
+#[test]
+fn sleeping_site_still_refreshes_plugin_output() {
+    let xml = r#"<mujoco>
+      <option><flag sleep="enable"/></option>
+      <extension><plugin plugin="mujoco.sensor.touch_grid"/></extension>
+      <worldbody><body sleep="init"><freejoint/><geom size=".1"/><site name="pad"/></body></worldbody>
+      <sensor><plugin plugin="mujoco.sensor.touch_grid" objtype="site" objname="pad">
+        <config key="size" value="5 3"/><config key="fov" value="60 45"/>
+        <config key="gamma" value=".5"/><config key="nchannel" value="1"/>
+      </plugin></sensor>
+    </mujoco>"#;
+    let model = Model::from_xml(xml, &crate::Assets::new()).unwrap();
+    let mut data = Data::new(&model);
+    data.forward(&model).unwrap();
+    assert!(data.sleep.as_ref().unwrap().body_asleep(&model, 1));
+    data.sensordata.fill(5.);
+    data.evaluate_sensor_stage(&model, crate::SensorStage::Acceleration, None)
+        .unwrap();
+    assert_eq!(data.sensordata, [0.; 15]);
 }

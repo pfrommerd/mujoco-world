@@ -10,7 +10,7 @@ pub enum SensorStage {
 }
 
 impl SensorStage {
-    #[cfg(all(feature = "native-bindings", any(not(feature = "rust-engine"), test)))]
+    #[cfg(feature = "native-bindings")]
     pub(crate) fn from_code(code: i32) -> Option<Self> {
         [Self::Position, Self::Velocity, Self::Acceleration]
             .into_iter()
@@ -119,6 +119,72 @@ mod tests {
                 }
                 SensorStage::Position => {}
             }
+        }
+    }
+
+    #[test]
+    fn individual_stages_preserve_other_readings_and_state() {
+        if !cfg!(feature = "rust-engine") && std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        use SensorStage::*;
+        for enabled in [true, false] {
+            let xml = MODEL
+                .replace("INTEGRATOR", "Euler")
+                .replace("SENSOR_FLAG", if enabled { "enable" } else { "disable" })
+                .replace(
+                    "</sensor>",
+                    r#"<jointvel joint="slide"/><jointactuatorfrc joint="slide"/>
+                    <jointpos joint="slide" nsample="4" delay=".004"/>
+                    <e_kinetic/></sensor>"#,
+                );
+            let model = Model::from_xml(&xml, &Assets::new()).unwrap();
+            let mut data = model.make_data().unwrap();
+            data.reset_keyframe(0).unwrap();
+            data.forward_skip(crate::ForwardSkip::None, true).unwrap();
+            let mut full = data.try_clone().unwrap();
+            full.set_user_sensor_callback(record(Rc::default()));
+            full.forward().unwrap();
+            let log = Rc::new(RefCell::new(Vec::new()));
+            data.set_user_sensor_callback(record(log.clone()));
+            data.set_control_callback(|_, _| panic!("unexpected control callback"));
+            let initial = data.state(crate::StateMask::INTEGRATION);
+            for (stage, ids) in [
+                (Velocity, &[3usize, 6][..]),
+                (Acceleration, &[0, 7]),
+                (Position, &[2, 4, 5, 8, 9]),
+            ] {
+                let previous = data.try_clone().unwrap();
+                log.borrow_mut().clear();
+                data.evaluate_sensor_stage(stage).unwrap();
+                assert_eq!(data.state(crate::StateMask::INTEGRATION), initial);
+                for id in 0..10 {
+                    let expected = if ids.contains(&id) { &full } else { &previous };
+                    assert_eq!(
+                        data.sensor(id),
+                        expected.sensor(id),
+                        "{stage:?} sensor {id}"
+                    );
+                }
+                let calls = log.borrow();
+                assert_eq!(
+                    calls.len(),
+                    if !enabled {
+                        0
+                    } else if stage == Position {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                assert!(calls.iter().all(|call| call.0 == stage));
+            }
+            assert_eq!(data.sensordata(), full.sensordata());
+            assert_eq!(data.energy()[1], data.sensor(9).unwrap()[0]);
+            data.clear_control_callback();
+            data.step1().unwrap();
+            data.evaluate_sensor_stage(Position).unwrap();
+            data.step2().unwrap();
         }
     }
 

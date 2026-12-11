@@ -24,6 +24,7 @@ use crate::{
         ENABLE_FWDINV, ENABLE_INVDISCRETE, ENABLE_IPC, ENABLE_OVERRIDE, ENABLE_SLEEP,
         ENABLE_SPECULATIVE, Equality, EqualityKind, EqualityTargets, ExplicitPair, FluidOptions,
         GainKind, Geom, GeomFluid, Inertia, Integrator, JacobianMode, Joint, Keyframe, MeshFrame,
+        MeshRayNode, MeshRayNodeKind,
         Model, Pose, SameFrame, SleepPolicy, Softness, Solver, SpatialWrap, Tendon, TendonPath,
         Transmission, Vec3, Weld, body_signature, mesh_bounds, valid_dimension,
     },
@@ -34,14 +35,15 @@ use crate::{
 };
 
 mod flex;
+pub(crate) mod flex_order;
 mod skin;
 pub(crate) use flex::{CutCells, FlexGrid, GridElement};
 pub(crate) use flex::{
-    EdgeFlex, FlexEdge, FlexElasticity, FlexStretch, FlexTopology, RodBend, RodBendKind, RodChain,
+    EdgeFlex, FlexBvhNode, FlexEdge, FlexElasticity, FlexStretch, FlexTopology, RodBend, RodBendKind, RodChain,
     RodReference, ShellBend, StretchElement,
 };
 mod write;
-pub(crate) use write::write;
+pub(crate) use write::{compile_body_bvhs, geom_aabb, write};
 
 const DISABLE_GRAVITY: i32 = 1 << 7;
 
@@ -313,7 +315,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
                 scale: image.doubles("mesh_scale", id)?.into(),
                 min,
                 max,
-                octree: read_mesh_octree(&image, id)?,
+                octree: read_mesh_octree(&image, id)?.into(),
+                ray_bvh: read_mesh_bvh(&image, id, mesh.faces.len())?,
                 tangents: crate::mjcf::mesh_tangents(mesh, &mesh_attributes[id]),
                 polygons: read_mesh_polygons(&image, id, mesh.vertices.len())?,
                 support: read_mesh_support(&image, id, mesh.vertices.len())?,
@@ -333,14 +336,63 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
     if nplastic != image.count("nplastic") {
         return Err(invalid("nplastic"));
     }
-    let geoms = read_geoms(&image, &meshes, &mesh_frames)?;
-    let contacts = read_contacts(&image, &geoms)?;
     let custom = custom::read(&image)?;
-    let plugin_names = (0..image.count("nplugin"))
+    let mut plugin_names = (0..image.count("nplugin"))
         .map(|i| image.name("name_pluginadr", i))
         .collect::<Result<Vec<_>, _>>()?;
-    let plugins: BTreeMap<String, PluginDefinition> = if plugin_names.is_empty() {
-        BTreeMap::new()
+    let mut anonymous = 0;
+    for name in &mut plugin_names {
+        if name.is_empty() {
+            *name = crate::builtin_plugins::instance_key(name, &mut anonymous);
+        }
+    }
+    let plugins: indexmap::IndexMap<String, PluginDefinition> = if plugin_names.is_empty() {
+        indexmap::IndexMap::new()
+    } else if !custom.text.iter().any(|(name, _)| name == PLUGIN_TEXT) {
+        // Bare official 4.0.1 wheel MJBs use the distribution's plugin
+        // slots and NUL-terminated attributes in registration order.
+        let mut plugins = indexmap::IndexMap::new();
+        let mut cursor = 0;
+        let attributes = image.arrays["plugin_attr"];
+        for (i, name) in plugin_names.iter().enumerate() {
+            let slot = image.int("plugin", i)?;
+            let (kind, keys) = crate::builtin_plugins::layout_at_slot(slot)
+                .ok_or_else(|| unsupported("unknown plugin slot without plugin metadata"))?;
+            if image.int("plugin_attradr", i)? as usize != cursor {
+                return Err(invalid("plugin_attradr"));
+            }
+            let mut config = BTreeMap::new();
+            for &key in keys {
+                let value = std::ffi::CStr::from_bytes_until_nul(&attributes[cursor..])
+                    .map_err(|_| invalid("plugin_attr"))?;
+                cursor += value.to_bytes_with_nul().len();
+                if !value.is_empty() {
+                    config.insert(
+                        key.into(),
+                        value
+                            .to_str()
+                            .map_err(|_| invalid("plugin_attr"))?
+                            .to_owned(),
+                    );
+                }
+            }
+            if plugins
+                .insert(
+                    name.clone(),
+                    PluginDefinition {
+                        kind: kind.into(),
+                        config,
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid("plugin names"));
+            }
+        }
+        if cursor != attributes.len() {
+            return Err(invalid("plugin_attr"));
+        }
+        plugins
     } else {
         let text = custom
             .text
@@ -348,21 +400,49 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
             .find(|(name, _)| name == PLUGIN_TEXT)
             .map(|(_, text)| text)
             .ok_or_else(|| unsupported("plugins without mujoco_world.plugins custom text"))?;
-        let plugins: BTreeMap<String, PluginDefinition> = serde_json::from_str(text)
+        let mut plugins: indexmap::IndexMap<String, PluginDefinition> = serde_json::from_str(text)
             .map_err(|error| format!("Invalid {PLUGIN_TEXT}: {error}"))?;
+        for plugin in plugins.values() {
+            crate::builtin_plugins::check(&plugin.kind)?;
+        }
         if plugins.len() != plugin_names.len()
             || plugin_names.iter().any(|name| !plugins.contains_key(name))
         {
             return Err(invalid("plugin names"));
         }
-        plugins
+        // The compiled table determines IDs even when JSON metadata is reordered.
+        plugin_names
+            .iter()
+            .map(|name| {
+                plugins
+                    .swap_remove_entry(name)
+                    .ok_or_else(|| invalid("plugin names"))
+            })
+            .collect::<Result<_, _>>()?
     };
+    let mut state_address = 0;
+    for (id, plugin) in plugins.values().enumerate() {
+        if image.int("plugin_stateadr", id)? as usize != state_address {
+            return Err(invalid("plugin_stateadr"));
+        }
+        let count = crate::builtin_plugins::state_count(&plugin.kind, &plugin.config);
+        if image.int("plugin_statenum", id)? as usize != count {
+            return Err(invalid("plugin_statenum"));
+        }
+        state_address += count;
+    }
+    if state_address != image.count("npluginstate") {
+        return Err(invalid("npluginstate"));
+    }
+    let geoms = read_geoms(&image, &meshes, &mesh_frames, &plugin_names, &plugins)?;
+    let contacts = read_contacts(&image, &geoms)?;
     let (actuators, actuator_history_size) = read_actuators(
         &image,
         &joints,
         tendons.len(),
         image.count("nsite"),
         &plugin_names,
+        &plugins,
     )?;
     let mut keyframes = Vec::new();
     for i in 0..image.count("nkey") {
@@ -495,6 +575,13 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
     let mut model = Model {
         name: image.text(0)?,
         timestep,
+        imported_geom_bounds: Some(
+            (0..geoms.len())
+                .map(|id| {
+                    Ok((image.doubles("geom_aabb", id)?, image.double("geom_rbound", id)?))
+                })
+                .collect::<Result<_, String>>()?,
+        ),
         geoms,
         meshes: meshes.into(),
         mesh_frames,
@@ -503,16 +590,42 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
         materials,
         heightfields,
         flexes,
+        flex_factor_order: Some(
+            (0..image.count("nefmCvert"))
+                .map(|index| image.int("efmC_perm", index))
+                .collect::<Result<_, _>>()?,
+        ),
         skins: skin::read(&image)?,
         cameras,
         camera_placements,
         lights,
         light_placements,
+        body_bvh: read_body_bvh(&image)?,
         bodies,
         joints,
         qpos0,
         qpos_spring,
         dofs,
+        compiled_dof_m0: Some(
+            (0..nv)
+                .map(|dof| image.double("dof_M0", dof))
+                .collect::<Result<_, _>>()?,
+        ),
+        compiled_dof_invweight0: Some(
+            (0..nv)
+                .map(|dof| image.double("dof_invweight0", dof))
+                .collect::<Result<_, _>>()?,
+        ),
+        compiled_body_invweight0: Some(
+            (0..image.count("nbody"))
+                .map(|body| image.doubles::<2>("body_invweight0", body))
+                .collect::<Result<_, _>>()?,
+        ),
+        compiled_subtree_masses: Some(
+            (0..image.count("nbody"))
+                .map(|i| image.double("body_subtreemass", i))
+                .collect::<Result<_, _>>()?,
+        ),
         nmocap: image.count("nmocap"),
         nv,
         na: image.count("na"),
@@ -550,6 +663,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
         custom,
         user_data: read_object_user_data(&image)?,
         keyframes,
+        keyframe_updates: Default::default(),
         equalities,
         equalities_enabled: disable & DISABLE_EQUALITY == 0,
         constraints_enabled: disable & DISABLE_CONSTRAINT == 0,
@@ -606,8 +720,9 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, String> {
         solver,
         jacobian_mode,
     };
+    model.validate_tendon_armatures()?;
     model.validate_flex_options()?;
-    model.sensors = read_sensors(&image, &model, actuator_history_size)?;
+    model.sensors = read_sensors(&image, &model, actuator_history_size, &plugin_names)?;
     model.controllers = Controller::compile(&model, model.plugins.clone())?;
     crate::dynamics::Data::initialize_rod_references(&mut model);
     Ok(model)
@@ -784,6 +899,89 @@ fn read_mesh_polygons(
         .collect()
 }
 
+fn read_body_bvh(image: &Image<'_>) -> Result<Vec<crate::mjcf::BodyBvh>, String> {
+    use crate::mjcf::{BodyBvh, BodyBvhNode};
+    (0..image.count("nbody"))
+        .map(|body| {
+            let range = checked_range(
+                image.int("body_bvhadr", body)?,
+                image.int("body_bvhnum", body)?,
+                image.count("nbvhstatic"),
+                "body BVH",
+            )?;
+            let count = range.len();
+            let mut has_parent = vec![false; count];
+            let nodes = range
+                .enumerate()
+                .map(|(local, index)| {
+                    let children = [
+                        image.optional_index("bvh_child", 2 * index, count)?,
+                        image.optional_index("bvh_child", 2 * index + 1, count)?,
+                    ];
+                    if children.into_iter().flatten().any(|child| {
+                        child <= local || std::mem::replace(&mut has_parent[child], true)
+                    }) {
+                        return Err(invalid("body BVH topology"));
+                    }
+                    let geom = if children == [None; 2] {
+                        let geom = image.index("bvh_nodeid", index, image.count("ngeom"))?;
+                        if image.int("geom_bodyid", geom)? as usize != body {
+                            return Err(invalid("body BVH geom"));
+                        }
+                        Some(geom)
+                    } else {
+                        None
+                    };
+                    Ok(BodyBvhNode { bounds: image.doubles("bvh_aabb", index)?, children, geom })
+                })
+                .collect::<Result<_, String>>()?;
+            Ok(BodyBvh { margin: image.double("body_margin", body)?, nodes })
+        })
+        .collect()
+}
+
+fn read_mesh_bvh(image: &Image<'_>, id: usize, faces: usize) -> Result<Vec<MeshRayNode>, String> {
+    let range = checked_range(
+        image.int("mesh_bvhadr", id)?,
+        image.int("mesh_bvhnum", id)?,
+        image.count("nbvhstatic"),
+        "mesh_bvh",
+    )?;
+    let count = range.len();
+    let nodes = range
+        .map(|index| {
+            let [x, y, z, hx, hy, hz] = image.doubles("bvh_aabb", index)?;
+            let center = Vec3::new(x, y, z);
+            let half = Vec3::new(hx, hy, hz);
+            let kind = match image.optional_index("bvh_nodeid", index, faces)? {
+                Some(face) => MeshRayNodeKind::Face(face),
+                None => MeshRayNodeKind::Branch([
+                    image.optional_index("bvh_child", 2 * index, count)?,
+                    image.optional_index("bvh_child", 2 * index + 1, count)?,
+                ]),
+            };
+            Ok(MeshRayNode {
+                min: center - half,
+                max: center + half,
+                kind,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if count != 0 {
+        let mut visited = vec![false; count];
+        let mut stack = vec![0];
+        while let Some(index) = stack.pop() {
+            if std::mem::replace(&mut visited[index], true) {
+                return Err(invalid("mesh_bvh topology"));
+            }
+            if let MeshRayNodeKind::Branch(children) = nodes[index].kind {
+                stack.extend(children.into_iter().flatten());
+            }
+        }
+    }
+    Ok(nodes)
+}
+
 fn read_mesh_octree(image: &Image<'_>, id: usize) -> Result<Vec<crate::mjcf::MeshSdfNode>, String> {
     let size = image.int("mesh_octnum", id)? as usize;
     let start = image.optional_index("mesh_octadr", id, image.count("noct"))?;
@@ -824,6 +1022,7 @@ fn read_sensors(
     image: &Image<'_>,
     model: &Model,
     mut history_address: usize,
+    plugin_names: &[String],
 ) -> Result<Vec<Sensor>, String> {
     let object = |kind, id| {
         let kind = ObjectType::from_code(kind).ok_or_else(|| invalid("sensor object type"))?;
@@ -861,17 +1060,33 @@ fn read_sensors(
             stage: image.int("sensor_needstage", i)?,
             datatype: image.int("sensor_datatype", i)?,
         });
+        let plugin = image.int("sensor_plugin", i)?;
+        let touch_grid = if kind == SensorKind::TouchGrid {
+            let name = plugin_names
+                .get(plugin as usize)
+                .ok_or_else(|| invalid("sensor_plugin"))?;
+            Some(crate::mjcf::touch_grid::TouchGrid::parse(
+                name,
+                &model.plugins[name],
+            )?)
+        } else if plugin != -1 {
+            return Err(invalid("sensor_plugin"));
+        } else {
+            None
+        };
+        let expected_dimension = touch_grid
+            .as_ref()
+            .map(|grid| grid.dimension())
+            .or_else(|| kind.dimension(model, target, int_parameters));
         if image.int("sensor_adr", i)? as usize != address
             || (user_spec.is_none()
-                && (kind.dimension(model, target, int_parameters) != Some(dimension)
+                && (expected_dimension != Some(dimension)
                     || image.int("sensor_datatype", i)? != kind.datatype(int_parameters)
                     || image.int("sensor_needstage", i)? != kind.stage(int_parameters)))
         {
             return Err(invalid("sensor metadata"));
         }
-        if image.int("sensor_plugin", i)? != -1 {
-            return Err(unsupported("sensor plugin"));
-        }
+
         let sampling = Sampling {
             samples: image.int("sensor_history", 2 * i)?,
             interpolation: image.int("sensor_history", 2 * i + 1)?,
@@ -886,6 +1101,7 @@ fn read_sensors(
             (kind, id) => Some(object(kind, id)?),
         };
         let sensor = Sensor {
+            touch_grid,
             name: image.name("name_sensoradr", i)?,
             kind,
             object: target,
@@ -1066,6 +1282,7 @@ fn read_bodies(image: &Image<'_>, joints: &[Joint]) -> Result<Vec<Body>, String>
         let pose = image.pose("body_pos", "body_quat", i)?;
         let inertial_pose = image.pose("body_ipos", "body_iquat", i)?;
         let rotation = inertial_pose.rotation.to_rotation_matrix();
+        let inertia_diagonal: Vec3 = image.doubles("body_inertia", i)?.into();
         let mut ancestors = if i > 0 {
             bodies[parent].ancestors.clone()
         } else {
@@ -1111,8 +1328,9 @@ fn read_bodies(image: &Image<'_>, joints: &[Joint]) -> Result<Vec<Body>, String>
                 center: inertial_pose.translation.vector,
                 rotation: inertial_pose.rotation,
                 tensor: rotation.matrix()
-                    * Matrix3::from_diagonal(&image.doubles("body_inertia", i)?.into())
+                    * Matrix3::from_diagonal(&inertia_diagonal)
                     * rotation.matrix().transpose(),
+                local_diagonal: Some(inertia_diagonal),
             },
         });
     }
@@ -1134,7 +1352,7 @@ fn read_shape(kind: i32, data: i32, meshes: usize, heightfields: usize) -> Resul
         4 => Ok(Shape::Ellipsoid),
         5 => Ok(Shape::Cylinder),
         6 => Ok(Shape::Box),
-        7 if (data as usize) < meshes => Ok(Shape::Mesh(data as usize)),
+        7 | 8 if (data as usize) < meshes => Ok(Shape::Mesh(data as usize)),
         _ => Err(unsupported(&format!("geometry type {kind}"))),
     }
 }
@@ -1147,7 +1365,7 @@ fn read_heightfields(image: &Image<'_>) -> Result<Vec<HeightField>, String> {
             let cols = image.int("hfield_ncol", i)? as usize;
             let length = rows
                 .checked_mul(cols)
-                .filter(|_| rows >= 2 && cols >= 2 && size.iter().all(|&value| value > 0.))
+                .filter(|_| rows >= 1 && cols >= 1 && size.iter().all(|&value| value > 0.))
                 .ok_or_else(|| invalid("heightfield dimensions"))?;
             let address = image.int("hfield_adr", i)?;
             let length = i32::try_from(length).map_err(|_| invalid("heightfield dimensions"))?;
@@ -1172,15 +1390,32 @@ fn read_appearance(image: &Image<'_>) -> Result<(Vec<Texture>, Vec<Material>), S
     let textures = (0..image.count("ntex"))
         .map(|i| {
             let address = i64::from_le_bytes(entry(image.arrays["tex_adr"], i, "tex_adr")?);
-            if address == -1 {
-                return Err(unsupported(
-                    "texture references; embed assets before saving",
-                ));
-            }
-            let start = usize::try_from(address).map_err(|_| invalid("tex_adr"))?;
             let width = image.int("tex_width", i)?;
             let height = image.int("tex_height", i)?;
             let channels = image.int("tex_nchannel", i)?;
+            let kind = TextureKind::from_code(image.int("tex_type", i)?)
+                .ok_or_else(|| invalid("tex_type"))?;
+            let color_space = TextureColorSpace::from_code(image.int("tex_colorspace", i)?)
+                .ok_or_else(|| invalid("tex_colorspace"))?;
+            let path = image.path("tex_pathadr", i)?;
+            let ktx = is_ktx_file(&image.path("tex_contenttypeadr", i)?, &path);
+            let name = image.name("name_texadr", i)?;
+            if address == -1 {
+                if path.is_empty() || width != 0 || height != 0 || !(1..=4).contains(&channels) {
+                    return Err(invalid("texture reference"));
+                }
+                return Ok(Texture {
+                    name,
+                    kind,
+                    color_space,
+                    width: 0,
+                    height: 0,
+                    channels: channels as u8,
+                    pixels: Vec::new().into(),
+                    ktx,
+                });
+            }
+            let start = usize::try_from(address).map_err(|_| invalid("tex_adr"))?;
             if width <= 0 || height <= 0 || !(1..=4).contains(&channels) {
                 return Err(invalid("texture dimensions"));
             }
@@ -1194,19 +1429,13 @@ fn read_appearance(image: &Image<'_>) -> Result<(Vec<Texture>, Vec<Material>), S
             let pixels = image.arrays["tex_data"]
                 .get(start..end)
                 .ok_or_else(|| invalid("tex_data"))?;
-            let ktx = is_ktx_file(
-                &image.path("tex_contenttypeadr", i)?,
-                &image.path("tex_pathadr", i)?,
-            );
             if ktx && (height != 1 || channels != 1) {
                 return Err(invalid("KTX texture dimensions"));
             }
             Ok(Texture {
-                name: image.name("name_texadr", i)?,
-                kind: TextureKind::from_code(image.int("tex_type", i)?)
-                    .ok_or_else(|| invalid("tex_type"))?,
-                color_space: TextureColorSpace::from_code(image.int("tex_colorspace", i)?)
-                    .ok_or_else(|| invalid("tex_colorspace"))?,
+                name,
+                kind,
+                color_space,
                 width: width as u32,
                 height: height as u32,
                 channels: channels as u8,
@@ -1380,8 +1609,11 @@ fn read_mesh_support(
 
 fn read_geoms(
     image: &Image<'_>,
+
     meshes: &[Mesh],
     frames: &[MeshFrame],
+    names: &[String],
+    plugins: &indexmap::IndexMap<String, PluginDefinition>,
 ) -> Result<Vec<Geom>, String> {
     let mut hulls = BTreeMap::<usize, SharedShape>::new();
     let mut explicit_geoms = BTreeSet::new();
@@ -1437,6 +1669,23 @@ fn read_geoms(
                 })
             };
             Ok(Geom {
+                sdf: if image.int("geom_type", i)? == 8 {
+                    use crate::mjcf::sdf::{Field, Surface};
+                    let Shape::Mesh(id) = shape else {
+                        return Err(invalid("geom_dataid"));
+                    };
+                    Some(if image.int("geom_plugin", i)? == -1 {
+                        if frames[id].octree.is_empty() {
+                            return Err(invalid("SDF geom has no mesh octree"));
+                        }
+                        Surface::Octree(frames[id].octree.clone())
+                    } else {
+                        let name = &names[image.index("geom_plugin", i, names.len())?];
+                        Surface::Plugin(name.clone(), Field::parse(&plugins[name])?)
+                    })
+                } else {
+                    None
+                },
                 name: image.name("name_geomadr", i)?,
                 body,
                 pose: image.pose("geom_pos", "geom_quat", i)?,
@@ -1556,6 +1805,7 @@ fn read_actuators(
     tendons: usize,
     sites: usize,
     plugins: &[String],
+    definitions: &indexmap::IndexMap<String, PluginDefinition>,
 ) -> Result<(Vec<Actuator>, usize), String> {
     let count = image.count("nactuator");
     let mut next_output = 0;
@@ -1642,7 +1892,8 @@ fn read_actuators(
                         .clone(),
                 )
             };
-            if instance.is_some()
+            let plugin_pid = instance.as_ref().map(|name| crate::mjcf::plugin_pid::Pid::parse(&definitions[name])).transpose()?.flatten();
+            if instance.is_some() && plugin_pid.is_none()
                 && !matches!(transmission, ActuatorTransmission::Joint { id, .. } if joints[id].dofs().len() == 1)
             {
                 return Err(unsupported("multi-DOF plugin actuator"));
@@ -1737,8 +1988,12 @@ fn read_actuators(
                 .flag("actuator_actlimited", i)?
                 .then(|| image.doubles::<2>("actuator_actrange", i))
                 .transpose()?;
+            let plugin_states = plugin_pid.map(|pid| pid.activation_count(kind)).transpose()?;
+            let kind = kind.or_else(|| (plugin_states.unwrap_or(0) > 0).then_some(ActivationKind::Plugin));
             let activation = if let Some(kind) = kind {
-                let states = if gain_kind == GainKind::So3 {
+                let states = if let Some(states) = plugin_states {
+                    states
+                } else if gain_kind == GainKind::So3 {
                     3
                 } else if kind == ActivationKind::User {
                     usize::try_from(dimension).map_err(|_| invalid("actuator_actnum"))?
@@ -1751,13 +2006,16 @@ fn read_actuators(
                 } else {
                     next_activation as i32
                 };
+                let allows_empty_activation = kind == ActivationKind::DcMotor
+                    || plugin_pid.is_some()
+                        && crate::mjcf::plugin_pid::Pid::shares_target_slot(kind);
                 if address != expected_address
                     || dimension as usize != states
-                    || states == 0 && kind != ActivationKind::DcMotor
+                    || states == 0 && !allows_empty_activation
                     || next_activation + states > image.count("na")
                     || range.is_some_and(|[low, high]| low >= high)
-                    || kind == ActivationKind::DcMotor && (!early || range.is_some())
-                    || instance.is_some()
+                    || kind == ActivationKind::DcMotor && !early
+                    || instance.is_some() && plugin_pid.is_none()
                 {
                     return Err(invalid("actuator activation"));
                 }
@@ -1778,16 +2036,14 @@ fn read_actuators(
                 None
             };
             let mut control_limits = [None; 4];
-            for (slot, range) in (control_start..next_control).zip(&mut control_limits) {
-                *range = image
-                    .flag("actuator_ctrllimited", slot)?
-                    .then(|| image.doubles::<2>("actuator_ctrlrange", slot))
-                    .transpose()?;
+            let mut inactive_control_ranges = [[0.; 2]; 4];
+            for (index, slot) in (control_start..next_control).enumerate() {
+                let range = image.doubles::<2>("actuator_ctrlrange", slot)?;
+                inactive_control_ranges[index] = range;
+                control_limits[index] = image.flag("actuator_ctrllimited", slot)?.then_some(range);
             }
-            let force_range = image
-                .flag("actuator_forcelimited", i)?
-                .then(|| image.doubles::<2>("actuator_forcerange", i))
-                .transpose()?;
+            let inactive_force_range = image.doubles::<2>("actuator_forcerange", i)?;
+            let force_range = image.flag("actuator_forcelimited", i)?.then_some(inactive_force_range);
             if control_limits
                 .into_iter()
                 .chain([force_range])
@@ -1813,6 +2069,7 @@ fn read_actuators(
                 *range = image.doubles("actuator_lengthrange", output)?;
             }
             Ok(Actuator {
+                plugin_pid,
                 name: image.name("name_actuatoradr", i)?,
                 group: image.int("actuator_group", i)?,
                 transmission,
@@ -1821,6 +2078,9 @@ fn read_actuators(
                 control_start,
                 control_spec,
                 control_limits,
+                inactive_control_ranges,
+                inactive_activation_range: image.doubles("actuator_actrange", i)?,
+                inactive_force_range,
                 sampling,
                 force_range,
                 activation,
@@ -1905,11 +2165,38 @@ fn read_tendons(
             return Err(invalid("tendon_armature"));
         }
         path.validate(armature)?;
+        let row = checked_range(
+            image.int("ten_J_rowadr", i)?,
+            image.int("ten_J_rownnz", i)?,
+            image.count("nJten"),
+            "tendon Jacobian row",
+        )?;
+        let columns = row
+            .map(|j| image.index("ten_J_colind", j, image.count("nv")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if columns.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(invalid("tendon Jacobian column order"));
+        }
+        let tree_count = image.int("tendon_treenum", i)? as usize;
+        let tree_limit = image.count("ntree");
+        let mut trees = [-1; 2];
+        if tree_count > tree_limit {
+            return Err(invalid("tendon tree count"));
+        }
+        for (slot, tree) in trees.iter_mut().enumerate().take(tree_count) {
+            *tree = image.index("tendon_treeid", 2 * i + slot, tree_limit)? as i32;
+        }
         tendons.push(Tendon {
             name: image.name("name_tendonadr", i)?,
             path,
+            compiled_columns: Some(columns),
+            compiled_trees: Some((tree_count, trees)),
+            compiled_length: Some(image.double("tendon_length0", i)?),
+            compiled_inverse_weight: Some(image.double("tendon_invweight0", i)?),
             range: range("tendon_range", "tendon_limited")?,
+            inactive_range: image.doubles("tendon_range", i)?,
             force_range: range("tendon_actfrcrange", "tendon_actfrclimited")?,
+            inactive_force_range: image.doubles("tendon_actfrcrange", i)?,
             stiffness: [image.double("tendon_stiffness", i)?, k1, k2],
             damping: [image.double("tendon_damping", i)?, b1, b2],
             armature,
@@ -1983,6 +2270,149 @@ mod compiled_dynamics_tests {
         let offset = slot.as_ptr().addr() - bytes.as_ptr().addr();
         for (bytes, &value) in bytes[offset..offset + size].chunks_exact_mut(8).zip(values) {
             bytes.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn native_mjb_tendon_constants_drive_runtime_equality() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = Library::open_installed().unwrap();
+        let model = library
+            .load_bundle(
+                "tendon.xml",
+                br#"<mujoco>
+                    <worldbody><body>
+                        <joint name="slide" type="slide"/><geom size=".1" mass="1"/>
+                    </body></worldbody>
+                    <tendon><fixed name="rope"><joint joint="slide" coef="1"/></fixed></tendon>
+                    <equality><tendon tendon1="rope"/></equality>
+                </mujoco>"#,
+                &Assets::new(),
+            )
+            .unwrap();
+        let mut bytes = model.to_hermetic_mjb().unwrap();
+        replace_doubles(&mut bytes, "tendon_length0", &[0.125]);
+        replace_doubles(&mut bytes, "tendon_invweight0", &[3.]);
+        let mut native = library.load_mjb(&bytes).unwrap().make_data().unwrap();
+        let mut imported = read(&bytes).unwrap();
+        let mut rust = crate::dynamics::Data::new(&imported);
+        native.qpos_mut()[0] = 0.25;
+        rust.qpos[0] = 0.25;
+        native.forward();
+        rust.forward(&imported).unwrap();
+        assert!((native.qacc()[0] - rust.qacc[0]).abs() < 1e-9);
+        let scene = imported.take_scene();
+        let exported = write(&imported, &scene).unwrap();
+        let source = File::read(&bytes).unwrap();
+        let exported = File::read(&exported).unwrap();
+        for field in ["tendon_length0", "tendon_invweight0"] {
+            assert_eq!(source.arrays[field], exported.arrays[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn native_mjb_reference_weights_survive_rust_import_and_reexport() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = Library::open_installed().unwrap();
+        let source = library
+            .load_bundle(
+                "weights.xml",
+                br#"<mujoco><worldbody>
+                    <geom type="plane" size="0 0 .1"/>
+                    <body pos="0 0 .12"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+                    <body pos=".3 0 0"><joint type="hinge" range="-1 1"/>
+                        <geom type="sphere" size=".05"/></body>
+                </worldbody></mujoco>"#,
+                &Assets::new(),
+            )
+            .unwrap();
+        let native_mjb = source.to_hermetic_mjb().unwrap();
+        let reference = File::read(&native_mjb).unwrap();
+        let decode = |field: &str| {
+            reference.arrays[field]
+                .chunks_exact(8)
+                .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let mut imported = read(&native_mjb).unwrap();
+        assert_eq!(
+            imported.compiled_dof_m0.as_deref(),
+            Some(decode("dof_M0").as_slice())
+        );
+        assert_eq!(
+            imported.compiled_dof_invweight0.as_deref(),
+            Some(decode("dof_invweight0").as_slice())
+        );
+        assert_eq!(
+            imported.compiled_body_invweight0.as_ref().map(|weights| {
+                weights
+                    .iter()
+                    .flat_map(|weight| weight.iter().copied())
+                    .collect::<Vec<_>>()
+            }),
+            Some(decode("body_invweight0"))
+        );
+
+        let data = crate::dynamics::Data::new(&imported);
+        let (dof_weights, body_weights) = data.reference_weights_trace();
+        assert_eq!(dof_weights, decode("dof_invweight0"));
+        assert_eq!(body_weights, decode("body_invweight0"));
+
+        let scene = imported.take_scene();
+        let reexported = write(&imported, &scene).unwrap();
+        let reexported = File::read(&reexported).unwrap();
+        for field in ["dof_M0", "dof_invweight0", "body_invweight0"] {
+            assert_eq!(reference.arrays[field], reexported.arrays[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn native_flex_source_topology_survives_rust_mjb_roundtrip() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = Library::open_installed().unwrap();
+        let source = library
+            .load_bundle(
+                "flex-roundtrip.xml",
+                br#"<mujoco>
+                    <worldbody>
+                        <flexcomp name="shell" type="grid" dim="2"
+                                  count="2 2 1" spacing=".1 .1 .1" mass="1"
+                                  flatskin="true" rgba=".2 .4 .6 1">
+                            <contact selfcollide="none"/>
+                        </flexcomp>
+                        <flexcomp name="textured" type="direct" dim="2" mass=".1"
+                                  point="0 0 0  .1 0 0  0 .1 0  .1 .1 .02"
+                                  element="0 1 2  1 3 2"
+                                  texcoord="0 0  1 0  0 1  1 1"/>
+                    </worldbody>
+                </mujoco>"#,
+                &Assets::new(),
+            )
+            .unwrap();
+        let native_mjb = source.to_hermetic_mjb().unwrap();
+        let reference = File::read(&native_mjb).unwrap();
+        let imported = read(&native_mjb).unwrap();
+        let reexported = write(&imported, &source.scene()).unwrap();
+        let reexported = File::read(&reexported).unwrap();
+
+        for field in [
+            "flex_edge",
+            "flex_elemedge",
+            "flex_elem",
+            "flex_shell",
+            "flex_elemlayer",
+            "flex_rgba",
+            "flex_flatskin",
+            "flex_texcoord",
+            "flex_elemtexcoord",
+        ] {
+            assert_eq!(reference.arrays[field], reexported.arrays[field], "{field}");
         }
     }
 
@@ -2273,4 +2703,31 @@ mod compiled_dynamics_tests {
             }
         }
     }
+}
+
+/// Preserve the original MJB byte layout, including fields unknown to the compiler.
+pub(crate) fn export_with_keyframes(model: &Model, original: &[u8]) -> Result<Vec<u8>, String> {
+    let mut bytes = original.to_vec();
+    let updates = model.keyframe_updates.borrow();
+    if updates.is_empty() {
+        return Ok(bytes);
+    }
+    let image = File::read(original)?;
+    for (&index, key) in updates.iter() {
+        for (field, values) in key.fields() {
+            if values.is_empty() {
+                continue;
+            }
+            let array = image.arrays[field];
+            let width = std::mem::size_of_val(values);
+            if model.keyframes.len().checked_mul(width) != Some(array.len()) {
+                return Err(invalid(field));
+            }
+            let start = array.as_ptr().addr() - original.as_ptr().addr() + index * width;
+            for (slot, value) in bytes[start..start + width].chunks_exact_mut(8).zip(values) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    Ok(bytes)
 }

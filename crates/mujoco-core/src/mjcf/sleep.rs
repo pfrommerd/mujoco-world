@@ -1,17 +1,7 @@
 use super::{ActuatorTransmission, JointKind, Model, Pose};
 use nalgebra::Point3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub(crate) enum SleepPolicy {
-    Auto = 0,
-    AutoNever = 1,
-    AutoAllowed = 2,
-    Never = 3,
-    Allowed = 4,
-    Init = 5,
-}
-
+pub(crate) use crate::SleepPolicy;
 impl SleepPolicy {
     pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
         match value.unwrap_or("auto") {
@@ -22,31 +12,30 @@ impl SleepPolicy {
             value => Err(format!("Invalid MJCF sleep policy {value:?}")),
         }
     }
-
-    pub(crate) fn from_code(value: i32) -> Result<Self, String> {
-        match value {
-            0 => Ok(Self::Auto),
-            1 => Ok(Self::AutoNever),
-            2 => Ok(Self::AutoAllowed),
-            3 => Ok(Self::Never),
-            4 => Ok(Self::Allowed),
-            5 => Ok(Self::Init),
-            _ => Err(format!("Invalid MJB sleep policy {value}")),
-        }
-    }
 }
 
 impl Model {
+    pub(crate) fn tendon_has_metric_terms(&self, id: usize) -> bool {
+        let tendon = &self.tendons[id];
+        self.springs_enabled && tendon.stiffness != [0.; 3]
+            || self.dampers_enabled
+                && (tendon.damping != [0.; 3]
+                    || self.actuators.iter().any(|actuator| {
+                        actuator.transmission == ActuatorTransmission::Tendon(id)
+                            && actuator.has_passive_properties()
+                    }))
+    }
+
     pub(crate) fn actuator_sleep_targets(
         &self,
         transmission: ActuatorTransmission,
-        tendon_dofs: &[Vec<usize>],
+        tendon_dofs: impl FnOnce(usize) -> Vec<usize>,
     ) -> (Vec<usize>, bool) {
         let sites = match transmission {
             ActuatorTransmission::Joint { id, .. } | ActuatorTransmission::BallOrientation(id) => {
                 return (vec![self.joints[id].dof], false);
             }
-            ActuatorTransmission::Tendon(id) => return (tendon_dofs[id].clone(), false),
+            ActuatorTransmission::Tendon(id) => return (tendon_dofs(id), false),
             ActuatorTransmission::Body(id) => {
                 let body = &self.bodies[id];
                 return (
@@ -93,7 +82,8 @@ impl Model {
         let mut auto_never = vec![false; self.nv];
         let mut tendon_damping = vec![false; self.tendons.len()];
         for actuator in &self.actuators {
-            let (dofs, _) = self.actuator_sleep_targets(actuator.transmission, &tendon_dofs);
+            let (dofs, _) =
+                self.actuator_sleep_targets(actuator.transmission, |id| tendon_dofs[id].clone());
             for dof in dofs {
                 auto_never[roots[dof]] = true;
             }

@@ -6,7 +6,7 @@ mod rod;
 mod rod_chain;
 mod snh;
 
-use super::{ConstraintKind, Data, Model, Softness, Vec3, dot, factor, solve_factored};
+use super::{ConstraintKind, Data, Model, Softness, Vec3, dot};
 use crate::mjb::{EdgeFlex, FlexEdge, FlexStretch};
 use crate::mjcf::EqualityKind;
 
@@ -28,7 +28,8 @@ impl Data {
         data.inertia_and_bias(model);
         data.tendon_passive(model);
         data.factor.copy_from(&data.mass);
-        factor(&mut data.factor)?;
+        data.inertia_factor
+            .factor_mass(&mut data.factor, &data.mass, false)?;
         let mut weights = Vec::new();
         for (id, flex) in model.flexes.iter().enumerate() {
             if !needs_weights(id, flex) {
@@ -43,7 +44,7 @@ impl Data {
                 } else {
                     data.flex_edge_row(model, flex, edge);
                     data.candidate.copy_from_slice(&data.joint_row);
-                    solve_factored(&data.factor, &mut data.candidate);
+                    data.inertia_factor.solve(&data.factor, &mut data.candidate);
                     dot(&data.joint_row, &data.candidate)
                 };
                 weights.push((id, index, weight));
@@ -80,14 +81,23 @@ impl Data {
         if !model.springs_enabled && !model.dampers_enabled {
             return;
         }
-        for flex in &model.flexes {
+        for (flex_id, flex) in model.flexes.iter().enumerate() {
+            if flex.is_rigid() {
+                continue;
+            }
             let rayleigh = if model.dampers_enabled {
                 flex.elasticity.damping
             } else {
                 0.
             };
             if let Some(grid) = &flex.grid {
-                self.grid_passive(model, grid, rayleigh, flex.elasticity.plastic_address);
+                self.grid_passive(
+                    model,
+                    flex_id,
+                    grid,
+                    rayleigh,
+                    flex.elasticity.plastic_address,
+                );
                 continue;
             }
             if model.springs_enabled || rayleigh != 0. {
@@ -110,13 +120,29 @@ impl Data {
             if stiffness == 0. && damping == 0. {
                 continue;
             }
+            let mut spring = vec![0.; self.passive.len()];
+            let mut damper = vec![0.; self.passive.len()];
             for edge in &flex.active_edges {
-                let error = self.flex_edge_row(model, flex, edge);
+                self.flex_edge_row(model, flex, edge);
                 let speed = dot(&self.joint_row, &self.qvel);
-                let force = -stiffness * error - damping * speed;
-                for (passive, jacobian) in self.passive.iter_mut().zip(&self.joint_row) {
-                    *passive += force * jacobian;
+                let points = edge
+                    .endpoints
+                    .map(|id| self.flex_positions[flex.info.vertices.start + id]);
+                let length = (points[1] - points[0]).norm();
+                let spring_force = stiffness * (edge.rest_length - length);
+                let damper_force = -damping * speed;
+                for dof in 0..self.joint_row.len() {
+                    spring[dof] += self.joint_row[dof] * spring_force;
+                    damper[dof] += self.joint_row[dof] * damper_force;
                 }
+            }
+            // MuJoCo accumulates spring and damper forces independently before
+            // adding them to qfrc_passive.
+            for dof in 0..self.passive.len() {
+                self.spring_force[dof] += spring[dof];
+                self.damper_force[dof] += damper[dof];
+                self.passive[dof] += spring[dof];
+                self.passive[dof] += damper[dof];
             }
         }
     }
@@ -134,6 +160,8 @@ impl Data {
             .elasticity
             .plastic_address
             .filter(|_| flex.plastic_stretch_size() > 0);
+        let mut spring_forces = vec![Vec3::zeros(); flex.vertices.len()];
+        let mut damping_forces = vec![Vec3::zeros(); flex.vertices.len()];
         for (index, element) in stretch.elements.iter().enumerate() {
             if let Some(reference) = &element.snh_reference {
                 let vertices: [usize; 4] =
@@ -149,7 +177,7 @@ impl Data {
                     });
                     (rayleigh, velocities)
                 });
-                let forces = snh::forces(
+                let (forces, dampers) = snh::forces(
                     &element.stiffness,
                     reference,
                     &current,
@@ -157,12 +185,13 @@ impl Data {
                     model.springs_enabled,
                     damping,
                 );
-                for (vertex, force) in vertices.into_iter().zip(forces) {
-                    self.add_flex_vertex_force(model, flex, vertex, force);
+                for ((vertex, force), damper) in vertices.into_iter().zip(forces).zip(dampers) {
+                    self.add_flex_vertex_force(model, flex, vertex, force, damper);
                 }
                 continue;
             }
-            let mut elongation = [0.; 6];
+            let mut spring_elongation = [0.; 6];
+            let mut damping_elongation = [0.; 6];
             let mut segments = [Vec3::zeros(); 6];
             for (local, &edge) in element.edges[..edge_count].iter().enumerate() {
                 let [a, b] = flex.info.edges[edge];
@@ -173,7 +202,7 @@ impl Data {
                     let rest = stretch.rest_lengths[edge];
                     let plastic = plastic_start
                         .map_or(0., |start| self.plastic[start + index * edge_count + local]);
-                    elongation[local] = length * length - rest * rest - plastic;
+                    spring_elongation[local] = length * length - rest * rest - plastic;
                 }
                 segments[local] = segment;
                 if damping != 0. {
@@ -183,27 +212,46 @@ impl Data {
                     // Rayleigh damping uses the difference of squared current and
                     // backward-extrapolated edge lengths.
                     let delta = segment.dot(&(vb - va)) * model.timestep / length.max(1e-15);
-                    elongation[local] += damping * delta * (2. * length - delta);
+                    damping_elongation[local] = damping * delta * (2. * length - delta);
                 }
             }
-            let mut tension = [0.; 6];
-            let mut coefficients = element.stiffness.iter();
-            for row in 0..edge_count {
-                for col in row..edge_count {
-                    let coefficient = coefficients.next().unwrap();
-                    tension[row] += coefficient * elongation[col];
-                    if row != col {
-                        tension[col] += coefficient * elongation[row];
+            // MuJoCo evaluates spring and Rayleigh damping through separate
+            // stiffness products. Preserve its dense row and accumulation order.
+            let tension = |elongation: &[f64; 6]| {
+                let mut metric = [[0.; 6]; 6];
+                let mut coefficients = element.stiffness.iter();
+                for row in 0..edge_count {
+                    for col in row..edge_count {
+                        let coefficient = *coefficients.next().unwrap();
+                        metric[row][col] = coefficient;
+                        metric[col][row] = coefficient;
                     }
                 }
-            }
+                let mut result = [0.; 6];
+                for row in 0..edge_count {
+                    for col in 0..edge_count {
+                        result[row] += metric[row][col] * elongation[col];
+                    }
+                }
+                result
+            };
+            let spring_tension = tension(&spring_elongation);
+            let damping_tension = tension(&damping_elongation);
             for (local, &edge) in element.edges[..edge_count].iter().enumerate() {
-                let force = tension[local] * segments[local];
+                let spring_force = spring_tension[local] * segments[local];
+                let damping_force = damping_tension[local] * segments[local];
                 let [a, b] = flex.info.edges[edge];
-                for (vertex, force) in [(a, force), (b, -force)] {
-                    self.add_flex_vertex_force(model, flex, vertex, force);
+                for (vertex, sign) in [(a, 1.), (b, -1.)] {
+                    spring_forces[vertex] += sign * spring_force;
+                    damping_forces[vertex] += sign * damping_force;
                 }
             }
+        }
+        for (vertex, force) in spring_forces.into_iter().enumerate() {
+            self.add_flex_vertex_force(model, flex, vertex, force, Vec3::zeros());
+        }
+        for (vertex, force) in damping_forces.into_iter().enumerate() {
+            self.add_flex_vertex_force(model, flex, vertex, force, force);
         }
     }
 
@@ -237,10 +285,17 @@ impl Data {
             } else {
                 ([Vec3::zeros(); 4], [Vec3::zeros(); 4])
             };
+            let mut rates = [Vec3::zeros(); 4];
             if damping != 0. {
-                for ((state, position), vertex) in state.iter_mut().zip(positions).zip(vertices) {
-                    *state += damping
+                for (((state, position), vertex), rate) in state
+                    .iter_mut()
+                    .zip(positions)
+                    .zip(vertices)
+                    .zip(&mut rates)
+                {
+                    *rate = damping
                         * self.flex_vertex_velocity(model, flex, vertex, position, &self.qvel);
+                    *state += *rate;
                 }
             }
             for (row, vertex) in vertices.into_iter().enumerate() {
@@ -250,7 +305,12 @@ impl Data {
                     .map(|(position, weight)| position * *weight)
                     .sum::<Vec3>();
                 let force = volume_force[row] - plate_force;
-                self.add_flex_vertex_force(model, flex, vertex, force);
+                let damper = -rates
+                    .iter()
+                    .zip(&hinge.coefficients[4 * row..4 * row + 4])
+                    .map(|(rate, weight)| rate * *weight)
+                    .sum::<Vec3>();
+                self.add_flex_vertex_force(model, flex, vertex, force, damper);
             }
         }
     }
@@ -276,11 +336,15 @@ impl Data {
         flex: &EdgeFlex,
         vertex: usize,
         force: Vec3,
+        damper: Vec3,
     ) {
         let point = self.flex_positions[flex.info.vertices.start + vertex];
         for &dof in &model.bodies[flex.vertices[vertex].0].ancestors {
             let (linear, _) = self.jacobian_column(dof, point);
+            // Retain the original combined reduction for the dynamics solve.
             self.passive[dof] += linear.dot(&force);
+            self.damper_force[dof] += linear.dot(&damper);
+            self.spring_force[dof] += linear.dot(&(force - damper));
         }
     }
 
@@ -288,12 +352,27 @@ impl Data {
         let flex = &model.flexes[id];
         for edge in &flex.active_edges {
             let error = self.flex_edge_row(model, flex, edge);
-            self.add_position_row(
+            let mut columns = Vec::new();
+            if !super::uses_dense_jacobian(model) {
+                // Both point Jacobians contribute their full body chains, even
+                // when a column projects to zero along the current edge.
+                columns.extend(edge.endpoints.iter().flat_map(|&vertex| {
+                    let body = flex.vertices[vertex].0;
+                    model.bodies[model.bodies[body].weld].ancestors.iter().copied()
+                }));
+                columns.sort_unstable();
+                columns.dedup();
+            }
+            let position = error - softness.margin;
+            self.add_position_row_with_columns(
                 softness,
-                error,
+                position,
                 model,
                 ConstraintKind::Equality,
                 Some(edge.inverse_weight),
+                Self::position_impedance(softness, position),
+                0.,
+                columns,
             );
         }
     }
@@ -327,5 +406,50 @@ impl Model {
         self.equalities
             .iter()
             .any(|equality| matches!(equality.kind, EqualityKind::FlexEdges(flex) if flex == id))
+    }
+}
+
+#[cfg(all(test, feature = "native-bindings"))]
+#[test]
+fn imported_rigid_flex_skips_passive_elasticity() {
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+        return;
+    }
+    use crate::backends::native::Model as NativeModel;
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"><flag contact="disable"/></option>
+        <worldbody>
+            <body name="middle" pos="1 0 0">
+                <joint type="slide" axis="0 1 0"/>
+                <inertial mass="1" pos="0 0 0" diaginertia=".1 .1 .1"/>
+            </body>
+        </worldbody>
+        <deformable>
+            <flex name="rod" dim="1" body="world middle world"
+                  vertex="0 0 0  0 0 0  2 0 0" element="0 1 1 2" radius=".05">
+                <elasticity young="37000" poisson=".27" section="circle"/>
+            </flex>
+        </deformable>
+    </mujoco>"#;
+    let assets = crate::Assets::new();
+    let mut bytes = NativeModel::from_xml(xml, &assets)
+        .unwrap()
+        .to_hermetic_mjb()
+        .unwrap();
+    for rigid in [false, true] {
+        let image = crate::mjb_bundle::File::read(&bytes).unwrap();
+        let offset = image.arrays["flex_rigid"].as_ptr() as usize - bytes.as_ptr() as usize;
+        bytes[offset] = u8::from(rigid);
+        let native = NativeModel::from_bytes("elastic.mjb", &bytes, &assets).unwrap();
+        let rust = crate::Model::from_bytes("elastic.mjb", &bytes, &assets).unwrap();
+        let mut native = native.make_data().unwrap();
+        let mut rust = rust.make_data().unwrap();
+        native.qpos_mut()[0] = 0.1;
+        rust.qpos_mut()[0] = 0.1;
+        native.forward().unwrap();
+        rust.forward().unwrap();
+        let reference = native.qfrc_spring()[0];
+        assert_eq!(reference == 0., rigid);
+        assert!((rust.qfrc_spring()[0] - reference).abs() < 1e-9);
     }
 }

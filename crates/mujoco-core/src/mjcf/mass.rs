@@ -165,72 +165,125 @@ impl Compiler<'_> {
 
 // The Jacobi rotations and swap order match MuJoCo's principal frame convention.
 // In a free joint the signs and order of those axes determine the coordinates.
-pub(super) fn principal_rotation(tensor: Matrix3<f64>) -> UnitQuaternion<f64> {
-    principal_rotation_with_tolerance(tensor, 0.)
-}
-
-pub(super) fn principal_rotation_with_tolerance(
+pub(super) fn principal_axes(
     tensor: Matrix3<f64>,
     relative_tolerance: f64,
-) -> UnitQuaternion<f64> {
-    principal_axes(tensor, relative_tolerance).0
-}
-
-fn principal_axes(tensor: Matrix3<f64>, relative_tolerance: f64) -> (UnitQuaternion<f64>, Vec3) {
-    let size = tensor.abs().max();
+) -> (UnitQuaternion<f64>, Vec3) {
+    let matrix = [
+        tensor[(0, 0)],
+        tensor[(0, 1)],
+        tensor[(0, 2)],
+        tensor[(1, 0)],
+        tensor[(1, 1)],
+        tensor[(1, 2)],
+        tensor[(2, 0)],
+        tensor[(2, 1)],
+        tensor[(2, 2)],
+    ];
+    let size = matrix.iter().map(|value| value.abs()).fold(0., f64::max);
+    let tolerance = size * relative_tolerance.max(4e-15);
     let mut frame = UnitQuaternion::<f64>::identity();
     let mut diagonal = Vec3::zeros();
     for _ in 0..500 {
         let axes = principal_basis(frame);
-        let principal = axes.transpose() * tensor * axes;
-        diagonal = principal.diagonal();
-        let (row, col, axis) = [(1, 2, 0), (0, 2, 1), (0, 1, 2)]
-            .into_iter()
-            .rev()
-            .max_by(|&(r1, c1, _), &(r2, c2, _)| {
-                principal[(r1, c1)]
-                    .abs()
-                    .total_cmp(&principal[(r2, c2)].abs())
-            })
-            .unwrap();
-        let coupling = principal[(row, col)];
-        if coupling.abs() <= relative_tolerance.max(4e-15) * size {
+        let eigenvectors = [
+            axes[(0, 0)],
+            axes[(0, 1)],
+            axes[(0, 2)],
+            axes[(1, 0)],
+            axes[(1, 1)],
+            axes[(1, 2)],
+            axes[(2, 0)],
+            axes[(2, 1)],
+            axes[(2, 2)],
+        ];
+        let temp = multiply_3x3(transpose_3x3(eigenvectors), matrix);
+        let transformed = multiply_3x3(temp, eigenvectors);
+        diagonal = Vec3::new(transformed[0], transformed[4], transformed[8]);
+        let (row, column, axis) = if transformed[1].abs() > transformed[2].abs()
+            && transformed[1].abs() > transformed[5].abs()
+        {
+            (0, 1, 2)
+        } else if transformed[2].abs() > transformed[5].abs() {
+            (0, 2, 1)
+        } else {
+            (1, 2, 0)
+        };
+        let coupling = transformed[3 * row + column];
+        if coupling.abs() <= tolerance {
             break;
         }
-        let ratio = (diagonal[col] - diagonal[row]) / (2. * coupling);
-        let sign = if ratio >= 0. { 1. } else { -1. };
-        let tangent = sign / (ratio.abs() + (1. + ratio * ratio).sqrt());
+        let tau = (transformed[4 * column] - transformed[4 * row]) / (2. * coupling);
+        let tangent = if tau >= 0. {
+            1. / (tau + (1. + tau * tau).sqrt())
+        } else {
+            -1. / (-tau + (1. + tau * tau).sqrt())
+        };
         let half = tangent / (1. + (1. + tangent * tangent).sqrt());
         let real = 1. / (1. + half * half).sqrt();
         let mut imaginary = Vec3::zeros();
-        imaginary[axis] = if axis == 1 { half } else { -half } * real;
+        imaginary[axis] = (if axis == 1 { half } else { -half }) * real;
         frame = principal_step(frame, Quaternion::from_parts(real, imaginary));
     }
+    let epsilon = size * relative_tolerance.max(1e-12);
     for left in [0, 1, 0] {
-        if diagonal[left] + relative_tolerance.max(1e-12) * size < diagonal[left + 1] {
-            let value = diagonal[left];
-            diagonal[left] = diagonal[left + 1];
-            diagonal[left + 1] = value;
+        if diagonal[left] + epsilon < diagonal[left + 1] {
+            diagonal.swap_rows(left, left + 1);
             let axis = (left + 2) % 3;
-            // Use the compiler's rounded quarter-turn components. The
-            // resulting frame keeps their rounding when already unit length
-            // to MuJoCo's compiler tolerance.
             let component = 0.707106781186548;
-            let quarter_turn = Quaternion::from_parts(component, Vec3::ith(axis, component));
-            frame = principal_step(frame, quarter_turn);
+            frame = principal_step(
+                frame,
+                Quaternion::from_parts(component, Vec3::ith(axis, component)),
+            );
         }
     }
     (frame, diagonal)
 }
 
 fn principal_step(frame: UnitQuaternion<f64>, step: Quaternion<f64>) -> UnitQuaternion<f64> {
-    let q = frame.into_inner() * step;
-    let length = (q.w * q.w + q.i * q.i + q.j * q.j + q.k * q.k).sqrt();
-    UnitQuaternion::new_unchecked(if (length - 1.).abs() > 1e-14 {
-        q / length
-    } else {
-        q
-    })
+    let parent = frame.quaternion();
+    let (w, x, y, z) = (parent.w, parent.i, parent.j, parent.k);
+    let (a, b, c, d) = (step.w, step.i, step.j, step.k);
+    let mut result = Quaternion::new(
+        w * a - x * b - y * c - z * d,
+        w * b + x * a + y * d - z * c,
+        w * c - x * d + y * a + z * b,
+        w * d + x * c - y * b + z * a,
+    );
+    let norm =
+        (result.w * result.w + result.i * result.i + result.j * result.j + result.k * result.k)
+            .sqrt();
+    if (norm - 1.).abs() > 1e-14 {
+        // Match mjuu_normvec's component-wise division. A scalar division on
+        // the quaternion delegates to nalgebra's vector scaling, whose
+        // multiply-by-reciprocal can round differently from MuJoCo here.
+        result.w /= norm;
+        result.i /= norm;
+        result.j /= norm;
+        result.k /= norm;
+    }
+    UnitQuaternion::new_unchecked(result)
+}
+
+fn transpose_3x3(matrix: [f64; 9]) -> [f64; 9] {
+    [
+        matrix[0], matrix[3], matrix[6], matrix[1], matrix[4], matrix[7], matrix[2], matrix[5],
+        matrix[8],
+    ]
+}
+
+fn multiply_3x3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    [
+        a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+        a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+        a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+        a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+        a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+        a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+        a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+        a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+        a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+    ]
 }
 
 pub(super) fn principal_basis(frame: UnitQuaternion<f64>) -> Matrix3<f64> {
@@ -268,12 +321,12 @@ pub(super) struct MassOptions {
 }
 
 impl MassOptions {
-    pub(super) fn groups(node: &Element) -> Result<std::ops::RangeInclusive<u32>, String> {
+    pub(super) fn groups(node: &Element) -> Result<std::ops::RangeInclusive<i32>, String> {
         let [lo, hi] = node.array("inertiagrouprange", [0., 5.])?;
-        if lo < 0. || hi < lo || hi > u32::MAX as f64 || lo.fract() != 0. || hi.fract() != 0. {
+        if lo < i32::MIN as f64 || hi < lo || hi > i32::MAX as f64 || lo.fract() != 0. || hi.fract() != 0. {
             return Err("Invalid compiler inertiagrouprange".into());
         }
-        Ok(lo as u32..=hi as u32)
+        Ok(lo as i32..=hi as i32)
     }
 
     pub(super) fn read(node: &Element) -> Result<Self, String> {
@@ -335,6 +388,7 @@ impl MassOptions {
             center: pose.translation.vector,
             tensor: basis.matrix() * local * basis.matrix().transpose(),
             rotation: pose.rotation,
+            local_diagonal: None,
         };
         scale.inertia(&mut inertia);
         if full || (!scale.is_uniform() && diagonal != Vec3::zeros()) {
@@ -369,6 +423,7 @@ impl MassOptions {
         if adjusted != principal {
             inertia.tensor =
                 basis.matrix() * Matrix3::from_diagonal(&adjusted) * basis.matrix().transpose();
+            inertia.local_diagonal = Some(adjusted);
         }
         Ok(adjusted != principal || inertia.mass != old_mass)
     }
@@ -388,7 +443,7 @@ impl MassOptions {
         }
         for body in bodies.iter_mut().skip(1) {
             body.inertia.mass *= scale;
-            body.inertia.tensor *= scale;
+            body.inertia.scale_tensor(scale);
             if !body.inertia.tensor.iter().all(|value| value.is_finite())
                 || !body.inertia.mass.is_finite()
             {
@@ -400,6 +455,13 @@ impl MassOptions {
 }
 
 impl Inertia {
+    pub(super) fn scale_tensor(&mut self, factor: f64) {
+        self.tensor *= factor;
+        if let Some(diagonal) = &mut self.local_diagonal {
+            *diagonal *= factor;
+        }
+    }
+
     pub(super) fn transform(&mut self, pose: Pose) {
         self.center = pose.transform_point(&self.center.into()).coords;
         let rotation = pose.rotation.to_rotation_matrix();
@@ -654,5 +716,36 @@ mod native_tests {
         let rust = Model::from_xml(&xml, &assets).err().unwrap();
         assert!(native.contains("mesh asset"), "{native}");
         assert!(rust.contains("mesh asset"), "{rust}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn total_mass_scales_rotated_principal_moments_through_mjb() {
+    use crate::{Assets, mjb, mjcf::Model};
+    let mut model = Model::from_xml(
+        r#"<mujoco>
+        <compiler settotalmass="6"/>
+        <worldbody><body><freejoint/>
+          <geom type="box" size="1 2 3" mass="3" euler="10 20 30"/>
+        </body></worldbody>
+    </mujoco>"#,
+        &Assets::new(),
+    )
+    .unwrap();
+    let scene = model.take_scene();
+    let loaded = mjb::read(&mjb::write(&model, &scene).unwrap()).unwrap();
+    for m in [&model, &loaded] {
+        let inertia = &m.bodies[1].inertia;
+        let (rotation, moments) = inertia.principal_axes();
+        assert_eq!(inertia.mass, 6.);
+        assert!((moments - Vec3::new(26., 20., 10.)).norm() < 1e-10);
+        let basis = rotation.to_rotation_matrix();
+        assert!(
+            (inertia.tensor
+                - basis.matrix() * Matrix3::from_diagonal(&moments) * basis.matrix().transpose())
+            .norm()
+                < 1e-10
+        );
     }
 }

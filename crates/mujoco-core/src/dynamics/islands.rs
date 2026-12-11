@@ -1,4 +1,5 @@
-use super::{Data, Integrator, Model};
+use super::{Data, Integrator, Model, Solver};
+use crate::mjcf::{BiasKind, GainKind};
 
 pub(super) struct Island {
     pub dofs: Vec<usize>,
@@ -12,10 +13,10 @@ impl Data {
         bodies: [usize; 2],
         first_row: usize,
     ) {
-        self.mark_contact_trees(model, bodies.into_iter(), std::iter::empty(), first_row);
+        self.mark_constraint_trees(model, bodies.into_iter(), std::iter::empty(), first_row);
     }
 
-    pub(super) fn mark_contact_trees(
+    pub(super) fn mark_constraint_trees(
         &mut self,
         model: &Model,
         bodies: impl Iterator<Item = usize>,
@@ -50,22 +51,27 @@ impl Data {
     }
 
     pub(super) fn connected_constraint_islands(&self, model: &Model) -> Vec<Island> {
-        self.build_islands(model, false)
+        let flex_terms = model.flexes.iter().any(|flex| flex.has_metric_terms());
+        if self.constraints.is_empty()
+            && !(model.sleep && model.integrator == Integrator::Discrete && flex_terms)
+        {
+            return Vec::new();
+        }
+        self.build_islands(model, flex_terms)
     }
 
     pub(super) fn sleep_islands(&self, model: &Model) -> Vec<Island> {
-        let flex_metric = model.integrator == Integrator::Discrete
-            && model.flexes.iter().any(|flex| flex.has_metric_terms());
-        if !model.islands_enabled || (self.constraints.is_empty() && !flex_metric) {
+        if !model.islands_enabled {
             return Vec::new();
         }
-        self.build_islands(model, flex_metric)
+        self.connected_constraint_islands(model)
     }
 
-    fn build_islands(&self, model: &Model, flex_metric: bool) -> Vec<Island> {
+    fn build_islands(&self, model: &Model, flex_terms: bool) -> Vec<Island> {
         let n = self.dof_roots.len();
         let count = self.constraints.len();
         let mut parents = (0..n).collect::<Vec<_>>();
+        let mut metric_roots = Vec::new();
         if model.integrator == Integrator::Discrete {
             for (i, &tree) in self.dof_roots.iter().enumerate() {
                 for (j, &other) in self.dof_roots[..i].iter().enumerate() {
@@ -73,6 +79,51 @@ impl Data {
                         let a = find(&mut parents, tree);
                         let b = find(&mut parents, other);
                         parents[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+            if model.solver != Solver::ProjectedGaussSeidel
+                && (count != 0 || (model.sleep && flex_terms))
+            {
+                let mut merge_dofs = |dofs: Vec<usize>| {
+                    let mut roots = dofs
+                        .into_iter()
+                        .filter(|&dof| self.sleep.as_ref().is_none_or(|s| !s.dof_asleep(dof)))
+                        .map(|dof| self.dof_roots[dof])
+                        .collect::<Vec<_>>();
+                    roots.sort_unstable();
+                    roots.dedup();
+                    metric_roots.extend(merge_metric_trees(&mut parents, roots.into_iter()));
+                };
+                for (id, tendon) in model.tendons.iter().enumerate() {
+                    if !model.tendon_has_metric_terms(id)
+                        || tendon.compiled_trees.is_some_and(|(count, _)| count < 2)
+                    {
+                        continue;
+                    }
+                    // The static tendon Jacobian can name a tree even when
+                    // its coefficient is zero or its current moment vanishes.
+                    merge_dofs(tendon.columns(model));
+                }
+                if model.actuation_enabled {
+                    for actuator in &model.actuators {
+                        use crate::ActuatorTransmission::*;
+                        if matches!(actuator.transmission, Joint { .. } | BallOrientation(_) | Body(_)) {
+                            continue;
+                        }
+                        if matches!(
+                            actuator.gain_kind,
+                            GainKind::Affine | GainKind::So3 | GainKind::DcMotor | GainKind::Muscle
+                        ) || matches!(
+                            actuator.bias_kind,
+                            BiasKind::Affine | BiasKind::So3 | BiasKind::DcMotor | BiasKind::Muscle
+                        ) {
+                            let (dofs, _) = model.actuator_sleep_targets(
+                                actuator.transmission,
+                                |id| model.tendons[id].columns(model),
+                            );
+                            merge_dofs(dofs);
+                        }
                     }
                 }
             }
@@ -94,42 +145,59 @@ impl Data {
             }
             row_tree.push(first);
         }
-        let mut islands = Vec::<Island>::new();
-        let mut island_by_root = vec![None; n];
-        let mut metric_roots = Vec::new();
         // Passive contacts and elastic flexes can couple trees without any constraint rows.
-        if flex_metric && let Some(sleep) = &self.sleep {
+        if flex_terms {
             for (id, flex) in model.flexes.iter().enumerate() {
                 if !flex.has_metric_terms() {
                     continue;
                 }
-                metric_roots.extend(merge_metric_trees(&mut parents, sleep.awake_flex_roots(id)));
+                let roots = if let Some(sleep) = &self.sleep {
+                    sleep.awake_flex_roots(id).collect::<Vec<_>>()
+                } else {
+                    flex.attachment_bodies()
+                        .filter_map(|body| model.bodies[body].ancestors.first().copied())
+                        .chain(
+                            flex.twist_joints()
+                                .map(|joint| model.joints[joint].dof)
+                                .map(|dof| self.dof_roots[dof]),
+                        )
+                        .collect()
+                };
+                let mut roots = roots;
+                roots.sort_unstable();
+                roots.dedup();
+                metric_roots.extend(merge_metric_trees(&mut parents, roots.into_iter()));
             }
-            for roots in &sleep.passive_contact_roots {
-                metric_roots.extend(merge_metric_trees(&mut parents, roots.iter().copied()));
+            if model.integrator == Integrator::Discrete
+                && let Some(sleep) = &self.sleep
+            {
+                for roots in &sleep.passive_contact_roots {
+                    metric_roots.extend(merge_metric_trees(&mut parents, roots.iter().copied()));
+                }
             }
         }
-        for tree in metric_roots {
-            let root = find(&mut parents, tree);
-            island_by_root[root].get_or_insert_with(|| {
-                let next = islands.len();
-                islands.push(Island {
-                    dofs: Vec::new(),
-                    rows: Vec::new(),
-                });
-                next
+        // MuJoCo assigns island ids by ascending canonical tree root. Creating
+        // them as constraints are encountered can reverse independent islands
+        // when the first constraint belongs to a higher numbered tree.
+        let mut roots = Vec::with_capacity(metric_roots.len() + row_tree.len());
+        for tree in metric_roots.iter().chain(&row_tree) {
+            roots.push(find(&mut parents, *tree));
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let mut islands = Vec::with_capacity(roots.len());
+        let mut island_by_root = vec![None; n];
+        for root in roots {
+            let index = islands.len();
+            island_by_root[root] = Some(index);
+            islands.push(Island {
+                dofs: Vec::new(),
+                rows: Vec::new(),
             });
         }
         for (row, tree) in row_tree.into_iter().enumerate() {
             let root = find(&mut parents, tree);
-            let index = *island_by_root[root].get_or_insert_with(|| {
-                let next = islands.len();
-                islands.push(Island {
-                    dofs: Vec::new(),
-                    rows: Vec::new(),
-                });
-                next
-            });
+            let index = island_by_root[root].expect("constraint island root was not created");
             islands[index].rows.push(row);
         }
         for (dof, &tree) in self.dof_roots.iter().enumerate() {
@@ -165,7 +233,208 @@ fn find(parents: &mut [usize], mut tree: usize) -> usize {
 
 #[cfg(all(test, feature = "native-bindings", not(target_arch = "wasm32")))]
 mod tests {
+    use super::*;
     use crate::{Assets, Model, State};
+
+    #[test]
+    fn passive_actuator_damping_couples_tendon_trees_with_actuation_disabled() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let xml = r#"<mujoco>
+            <option integrator="discrete">
+                <flag actuation="disable" contact="disable" damper="DAMPER"/>
+            </option>
+            <worldbody>
+                <body><joint name="a" frictionloss="1"/><geom size=".1"/></body>
+                <body pos="1 0 0"><joint name="b"/><geom size=".1"/></body>
+            </worldbody>
+            <tendon><fixed name="t"><joint joint="a" coef="1"/><joint joint="b" coef="1"/></fixed></tendon>
+            <actuator><motor tendon="t" damping=".3"/></actuator>
+        </mujoco>"#;
+        for (flag, count) in [("enable", 2), ("disable", 1)] {
+            let xml = xml.replace("DAMPER", flag);
+            let native_model = library
+                .load_bundle("tendon-damping.xml", xml.as_bytes(), &assets)
+                .unwrap();
+            let rust_model = super::Model::from_xml(&xml, &assets).unwrap();
+            let mut native = native_model.make_data().unwrap();
+            let mut rust = Data::new(&rust_model);
+            native.forward();
+            rust.forward(&rust_model).unwrap();
+            assert_eq!(native.raw().nisland, 1);
+            assert_eq!(native.raw().nidof, count);
+            let islands = rust.constraint_islands(&rust_model);
+            assert_eq!(islands.len(), 1);
+            assert_eq!(islands[0].dofs.len(), count as usize);
+        }
+    }
+
+    #[test]
+    fn explicit_integrators_join_elastic_flex_trees_when_constraints_exist() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let xml = r#"<mujoco>
+            <option integrator="INTEGRATOR"><flag contact="disable"/></option>
+            <worldbody>
+                <flexcomp name="sheet" type="grid" dim="2" count="2 2 1" spacing=".3 .3 .3" mass="1">
+                    <elasticity young="30" poisson=".27" thickness=".04" elastic2d="stretch"/>
+                </flexcomp>
+            </worldbody>
+            EQUALITY
+        </mujoco>"#;
+        for integrator in ["Euler", "RK4"] {
+            for (equality, count) in [
+                ("", 0),
+                (r#"<equality><connect body1="sheet_0" anchor="0 0 0"/></equality>"#, 1),
+            ] {
+                let xml = xml.replace("INTEGRATOR", integrator).replace("EQUALITY", equality);
+                let native_model = library.load_bundle("sheet.xml", xml.as_bytes(), &assets).unwrap();
+                let rust_model = super::Model::from_xml(&xml, &assets).unwrap();
+                let mut native = native_model.make_data().unwrap();
+                let mut rust = Data::new(&rust_model);
+                native.forward();
+                rust.forward(&rust_model).unwrap();
+                let islands = rust.constraint_islands(&rust_model);
+                assert_eq!(native.raw().nisland, count as i32);
+                assert_eq!(islands.len(), count);
+                let dofs = islands.iter().map(|island| island.dofs.len()).sum::<usize>();
+                assert_eq!(native.raw().nidof, (count * rust_model.nv) as i32);
+                assert_eq!(dofs, native.raw().nidof as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn discrete_flex_metric_joins_constraint_islands_without_sleep_support() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let xml = r#"<mujoco>
+            <option integrator="discrete" solver="CG" iterations="2"/>
+            <worldbody>
+                <flexcomp name="surface" type="grid" dim="3" count="2 2 2"
+                          spacing=".1 .08 .07" dof="trilinear" cellcount="1 1 1"
+                          radius=".001" mass=".05">
+                    <elasticity young="1000" poisson=".1" damping=".01"/>
+                    <contact contype="0" conaffinity="0"/>
+                </flexcomp>
+            </worldbody>
+            <equality><connect body1="surface_0_0_0" anchor="0 0 0"/></equality>
+        </mujoco>"#;
+        let native_model = library
+            .load_bundle("flex-metric-islands.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let rust_model = super::Model::from_xml(xml, &assets).unwrap();
+        let mut native = native_model.make_data().unwrap();
+        let mut rust = Data::new(&rust_model);
+        native.forward();
+        rust.forward(&rust_model).unwrap();
+
+        let native_raw = native.raw();
+        let native_islands = native_raw.nisland as usize;
+        assert_eq!(native_islands, 1, "fixture should have one coupled island");
+        let native_dofs = unsafe { *native_raw.island_nv as usize };
+        let rust_islands = rust.constraint_islands(&rust_model);
+        assert_eq!(rust_islands.len(), native_islands);
+        assert_eq!(rust_islands[0].dofs.len(), native_dofs);
+        assert_eq!(rust_islands[0].dofs.len(), rust_model.dofs.len());
+        for (dof, (&candidate, &reference)) in rust.qacc.iter().zip(native.qacc()).enumerate() {
+            assert!(
+                (candidate - reference).abs() <= 1e-9,
+                "qacc[{dof}] differs: Rust {candidate:.17e}, MuJoCo {reference:.17e}"
+            );
+        }
+    }
+
+    #[test]
+    fn unconstrained_discrete_flex_island_uses_smooth_acceleration() {
+        if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+            return;
+        }
+        let library = crate::native::Library::open_installed().unwrap();
+        let assets = Assets::new();
+        let xml = r#"<mujoco>
+            <option integrator="discrete" solver="CG" iterations="2"/>
+            <worldbody>
+                <flexcomp name="constrained" type="grid" dim="3" count="2 2 2"
+                          spacing=".1 .08 .07" dof="trilinear" cellcount="1 1 1"
+                          radius=".001" mass=".05">
+                    <elasticity young="1000" poisson=".1" damping=".01"/>
+                    <contact contype="0" conaffinity="0"/>
+                </flexcomp>
+                <flexcomp name="free" type="grid" dim="3" count="2 2 2"
+                          pos="1 0 0" spacing=".1 .08 .07" dof="trilinear"
+                          cellcount="1 1 1" radius=".001" mass=".05">
+                    <elasticity young="1000" poisson=".1" damping=".01"/>
+                    <contact contype="0" conaffinity="0"/>
+                </flexcomp>
+            </worldbody>
+            <equality><connect body1="constrained_0_0_0" anchor="0 0 0"/></equality>
+        </mujoco>"#;
+        let native_model = library
+            .load_bundle("empty-flex-island.xml", xml.as_bytes(), &assets)
+            .unwrap();
+        let rust_model = super::Model::from_xml(xml, &assets).unwrap();
+        let mut native = native_model.make_data().unwrap();
+        let mut rust = Data::new(&rust_model);
+        native.forward();
+        rust.forward(&rust_model).unwrap();
+
+        let native_raw = native.raw();
+        assert_eq!(
+            native_raw.nisland, 2,
+            "fixture must include a free flex island"
+        );
+        let native_iterations = native.solver_iterations_trace();
+        assert_eq!(native_iterations.len(), 2);
+        assert!(
+            native_iterations.contains(&0),
+            "free flex island should skip CG"
+        );
+        assert_eq!(rust.solver_iterations_trace(), native_iterations);
+        for (island, (candidate, reference)) in rust
+            .solver_improvement_trace()
+            .iter()
+            .zip(native.solver_improvement_trace())
+            .enumerate()
+        {
+            assert_eq!(candidate.len(), reference.len());
+            for (iteration, (&candidate, &reference)) in
+                candidate.iter().zip(&reference).enumerate()
+            {
+                assert!(
+                    (candidate - reference).abs() <= 1e-12,
+                    "island {island} iteration {iteration}: Rust {candidate:.17e}, MuJoCo {reference:.17e}"
+                );
+            }
+        }
+
+        let rust_islands = rust.constraint_islands(&rust_model);
+        assert_eq!(rust_islands.len(), 2);
+        let free = rust_islands
+            .iter()
+            .find(|island| island.rows.is_empty())
+            .expect("one flex island has no constraint rows");
+        assert!(!free.dofs.is_empty());
+        for &dof in &free.dofs {
+            assert_eq!(rust.acceleration[dof], rust.smooth_acceleration[dof]);
+        }
+        let native_qacc = native.qacc();
+        for (dof, (&candidate, &reference)) in rust.qacc.iter().zip(native_qacc).enumerate() {
+            assert!(
+                (candidate - reference).abs() <= 1e-12,
+                "qacc[{dof}] differs: Rust {candidate:.17e}, MuJoCo {reference:.17e}"
+            );
+        }
+    }
 
     #[test]
     fn a_contact_connects_both_trees_even_when_one_jacobian_entry_vanishes() {
@@ -240,5 +509,54 @@ mod tests {
         rust.forward().unwrap();
         assert_eq!(native.qacc(), warmstart);
         assert_eq!(rust.qacc(), native.qacc());
+    }
+}
+
+impl Model {
+    pub(crate) fn kinematic_trees(&self) -> Vec<crate::KinematicTree> {
+        let mut trees = Vec::new();
+        for (id, body) in self.bodies.iter().enumerate() {
+            let Some(&root) = body.ancestors.first() else {
+                continue;
+            };
+            let joints = &self.joints[body.joints.clone()];
+            if joints.first().is_some_and(|j| j.dof == root) {
+                trees.push(crate::KinematicTree {
+                    bodies: id..id,
+                    dofs: root..root,
+                    sleep_policy: body.sleep,
+                });
+            }
+            let tree = trees.last_mut().unwrap();
+            tree.bodies.end = id + 1;
+            if let Some(j) = joints.last() {
+                tree.dofs.end = j.dofs().end;
+            }
+        }
+        trees
+    }
+}
+
+impl Data {
+    pub(crate) fn islands(&self, model: &Model) -> Vec<crate::ConstraintIsland> {
+        if !self.constraint_islands_prepared || self.dof_roots.is_empty() {
+            return vec![];
+        }
+        let islands = self.sleep_islands(model);
+        if islands.is_empty() {
+            return vec![];
+        }
+        let mut ids = vec![0; self.dof_roots.len()];
+        for (id, tree) in model.kinematic_trees().into_iter().enumerate() {
+            ids[tree.dofs].fill(id);
+        }
+        islands
+            .into_iter()
+            .map(|Island { dofs, rows }| {
+                let mut trees: Vec<_> = dofs.iter().map(|&i| ids[i]).collect();
+                trees.dedup();
+                crate::ConstraintIsland { trees, dofs, rows }
+            })
+            .collect()
     }
 }

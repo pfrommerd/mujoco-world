@@ -7,7 +7,8 @@ use super::{
 use crate::{
     Flex,
     mjb::{
-        EdgeFlex, FlexEdge, FlexElasticity, FlexGrid, FlexTopology, RodBend, RodBendKind, RodChain,
+        EdgeFlex, FlexBvhNode, FlexEdge, FlexElasticity, FlexGrid, FlexTopology, RodBend,
+        RodBendKind, RodChain,
     },
     scene::{appearance, flex_triangle_texcoords},
 };
@@ -148,7 +149,7 @@ impl Compiler<'_> {
             if node.tag != "flex" {
                 return Err(format!("Unsupported MJCF deformable <{}>", node.tag));
             }
-            node.check("name dim body vertex element radius group material rgba flatskin nodebody node order cellcount texcoord elemtexcoord")?;
+            node.check("name dim body vertex element radius group material rgba flatskin node nodecoord dof cellcount texcoord elemtexcoord")?;
             let name = node.name();
             if !name.is_empty() && !names.insert(name.clone()) {
                 return Err(format!("Duplicate flex {name:?}"));
@@ -271,12 +272,25 @@ impl Compiler<'_> {
                 },
             )?;
             let rigid = vertices.iter().all(|vertex| vertex.0 == vertices[0].0);
+            let order = match node.attr("dof") {
+                Some("trilinear") => 1,
+                Some("quadratic") => 2,
+                None | Some("full" | "radial" | "2d") => 0,
+                Some(other) => return Err(format!("Invalid flex dof {other:?}")),
+            };
+            if node.attr("node").is_some() != (order != 0) {
+                return Err(
+                    "Interpolated flex requires both node bodies and trilinear or quadratic dof"
+                        .into(),
+                );
+            }
             let grid = node
-                .attr("nodebody")
+                .attr("node")
                 .map(|bodies| {
                     self.flex_grid(
                         node,
                         bodies,
+                        order,
                         &poses,
                         &positions,
                         elasticity,
@@ -343,24 +357,17 @@ impl Compiler<'_> {
                     self.model.joints.len(),
                 )?;
             }
-            if elasticity.is_active()
-                || grid
-                    .as_ref()
-                    .is_some_and(|grid| grid.has_stretch() || !grid.bending.is_empty())
+            if !rigid
+                && grid.is_none()
+                && elasticity.is_active()
+                && (dimension != 1 || elasticity.damping > 0.)
+                && vertices.iter().any(|&(body, _)| {
+                    self.model.bodies[self.model.bodies[body].weld]
+                        .mocap_id
+                        .is_some()
+                })
             {
-                if (dimension != 1 || elasticity.damping > 0.)
-                    && grid
-                        .as_ref()
-                        .map_or(&vertices, |grid| &grid.nodes)
-                        .iter()
-                        .any(|&(body, _)| {
-                            self.model.bodies[self.model.bodies[body].weld]
-                                .mocap_id
-                                .is_some()
-                        })
-                {
-                    return Err("Flex elasticity does not support mocap attachments".into());
-                }
+                return Err("Flex elasticity does not support mocap attachments".into());
             }
             let triangles: Vec<_> = match dimension {
                 2 => &elements,
@@ -394,11 +401,22 @@ impl Compiler<'_> {
                     super::attached_keyframe::Target::Flex(self.model.flexes.len()),
                 );
             }
+            let collision_bvh = FlexBvhNode::build(
+                dimension as usize,
+                &elements,
+                &layers,
+                &positions,
+                contact.active_layers,
+                radius,
+            );
             self.model.flexes.push(EdgeFlex {
+                compiled_rigid: None,
                 elements,
                 layers,
                 grid,
                 contact,
+                interpolation: false,
+                collision_bvh,
                 info: Flex {
                     name,
                     dimension,
@@ -408,7 +426,7 @@ impl Compiler<'_> {
                     triangle_texcoords,
                     radius,
                     rgba: appearance(rgba, material.map(|id| &self.model.materials[id])),
-                    group: node.integer("group", 0)?,
+                    group: node.parse_integer("group", 0_i32)? as u32,
                     material,
                 },
                 vertices,
@@ -427,13 +445,18 @@ impl Compiler<'_> {
         &self,
         node: &Element,
         bodies: &str,
+        mut order: i32,
         poses: &[super::Pose],
         positions: &[Vec3],
         elasticity: Option<&Element>,
         scale: super::Scale,
         strain: bool,
     ) -> Result<(FlexGrid, FlexElasticity), String> {
-        let coordinates = values(node.required("node")?)?;
+        let coordinates = node
+            .attr("nodecoord")
+            .map(values)
+            .transpose()?
+            .unwrap_or_else(|| vec![0.; 3 * bodies.split_whitespace().count()]);
         let nodes = bodies
             .split_whitespace()
             .enumerate()
@@ -460,17 +483,13 @@ impl Compiler<'_> {
             .map(|&(body, offset)| poses[body].transform_point(&offset.into()).coords)
             .collect();
         let cells = node
-            .required("cellcount")?
+            .attr("cellcount")
+            .unwrap_or("1 1 1")
             .split_whitespace()
             .map(|n| n.parse::<usize>().map_err(|_| "Invalid flex cellcount"))
             .collect::<Result<Vec<_>, _>>()?
             .try_into()
             .map_err(|_| "Flex cellcount requires three values")?;
-        let mut order = match node.integer("order", 1)? {
-            1 => 1,
-            2 => 2,
-            _ => return Err("Interpolated flex order must be one or two".into()),
-        };
         let mut settings = FlexElasticity::default();
         let mut bending = 0.;
         let mut thickness = 0.;
@@ -690,7 +709,10 @@ fn flex_contact(node: Option<&Element>, length: f64) -> Result<FlexContact, Stri
         value => return Err(format!("Invalid flex selfcollide mode {value:?}")),
     };
     Ok(FlexContact {
-        masks: [node.integer("contype", 1)?, node.integer("conaffinity", 1)?],
+        masks: [
+            node.collision_mask("contype")?,
+            node.collision_mask("conaffinity")?,
+        ],
         material: ContactMaterial {
             dimension,
             softness,
@@ -767,6 +789,9 @@ impl Model {
                     "Discrete flex elasticity requires a primal solver without NoSlip".into(),
                 );
             }
+        }
+        if self.sleep && !self.islands_enabled {
+            return Err("The discrete integrator requires islands when sleep is enabled".into());
         }
         Ok(())
     }
@@ -857,4 +882,141 @@ fn topology(
         }
     }
     Ok((edges, elements, layers, source))
+}
+
+#[test]
+#[cfg(feature = "native-bindings")]
+fn interpolated_elastic_flex_accepts_mocap_nodes() {
+    use crate::{Assets, Model, State, backends::native::Model as Native};
+
+    if std::env::var_os("MUJOCO_CORE_LIBRARY").is_none() {
+        return;
+    }
+    let assets = Assets::new();
+    let xml = r#"<mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+            <body name="n000" mocap="true"/>
+            <body name="n001" pos="0 0 1"/>
+            <body name="n010" pos="0 1 0"/>
+            <body name="n011" pos="0 1 1"/>
+            <body name="n100" pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <joint type="slide" axis="0 1 0"/>
+                <joint type="slide" axis="0 0 1"/>
+                <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            </body>
+            <body name="n101" pos="1 0 1"/>
+            <body name="n110" pos="1 1 0"/>
+            <body name="n111" pos="1 1 1"/>
+        </worldbody>
+        <deformable><flex name="f" dim="3" dof="trilinear"
+            node="n000 n001 n010 n011 n100 n101 n110 n111"
+            body="world world world world" vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+            element="0 1 2 3">
+            <contact contype="0" conaffinity="0"/>
+            <elasticity young="100" poisson=".2"/>
+        </flex></deformable>
+    </mujoco>"#;
+    let native = Native::from_xml(xml, &assets).unwrap();
+    let rust = Model::from_xml(xml, &assets).unwrap();
+    let imported =
+        Model::from_bytes("flex.mjb", &native.to_hermetic_mjb().unwrap(), &assets).unwrap();
+    let mut expected = native.make_data().unwrap();
+    expected
+        .set_state(State::MocapPosition, &[0.125, 0., 0.])
+        .unwrap();
+    expected.forward().unwrap();
+    assert!(expected.qfrc_passive()[0].abs() > 1e-6);
+    for (model, from_native) in [(&rust, false), (&imported, true)] {
+        let mut actual = model.make_data().unwrap();
+        actual
+            .set_state(State::MocapPosition, &[0.125, 0., 0.])
+            .unwrap();
+        actual.forward().unwrap();
+        assert!((actual.flex_positions()[0] - expected.flex_positions()[0]).norm() < 1e-10);
+        assert!(actual.qfrc_passive()[0] > 1e-6);
+        if from_native {
+            for (actual, expected) in actual.qfrc_passive().iter().zip(expected.qfrc_passive()) {
+                assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_interpolation_nodes_drive_flex_vertices() {
+    use crate::{Assets, Model};
+    let assets = Assets::new();
+    for (dof, order) in [("trilinear", 1), ("quadratic", 2)] {
+        let mut bodies = String::new();
+        let mut names = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 0..=order {
+            for j in 0..=order {
+                for k in 0..=order {
+                    let name = format!("n{i}{j}{k}");
+                    let [x, y, z] = [i, j, k].map(|v| v as f64 / order as f64);
+                    let x = if order == 2 { x - 0.25 } else { x };
+                    bodies.push_str(&format!(
+                        r#"<body name="{name}" pos="{x} {y} {z}">
+                        <joint type="slide" axis="1 0 0"/>
+                        <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+                    </body>"#
+                    ));
+                    names.push(name);
+                    offsets.push("0.25 0 0");
+                }
+            }
+        }
+        let coords = if order == 1 {
+            String::new()
+        } else {
+            format!(r#"nodecoord="{}""#, offsets.join(" "))
+        };
+        let xml = format!(
+            r#"<mujoco><worldbody>{bodies}</worldbody><deformable>
+            <flex name="f" dim="3" dof="{dof}" node="{}" {coords}
+              body="world world world world" vertex="0 0 0  1 0 0  0 1 0  0 0 1" element="0 1 2 3">
+              <contact contype="0" conaffinity="0"/>
+              <elasticity young="100" poisson=".2"/>
+            </flex></deformable></mujoco>"#,
+            names.join(" ")
+        );
+        let model = Model::from_xml(&xml, &assets).unwrap();
+        let bytes = model.to_hermetic_mjb().unwrap();
+        let imported = Model::from_bytes("f.mjb", &bytes, &assets).unwrap();
+        let check = |m: &Model| {
+            let mut data = m.make_data().unwrap();
+            data.qpos_mut()[0] = 0.125;
+            data.forward().unwrap();
+            assert!((data.flex_positions()[0].x - 0.125).abs() < 1e-8);
+            data.step().unwrap();
+        };
+        check(&model);
+        check(&imported);
+        #[cfg(all(feature = "native-bindings", not(target_arch = "wasm32")))]
+        {
+            use crate::backends::native::Model as Native;
+            let native = Native::from_xml(&xml, &assets).unwrap();
+            let native_bytes = native.to_hermetic_mjb().unwrap();
+            check(&Model::from_bytes("native.mjb", &native_bytes, &assets).unwrap());
+            for m in [
+                native,
+                Native::from_bytes("f.mjb", &bytes, &assets).unwrap(),
+            ] {
+                let mut data = m.make_data().unwrap();
+                data.qpos_mut()[0] = 0.125;
+                data.forward().unwrap();
+                assert!((data.flex_positions()[0].x - 0.125).abs() < 1e-8);
+                data.step().unwrap();
+            }
+        }
+        for bad in [
+            xml.replace(&format!(r#"dof="{dof}""#), ""),
+            xml.replace("n000 n001", "n000"),
+        ] {
+            assert!(Model::from_xml(&bad, &assets).is_err());
+        }
+    }
 }

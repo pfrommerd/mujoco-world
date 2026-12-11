@@ -1,6 +1,6 @@
 # Native controllers
 
-The optional shared library in [mujoco-core](../crates/mujoco-core/plugins) registers three engine actuator plugins. Build with
+The companion shared library in [mujoco-core](../crates/mujoco-core/plugins) registers the three built-in engine actuator plugins. Build with
 the same MuJoCo 4.0.1 library used by the host. On Linux with the official Python
 wheel installed, run the following from the repository root.
 
@@ -11,6 +11,12 @@ cmake --build build/plugins
 ctest --test-dir build/plugins --output-on-failure
 uv run --package mujoco-world examples/run.py --plugins build/plugins/libmujoco_world_plugins.so
 ```
+
+For the `mujoco-core` native backend, place `libmujoco_world_plugins.so` beside
+`libmujoco.so.4.0.1` and set `MUJOCO_CORE_LIBRARY` to the absolute path of
+that MuJoCo copy. The backend registers the companion internally. On macOS
+the companion is `libmujoco_world_plugins.dylib`, and on Windows it is
+`mujoco_world_plugins.dll`.
 
 In C, call `mj_loadPluginLibrary(path)` before compiling the MJCF. In official
 Python, use `mujoco.mj_loadPluginLibrary(path)`. The same library works with an

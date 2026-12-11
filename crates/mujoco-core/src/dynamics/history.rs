@@ -3,6 +3,7 @@ use crate::sampling::Sampling;
 
 const TIME_EPSILON: f64 = 1e-15;
 
+#[derive(Clone)]
 pub(super) struct History {
     pub(super) last_tick: f64,
     oldest: usize,
@@ -212,7 +213,7 @@ impl Data {
     pub(crate) fn validate_history_state(&self, values: &[f64]) -> Result<(), String> {
         let mut offset = 0;
         for history in self.history_buffers() {
-            crate::simulation::validate_history_cursor(values[offset + 1], history.samples())?;
+            crate::simulation::validate_buffer_timestamps(&values[offset..], history.samples())?;
             offset += history.state_size();
         }
         Ok(())
@@ -240,6 +241,126 @@ impl Data {
                 let inputs = &self.ctrl[start..start + actuator.control_count()];
                 history.record(time, inputs);
             }
+        }
+    }
+}
+
+use crate::{HistoryInfo, Interpolation, simulation::HistoryTarget};
+impl Model {
+    pub(crate) fn history_info(&self, target: HistoryTarget) -> Option<HistoryInfo> {
+        let (sampling, dimension) = match target {
+            HistoryTarget::Control(id) => {
+                let a = self.actuators.get(id)?;
+                (a.sampling, a.control_count())
+            }
+            HistoryTarget::Sensor(id) => {
+                let s = self.sensors.get(id)?;
+                (s.sampling, s.dimension())
+            }
+        };
+        Some(HistoryInfo {
+            dimension,
+            samples: sampling.samples.max(0) as usize,
+            interpolation: Interpolation::from_code(sampling.interpolation),
+            delay: sampling.delay,
+            interval: sampling.interval,
+        })
+    }
+}
+
+impl Data {
+    pub(crate) fn read_history(
+        &self,
+        model: &Model,
+        target: HistoryTarget,
+        time: f64,
+        interp: Option<Interpolation>,
+    ) -> Option<Vec<f64>> {
+        let (history, mut config, current) = match target {
+            HistoryTarget::Control(id) => {
+                let a = model.actuators.get(id)?;
+                (
+                    self.control_history.get(id).and_then(Option::as_ref),
+                    a.sampling,
+                    &self.ctrl[a.control_start..a.control_start + a.control_count()],
+                )
+            }
+            HistoryTarget::Sensor(id) => {
+                let s = model.sensors.get(id)?;
+                (
+                    self.sensor_history
+                        .get(id)
+                        .and_then(Option::as_ref)
+                        .map(|h| &h.buffer),
+                    s.sampling,
+                    &self.sensordata[s.address..s.address + s.dimension()],
+                )
+            }
+        };
+        let Some(history) = history else {
+            return Some(current.to_vec());
+        };
+        if let Some(interp) = interp {
+            config.interpolation = interp as i32;
+        }
+        let mut values = vec![0.; current.len()];
+        history.read(config, time, &mut values);
+        Some(values)
+    }
+
+    pub(crate) fn init_history(
+        &mut self,
+        model: &Model,
+        target: HistoryTarget,
+        times: Option<&[f64]>,
+        values: &[f64],
+        phase: f64,
+    ) -> Result<(), String> {
+        let info = model
+            .history_info(target)
+            .ok_or("Unknown actuator or sensor")?;
+        info.validate(times, values, phase)?;
+        let history = match target {
+            HistoryTarget::Control(id) => self.control_history.get_mut(id).and_then(Option::as_mut),
+            HistoryTarget::Sensor(id) => self
+                .sensor_history
+                .get_mut(id)
+                .and_then(Option::as_mut)
+                .map(|h| &mut h.buffer),
+        }
+        .ok_or("Missing history buffer")?;
+        if let Some(times) = times {
+            history.times.copy_from_slice(times);
+            history.oldest = 0;
+        } else {
+            info.check_times(&history.times, history.oldest)?;
+        }
+        if matches!(target, HistoryTarget::Sensor(_)) {
+            history.last_tick = phase;
+        }
+        // Values are chronological even when preserving a wrapped ring cursor.
+        let offset = history.oldest * info.dimension;
+        let (prefix, suffix) = history.values.split_at_mut(offset);
+        let (first, last) = values.split_at(suffix.len());
+        suffix.copy_from_slice(first);
+        prefix.copy_from_slice(last);
+        Ok(())
+    }
+}
+
+impl Data {
+    pub(crate) fn copy_history_from(&mut self, source: &Self) {
+        let control = self.control_history.iter_mut().flatten();
+        let sensors = self
+            .sensor_history
+            .iter_mut()
+            .flatten()
+            .map(|s| &mut s.buffer);
+        for (dst, src) in control.chain(sensors).zip(source.history_buffers()) {
+            dst.oldest = src.oldest;
+            dst.last_tick = src.last_tick;
+            dst.times.copy_from_slice(&src.times);
+            dst.values.copy_from_slice(&src.values);
         }
     }
 }

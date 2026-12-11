@@ -270,6 +270,9 @@ impl Model {
     }
 
     pub(crate) fn subtree_masses(&self) -> Vec<f64> {
+        if let Some(masses) = &self.compiled_subtree_masses {
+            return masses.clone();
+        }
         let mut masses: Vec<_> = self.bodies.iter().map(|body| body.inertia.mass).collect();
         for (i, body) in self.bodies.iter().enumerate().skip(1).rev() {
             masses[body.parent] += masses[i];
@@ -285,11 +288,27 @@ impl Model {
             .any(|mode| matches!(mode, ViewMode::TrackCom | ViewMode::TargetBodyCom))
     }
 
+    // MuJoCo's mj_comPos transforms inertial centers with xmat * ipos and
+    // adds xpos afterward. Keep that matrix operation order here instead of
+    // using a quaternion point transform; the rounding feeds M and qpos0
+    // reference weights.
     pub(crate) fn subtree_centers(&self, poses: &[Pose], masses: &[f64], centers: &mut [Vec3]) {
         let world_center = |i: usize| {
-            poses[i]
-                .transform_point(&self.bodies[i].inertia.center.into())
-                .coords
+            let pose = poses[i];
+            let center = self.bodies[i].inertia.center;
+            let rotation = crate::collision::geometry_query::rotation_matrix(&pose);
+            let offset = Vec3::new(
+                rotation[(0, 0)] * center[0]
+                    + rotation[(0, 1)] * center[1]
+                    + rotation[(0, 2)] * center[2],
+                rotation[(1, 0)] * center[0]
+                    + rotation[(1, 1)] * center[1]
+                    + rotation[(1, 2)] * center[2],
+                rotation[(2, 0)] * center[0]
+                    + rotation[(2, 1)] * center[1]
+                    + rotation[(2, 2)] * center[2],
+            );
+            pose.translation.vector + offset
         };
         for (i, (body, center)) in self.bodies.iter().zip(&mut *centers).enumerate() {
             *center = body.inertia.mass * world_center(i);
@@ -302,7 +321,10 @@ impl Model {
             *center = if mass < 1e-15 {
                 world_center(i)
             } else {
-                *center / mass
+                // mj_comPos computes one reciprocal then scales all three
+                // components (mju_scl3); component-wise division rounds
+                // differently and perturbs subtree-COM Jacobians.
+                *center * (1. / mass)
             };
         }
     }
@@ -328,6 +350,7 @@ impl Model {
         pose
     }
 
+    #[cfg(any(test, feature = "viewer-metadata"))]
     pub(crate) fn light_pose(
         &self,
         poses: &[Pose],

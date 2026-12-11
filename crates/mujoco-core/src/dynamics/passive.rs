@@ -16,6 +16,12 @@ fn spring_potential([linear, quadratic, cubic]: [f64; 3], coordinate: f64) -> f6
 }
 
 impl super::Data {
+    pub(crate) fn energy_pos(&mut self, model: &Model) -> f64 {
+        self.energy[0] = self.potential_energy(model);
+        self.potential_energy_valid = true;
+        self.energy[0]
+    }
+
     pub(super) fn potential_energy(&self, model: &Model) -> f64 {
         let gravity = model.effective_gravity();
         let mut energy = 0.;
@@ -53,6 +59,12 @@ impl super::Data {
             }
         }
         energy
+    }
+
+    pub(crate) fn energy_vel(&mut self) -> f64 {
+        self.energy[1] = self.kinetic_energy();
+        self.kinetic_energy_valid = true;
+        self.energy[1]
     }
 
     pub(super) fn kinetic_energy(&self) -> f64 {

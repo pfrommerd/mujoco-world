@@ -7,18 +7,21 @@ use parry3d_f64::{
 };
 
 use crate::{
-    HeightField, Shape, collision_heightfield,
+    Shape,
     mjcf::{Geom, Pose, Vec3},
 };
 
+mod box_box;
 pub(crate) mod capsule;
 mod capsule_box;
 pub(crate) mod convex_manifold;
 pub(crate) mod geometry_query;
 pub(crate) mod legacy_ccd;
 mod mpr;
+pub(crate) mod native_ccd;
 mod plane_mesh;
 mod round;
+pub(crate) mod sdf;
 
 pub(crate) use capsule_box::box_segment;
 pub(crate) use plane_mesh::plane_mesh;
@@ -30,16 +33,46 @@ pub(crate) struct Contact {
     pub distance: f64,
 }
 
+/// Pair capacity reported by mj_maxContact, before collision filtering.
+pub(crate) fn max_contact(model: &crate::mjcf::Model, a: usize, b: usize) -> Option<usize> {
+    use Shape::*;
+    const MAX_PAIR: usize = 50;
+    let a = model.geoms.get(a)?;
+    let b = model.geoms.get(b)?;
+    // SDF geoms also have a render mesh. Only an ordinary mesh paired
+    // with an SDF gets the mesh limit.
+    if a.sdf.is_some() || b.sdf.is_some() {
+        let other = if a.sdf.is_some() { b } else { a };
+        return Some(match (other.sdf.is_some(), other.shape) {
+            (false, Plane) => 4,
+            (false, Mesh(_)) => MAX_PAIR,
+            (false, HeightField(_)) => 0,
+            _ => (model.sdf_initpoints.max(0) as usize).min(MAX_PAIR),
+        });
+    }
+    Some(match (a.shape, b.shape) {
+        (Plane | HeightField(_), Plane | HeightField(_)) => 0,
+        (HeightField(_), _) | (_, HeightField(_)) => MAX_PAIR,
+        (Sphere | Ellipsoid, _) | (_, Sphere | Ellipsoid) => 1,
+        (Box, Box) => 8,
+        (Capsule, Capsule | Plane) | (Plane, Capsule) => 2,
+        (Capsule, Box) | (Box, Capsule) | (Plane, _) | (_, Plane) => 4,
+        _ if !model.multiccd_enabled => 1,
+        _ if !model.nativeccd_enabled => 5,
+        (Capsule, _) | (_, Capsule) => 2,
+        _ => 4,
+    })
+}
+
 pub(crate) fn collide(
     a: &Geom,
     b: &Geom,
     p: &Pose,
     q: &Pose,
-    fields: &[HeightField],
     margin: f64,
     mut add: impl FnMut(Contact),
 ) {
-    let mut emit = |point, normal, distance| {
+    let emit = |point, normal, distance| {
         if distance < margin {
             add(Contact {
                 point,
@@ -49,19 +82,7 @@ pub(crate) fn collide(
         }
     };
     match (a.shape, b.shape) {
-        (Shape::HeightField(_), Shape::Plane | Shape::HeightField(_))
-        | (Shape::Plane, Shape::HeightField(_)) => {}
-        (Shape::HeightField(id), _) => {
-            collision_heightfield::collide(&fields[id], b, p, q, margin, emit)
-        }
-        (_, Shape::HeightField(id)) => collision_heightfield::collide(
-            &fields[id],
-            a,
-            q,
-            p,
-            margin,
-            |point, normal, distance| emit(point, -normal, distance),
-        ),
+        (Shape::HeightField(_), _) | (_, Shape::HeightField(_)) => {}
         (
             Shape::Plane,
             Shape::Sphere | Shape::Box | Shape::Capsule | Shape::Ellipsoid | Shape::Cylinder,
@@ -75,10 +96,11 @@ pub(crate) fn collide(
         }),
         (Shape::Sphere, Shape::Sphere) => {
             let fallback = (p.rotation * Vec3::z()).cross(&(q.rotation * Vec3::z()));
-            if let Some(contact) = capsule::round_contact(
+            if let Some(contact) = sphere_sphere(
                 p.translation.vector,
                 q.translation.vector,
-                [a.size.x, b.size.x],
+                a.size.x,
+                b.size.x,
                 margin,
                 fallback,
             ) {
@@ -133,17 +155,7 @@ pub(crate) fn collide(
                 },
             );
         }
-        (Shape::Box, Shape::Box) => {
-            box_box(a.size, b.size, p, q, margin, |point, normal, distance| {
-                if distance <= margin {
-                    add(Contact {
-                        point,
-                        normal,
-                        distance,
-                    });
-                }
-            })
-        }
+        (Shape::Box, Shape::Box) => box_box::collide([a.size, b.size], [p, q], margin, add),
         (Shape::Ellipsoid, _) | (_, Shape::Ellipsoid) => {
             ellipsoid_contact(a, b, p, q, margin, emit);
         }
@@ -153,6 +165,36 @@ pub(crate) fn collide(
         }
         (Shape::Plane, Shape::Plane) => {}
     }
+}
+
+// Match the upstream squared-distance cutoff for sphere pairs.
+fn sphere_sphere(
+    center_a: Vec3,
+    center_b: Vec3,
+    radius_a: f64,
+    radius_b: f64,
+    margin: f64,
+    fallback: Vec3,
+) -> Option<Contact> {
+    let delta = center_a - center_b;
+    let distance_squared = delta.dot(&delta);
+    let minimum_distance = margin + radius_a + radius_b;
+    if distance_squared > minimum_distance * minimum_distance {
+        return None;
+    }
+
+    let length = distance_squared.sqrt();
+    let normal = if length >= 1e-15 {
+        (center_b - center_a) / length
+    } else {
+        fallback.try_normalize(1e-15).unwrap_or_else(Vec3::x)
+    };
+    let distance = length - radius_a - radius_b;
+    Some(Contact {
+        point: center_a + normal * (radius_a + 0.5 * distance),
+        normal,
+        distance,
+    })
 }
 
 pub(crate) struct Ellipsoid(pub(crate) Vec3);
@@ -270,7 +312,7 @@ fn convex_contact(a: &Geom, b: &Geom, p: &Pose, q: &Pose, margin: f64) -> Option
 }
 
 fn plane(b: &Geom, p: &Pose, q: &Pose, margin: f64, mut add: impl FnMut(Contact)) {
-    let normal = p.rotation * Vec3::z();
+    let normal = geometry_query::rotation_matrix(p).column(2).into_owned();
     let origin = p.translation.vector;
     let mut emit = |point, distance| {
         add(Contact {
@@ -288,38 +330,55 @@ fn plane(b: &Geom, p: &Pose, q: &Pose, margin: f64, mut add: impl FnMut(Contact)
         return;
     }
     if b.shape == Shape::Ellipsoid {
-        let point = Ellipsoid(b.size).support_point(q, &-normal).coords;
+        let point = geometry_query::plane_ellipsoid_support(b.size, q, normal);
         let distance = (point - origin).dot(&normal);
         if distance <= margin {
             emit(point - distance * 0.5 * normal, distance);
         }
         return;
     }
-    if matches!(b.shape, Shape::Sphere | Shape::Capsule) {
-        let mut sphere = |center: Vec3| {
-            let center_distance = (center - origin).dot(&normal);
-            if center_distance <= margin + b.size.x {
-                let distance = center_distance - b.size.x;
-                emit(center - (b.size.x + distance * 0.5) * normal, distance);
+    if b.shape == Shape::Capsule {
+        // Match mjc_PlaneCapsule/mjraw_PlaneSphere operation order.  These
+        // endpoints can sit at machine-zero distance from the plane, where
+        // changing quaternion rotation or offset grouping changes contact
+        // inclusion and therefore the entire constraint problem.
+        let rotation = geometry_query::rotation_matrix(q);
+        let axis = rotation.column(2).into_owned();
+        let segment = Vec3::new(b.size.y * axis.x, b.size.y * axis.y, b.size.y * axis.z);
+        for endpoint in [
+            q.translation.vector + segment,
+            q.translation.vector - segment,
+        ] {
+            let delta = endpoint - origin;
+            let center_distance = delta.x * normal.x + delta.y * normal.y + delta.z * normal.z;
+            if center_distance > margin + b.size.x {
+                continue;
             }
-        };
+            let distance = center_distance - b.size.x;
+            let offset = -distance / 2.0 - b.size.x;
+            let point = endpoint + normal * offset;
+            emit(point, distance);
+        }
+        return;
+    }
+    if b.shape == Shape::Sphere {
         let center = q.translation.vector;
-        if b.shape == Shape::Capsule {
-            let offset = q.rotation * (Vec3::z() * b.size.y);
-            sphere(center + offset);
-            sphere(center - offset);
-        } else {
-            sphere(center);
+        let center_distance = (center - origin).dot(&normal);
+        if center_distance <= margin + b.size.x {
+            let distance = center_distance - b.size.x;
+            emit(center - (b.size.x + distance * 0.5) * normal, distance);
         }
         return;
     }
     let center = q.translation.vector;
-    let center_distance = (center - origin).dot(&normal);
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let center_distance = dot(center - origin, normal);
+    let rotation = geometry_query::rotation_matrix(q);
     let mut count = 0;
     // MuJoCo keeps the first four eligible corners in vertex index order.
     for local in box_vertices(b.size) {
-        let corner = q.rotation * local;
-        let offset = corner.dot(&normal);
+        let corner = Vec3::from_fn(|i, _| dot(rotation.row(i).transpose(), local));
+        let offset = dot(normal, corner);
         let distance = center_distance + offset;
         if offset <= 0. && distance <= margin {
             emit(center + corner - distance * 0.5 * normal, distance);
@@ -339,26 +398,35 @@ fn plane_cylinder(
     mut add: impl FnMut(Vec3, f64),
 ) {
     let center = pose.translation.vector;
-    let mut axis = pose.rotation * Vec3::z();
-    if normal.dot(&axis) > 0. {
+    let rotation = geometry_query::rotation_matrix(pose);
+    let dot3 = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let mut axis = rotation.column(2).into_owned();
+    let mut axial_projection = dot3(normal, axis);
+    if axial_projection > 0. {
         axis = -axis;
+        axial_projection = -axial_projection;
     }
-    let axial_projection = normal.dot(&axis);
-    let radial = (axial_projection * axis - normal)
-        .try_normalize(1e-15)
-        .unwrap_or_else(|| pose.rotation * Vec3::x())
-        * size.x;
-    let center_distance = (center - origin).dot(&normal);
-    let radial_projection = radial.dot(&normal);
-    let axial_offset = size.y * axis;
-    let axial_distance = size.y * axial_projection;
+    let mut radial = axial_projection * axis - normal;
+    let radial_length_squared = dot3(radial, radial);
+    if radial_length_squared >= 1e-30 {
+        radial *= size.x / radial_length_squared.sqrt();
+    } else {
+        radial = rotation.column(0).into_owned() * size.x;
+    }
+    let center_distance = dot3(center - origin, normal);
+    let radial_projection = dot3(radial, normal);
+    let axial_offset = axis * size.y;
+    let axial_distance = axial_projection * size.y;
     let near = center + axial_offset;
     let far = center - axial_offset;
-    let extra = radial
-        .cross(&axial_offset)
-        .try_normalize(1e-15)
-        .unwrap_or_else(Vec3::x)
-        * (size.x * 0.5 * 3_f64.sqrt());
+    let mut extra = radial.cross(&axial_offset);
+    let extra_length = dot3(extra, extra).sqrt();
+    if extra_length < 1e-15 {
+        extra = Vec3::x();
+    } else {
+        extra *= 1. / extra_length;
+    }
+    extra *= size.x * 3_f64.sqrt() / 2.;
     let near_rim = near - 0.5 * radial;
     for (point, distance) in [
         (
@@ -388,22 +456,13 @@ pub(crate) fn collide_rod_box(
     size: Vec3,
     rod: &crate::FlexBox,
     margin: f64,
-    mut add: impl FnMut(Contact),
+    add: impl FnMut(Contact),
 ) {
-    let emit = |point, normal, distance| {
-        if distance <= margin {
-            add(Contact {
-                point,
-                normal,
-                distance,
-            });
-        }
-    };
     match shape {
         Shape::Sphere => sphere_box(size.x, rod.half_size, pose, &rod.pose, margin)
             .into_iter()
             .for_each(add),
-        Shape::Box => box_box(size, rod.half_size, pose, &rod.pose, margin, emit),
+        Shape::Box => box_box::collide([size, rod.half_size], [pose, &rod.pose], margin, add),
         Shape::Capsule => capsule_box::capsule_box(
             pose.translation.vector,
             pose.rotation * (size.y * Vec3::z()),
@@ -418,14 +477,72 @@ pub(crate) fn collide_rod_box(
 }
 
 fn sphere_box(radius: f64, size: Vec3, p: &Pose, q: &Pose, margin: f64) -> Option<Contact> {
-    let center = q
-        .inverse_transform_point(&p.translation.vector.into())
-        .coords;
-    let contact = sphere_box_local(center, radius, size, margin)?;
+    // Match mjraw_SphereBox's matrix-vector and witness update order. This
+    // narrowphase runs at every sphere/box impact; a one-ULP witness change can
+    // alter later constraint forces after many fast contact steps.
+    let rotation = geometry_query::rotation_matrix(q);
+    let delta = p.translation.vector - q.translation.vector;
+    let center = Vec3::new(
+        rotation[(0, 0)] * delta.x + rotation[(1, 0)] * delta.y + rotation[(2, 0)] * delta.z,
+        rotation[(0, 1)] * delta.x + rotation[(1, 1)] * delta.y + rotation[(2, 1)] * delta.z,
+        rotation[(0, 2)] * delta.x + rotation[(1, 2)] * delta.y + rotation[(2, 2)] * delta.z,
+    );
+    let clamped = center.zip_map(&size, |x, limit| x.clamp(-limit, limit));
+    let mut tmp = clamped - center;
+    let mut distance = (tmp.x * tmp.x + tmp.y * tmp.y + tmp.z * tmp.z).sqrt();
+    if distance - radius > margin {
+        return None;
+    }
+    let (point_local, normal_local) = if distance <= 1e-15 {
+        let mut closest = (size.x + size.y + size.z) * 2.;
+        let mut face = 0;
+        for index in 0..6 {
+            let axis = index / 2;
+            let side = if index % 2 == 1 { 1. } else { -1. };
+            let candidate = (side * size[axis] - center[axis]).abs();
+            if closest > candidate {
+                closest = candidate;
+                face = index;
+            }
+        }
+        let mut nearest = Vec3::zeros();
+        nearest[face / 2] = if face % 2 == 1 { -1. } else { 1. };
+        let point = center + nearest * ((radius - closest) / 2.);
+        distance = -closest;
+        (point, nearest)
+    } else {
+        let inverse_distance = 1. / distance;
+        tmp *= inverse_distance;
+        let deepest = center + tmp * radius;
+        let point = clamped * 0.5 + deepest * 0.5;
+        (point, tmp)
+    };
+    let normal = Vec3::new(
+        rotation[(0, 0)] * normal_local.x
+            + rotation[(0, 1)] * normal_local.y
+            + rotation[(0, 2)] * normal_local.z,
+        rotation[(1, 0)] * normal_local.x
+            + rotation[(1, 1)] * normal_local.y
+            + rotation[(1, 2)] * normal_local.z,
+        rotation[(2, 0)] * normal_local.x
+            + rotation[(2, 1)] * normal_local.y
+            + rotation[(2, 2)] * normal_local.z,
+    );
+    let point_offset = Vec3::new(
+        rotation[(0, 0)] * point_local.x
+            + rotation[(0, 1)] * point_local.y
+            + rotation[(0, 2)] * point_local.z,
+        rotation[(1, 0)] * point_local.x
+            + rotation[(1, 1)] * point_local.y
+            + rotation[(1, 2)] * point_local.z,
+        rotation[(2, 0)] * point_local.x
+            + rotation[(2, 1)] * point_local.y
+            + rotation[(2, 2)] * point_local.z,
+    );
     Some(Contact {
-        point: q.transform_point(&contact.point.into()).coords,
-        normal: q.rotation * contact.normal,
-        distance: contact.distance,
+        point: point_offset + q.translation.vector,
+        normal,
+        distance: distance - radius,
     })
 }
 
@@ -476,215 +593,22 @@ fn box_vertices(size: Vec3) -> [Vec3; 8] {
     })
 }
 
-fn box_box(
-    a: Vec3,
-    b: Vec3,
-    p: &Pose,
-    q: &Pose,
-    margin: f64,
-    mut add: impl FnMut(Vec3, Vec3, f64),
-) {
-    let axes = |pose: &Pose| {
-        [
-            pose.rotation * Vec3::x(),
-            pose.rotation * Vec3::y(),
-            pose.rotation * Vec3::z(),
-        ]
-    };
-    let u = axes(p);
-    let v = axes(q);
-    let offset = q.translation.vector - p.translation.vector;
-    let radius = |n: Vec3, axes: [Vec3; 3], size: Vec3| {
-        (0..3).map(|i| size[i] * n.dot(&axes[i]).abs()).sum::<f64>()
-    };
-    let mut best = (f64::NEG_INFINITY, Vec3::x(), 0);
-    let mut face = best;
-    let separation_limit = margin + 1e-13 * (a.sum() + b.sum());
-    for (i, axis) in u
-        .into_iter()
-        .chain(v)
-        .chain(u.into_iter().flat_map(|x| v.map(|y| x.cross(&y))))
-        .enumerate()
-    {
-        let axis = if i < 6 {
-            axis
-        } else {
-            let length_squared = axis.norm_squared();
-            if length_squared < 1e-16 {
-                continue;
-            }
-            axis / length_squared.sqrt()
-        };
-        let projection = axis.dot(&offset);
-        let distance = projection.abs() - radius(axis, u, a) - radius(axis, v, b);
-        if distance > separation_limit {
-            return;
-        }
-        let normal = if projection < 0. || (projection == 0. && (3..6).contains(&i)) {
-            -axis
-        } else {
-            axis
-        };
-        if i < 6 && distance > best.0 {
-            best = (distance, normal, i);
-            face = best;
-        } else if i >= 6 && distance - 1e-6 * distance.abs() > best.0 && distance > face.0 {
-            best = (distance, normal, i);
-        }
-    }
-    // A nearly parallel edge normal needs a clear advantage over the face.
-    if best.2 >= 6
-        && best.1.dot(&face.1).abs() > 0.99
-        && best.0 < face.0 + 0.05 * face.0.abs() + 1e-15
-    {
-        best = face;
-    }
-    let (_, normal, feature) = best;
-    if feature < 6 {
-        let reference_a = feature < 3;
-        let (reference, incident, rsize, isize, raxis, outward) = if reference_a {
-            (p, q, a, b, feature, normal)
-        } else {
-            (q, p, b, a, feature - 3, -normal)
-        };
-        let incident_axes = axes(incident);
-        let mut index = 0;
-        for axis in 1..3 {
-            if incident_axes[axis].dot(&outward).abs() > incident_axes[index].dot(&outward).abs() {
-                index = axis;
-            }
-        }
-        let mut face = Vec3::zeros();
-        face[index] = if incident_axes[index].dot(&outward) > 0. {
-            -isize[index]
-        } else {
-            isize[index]
-        };
-        let mut polygon = [Vec3::zeros(); 12];
-        for (i, (x, y)) in [(1., 1.), (-1., 1.), (-1., -1.), (1., -1.)]
-            .into_iter()
-            .enumerate()
-        {
-            face[(index + 1) % 3] = x * isize[(index + 1) % 3];
-            face[(index + 2) % 3] = y * isize[(index + 2) % 3];
-            polygon[i] = reference
-                .inverse_transform_point(&incident.transform_point(&face.into()))
-                .coords;
-        }
-        let axes = [(raxis + 1) % 3, (raxis + 2) % 3];
-        let mut len = 4;
-        for axis in axes {
-            for side in [1., -1.] {
-                len = clip(&mut polygon, len, axis, side, rsize[axis]);
-            }
-        }
-        let [x, y] = axes;
-        let duplicate_distance = 1e-14 * (rsize[x].powi(2) + rsize[y].powi(2));
-        let side = if reference_a {
-            if offset.dot(&u[raxis]) < 0. { -1. } else { 1. }
-        } else if (-offset).dot(&v[raxis]) < 0. {
-            -1.
-        } else {
-            1.
-        };
-        let mut accepted = [Vec3::zeros(); 12];
-        let mut count = 0;
-        for &point in &polygon[..len] {
-            let separation = side * point[raxis] - rsize[raxis];
-            if separation > margin
-                || accepted[..count].iter().any(|prior| {
-                    (point[x] - prior[x]).powi(2) + (point[y] - prior[y]).powi(2)
-                        < duplicate_distance
-                })
-            {
-                continue;
-            }
-            accepted[count] = point;
-            count += 1;
-            let world =
-                reference.transform_point(&point.into()).coords - outward * separation * 0.5;
-            add(world, normal, separation);
-        }
-        return;
-    }
-
-    let [i, j] = [(feature - 6) / 3, (feature - 6) % 3];
-    let edges1 = box_edge_centers(p, a, i, normal);
-    let edges2 = box_edge_centers(q, b, j, -normal);
-    let (left, right) = (u[i], v[j]);
-    let alignment = left.dot(&right);
-    let denominator = 1. - alignment * alignment;
-    let mut nearest = (f64::INFINITY, Vec3::zeros(), Vec3::zeros());
-    for origin1 in edges1.into_iter().flatten() {
-        for origin2 in edges2.into_iter().flatten() {
-            let offset = origin2 - origin1;
-            let x = left.dot(&offset);
-            let y = right.dot(&offset);
-            let s = if denominator < 1e-15 {
-                0.
-            } else {
-                (x - alignment * y) / denominator
-            };
-            let s = s.clamp(-a[i], a[i]);
-            let t = (alignment * s - y).clamp(-b[j], b[j]);
-            let s = (x + alignment * t).clamp(-a[i], a[i]);
-            let one = origin1 + s * left;
-            let two = origin2 + t * right;
-            let squared = (two - one).norm_squared();
-            if squared < nearest.0 {
-                nearest = (squared, one, two);
-            }
-        }
-    }
-    let (_, one, two) = nearest;
-    let distance = (two - one).dot(&normal);
-    if distance <= separation_limit {
-        add((one + two) * 0.5, normal, distance);
-    }
-}
-
-fn box_edge_centers(pose: &Pose, size: Vec3, axis: usize, direction: Vec3) -> [Option<Vec3>; 2] {
-    let local = pose.rotation.inverse_transform_vector(&direction);
-    let transverse = [(axis + 1) % 3, (axis + 2) % 3];
-    let mut center = Vec3::zeros();
-    for i in transverse {
-        center[i] = if local[i] >= 0. { size[i] } else { -size[i] };
-    }
-    let world = |center| pose.transform_point(&center).coords;
-    let first = world(center.into());
-    let second = transverse
-        .into_iter()
-        .find(|&i| local[i].abs() < 1e-9)
-        .map(|i| {
-            center[i] = -center[i];
-            world(center.into())
-        });
-    [Some(first), second]
-}
-
-fn clip(points: &mut [Vec3; 12], len: usize, axis: usize, side: f64, limit: f64) -> usize {
-    let mut output = [Vec3::zeros(); 12];
-    let mut count = 0;
-    for i in 0..len {
-        let a = points[i];
-        let b = points[(i + 1) % len];
-        let da = side * a[axis] - limit;
-        let db = side * b[axis] - limit;
-        if da <= 0. {
-            output[count] = a;
-            count += 1;
-        }
-        if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
-            output[count] = a + (da / (da - db)) * (b - a);
-            count += 1;
-        }
-    }
-    *points = output;
-    count
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sphere_sphere_includes_exact_tangency() {
+        let contact = super::sphere_sphere(
+            nalgebra::Vector3::zeros(),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            0.5,
+            0.5,
+            0.0,
+            nalgebra::Vector3::z(),
+        )
+        .expect("squared-distance equality is inclusive");
+        assert_eq!(contact.distance, 0.0);
+    }
+
     #[cfg(feature = "native-bindings")]
     #[test]
     fn cylinder_plane_contact_manifolds_match_native_and_hermetic_mjb() {
@@ -999,7 +923,6 @@ mod tests {
                     &model.geoms[right],
                     &p,
                     &q,
-                    &[],
                     0.,
                     |hit| hits.push(hit),
                 );
@@ -1045,7 +968,7 @@ mod tests {
             panic!("expected two geoms")
         };
         let separated = Pose::translation(0., 0., 0.7) * hull.pose;
-        collide(cylinder, hull, &cylinder.pose, &separated, &[], 0., |_| {
+        collide(cylinder, hull, &cylinder.pose, &separated, 0., |_| {
             panic!("unexpected contact")
         });
         let overlapping = Pose::translation(0., 0., 0.59) * hull.pose;
@@ -1054,7 +977,7 @@ mod tests {
             (hull, cylinder, overlapping, cylinder.pose, -1.),
         ] {
             let mut hits = Vec::new();
-            collide(a, b, &p, &q, &[], 0., |contact| hits.push(contact));
+            collide(a, b, &p, &q, 0., |contact| hits.push(contact));
             assert_eq!(hits.len(), 1);
             assert!(hits[0].normal.z * sign > 0.99);
             assert!((hits[0].distance + 0.01).abs() < 1e-5);

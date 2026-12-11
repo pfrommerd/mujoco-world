@@ -127,6 +127,23 @@ pub(crate) struct Contacts {
     pub overrides: ContactOverride,
 }
 
+impl super::Model {
+    pub(crate) fn has_surface_velocity(&self) -> bool {
+        self.geoms
+            .iter()
+            .any(|geom| geom.surface_velocity != [0.; 6])
+    }
+
+    pub(crate) fn has_adhesion(&self) -> bool {
+        self.geoms.iter().any(|geom| geom.adhesion != 0.)
+            || self
+                .contacts
+                .explicit
+                .iter()
+                .any(|pair| pair.parameters.adhesion != 0.)
+    }
+}
+
 impl Default for Contacts {
     fn default() -> Self {
         Self {
@@ -204,7 +221,7 @@ impl Compiler<'_> {
                     let mut geoms = [geom("geom1")?, geom("geom2")?];
                     geoms.sort_by_key(|&id| self.model.geoms[id].body);
                     let dimension = node.integer("condim", 3)?;
-                    if !valid_dimension(dimension) || geoms[0] == geoms[1] {
+                    if !valid_dimension(dimension) {
                         return Err(format!("Invalid contact pair {name:?}"));
                     }
                     let [first, second] = geoms.map(|id| {

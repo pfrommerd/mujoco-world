@@ -10,13 +10,39 @@ use super::{
 pub(super) fn rotate_authored(rotation: UnitQuaternion<f64>, vector: Vec3) -> Vec3 {
     let q = rotation.quaternion();
     let (w, x, y, z) = (q.w, q.i, q.j, q.k);
-    let (ww, xx, yy, zz) = (w * w, x * x, y * y, z * z);
+    let (q00, q01, q02, q03) = (w * w, w * x, w * y, w * z);
+    let (q11, q12, q13) = (x * x, x * y, x * z);
+    let (q22, q23, q33) = (y * y, y * z, z * z);
     let [a, b, c] = vector.into();
+    // Keep the compiler's mjuu_quat2mat + mjuu_mulvecmat operation order.
     Vec3::new(
-        (ww + xx - yy - zz) * a + 2. * (x * y - w * z) * b + 2. * (x * z + w * y) * c,
-        2. * (x * y + w * z) * a + (ww - xx + yy - zz) * b + 2. * (y * z - w * x) * c,
-        2. * (x * z - w * y) * a + 2. * (y * z + w * x) * b + (ww - xx - yy + zz) * c,
+        (q00 + q11 - q22 - q33) * a + 2. * (q12 - q03) * b + 2. * (q13 + q02) * c,
+        2. * (q12 + q03) * a + (q00 - q11 + q22 - q33) * b + 2. * (q23 - q01) * c,
+        2. * (q13 - q02) * a + 2. * (q23 + q01) * b + (q00 - q11 - q22 + q33) * c,
     )
+}
+
+pub(super) fn normalize_authored(mut rotation: Quaternion<f64>) -> UnitQuaternion<f64> {
+    let (w, x, y, z) = (rotation.w, rotation.i, rotation.j, rotation.k);
+    let norm = (w * w + x * x + y * y + z * z).sqrt();
+    if (norm - 1.).abs() > 1e-14 {
+        rotation /= norm;
+    }
+    UnitQuaternion::new_unchecked(rotation)
+}
+
+pub(super) fn compose_authored(
+    parent: UnitQuaternion<f64>,
+    child: UnitQuaternion<f64>,
+) -> UnitQuaternion<f64> {
+    let (w, x, y, z) = (parent.w, parent.i, parent.j, parent.k);
+    let (a, b, c, d) = (child.w, child.i, child.j, child.k);
+    normalize_authored(Quaternion::new(
+        w * a - x * b - y * c - z * d,
+        w * b + x * a + y * d - z * c,
+        w * c - x * d + y * a + z * b,
+        w * d + x * c - y * b + z * a,
+    ))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,13 +201,14 @@ impl Scale {
         inertia.center = self.point(inertia.center);
         inertia.mass *= self.mass;
         if self.uniform {
-            inertia.tensor *= self.mass * self.length.powi(2);
+            inertia.scale_tensor(self.mass * self.length.powi(2));
         } else if inertia.tensor != Matrix3::zeros() {
             // Stretch the second moments of the mass and convert back to inertia.
             let moments =
                 Matrix3::from_diagonal_element(inertia.tensor.trace() * 0.5) - inertia.tensor;
             let moments = self.mass * self.map * moments * self.map.transpose();
             inertia.tensor = Matrix3::from_diagonal_element(moments.trace()) - moments;
+            inertia.local_diagonal = None;
         }
     }
 
@@ -250,28 +277,12 @@ pub(super) struct Frame {
 impl Frame {
     pub fn place(self, mut local: Pose) -> Pose {
         local.translation.vector = self.scale.point(local.translation.vector);
-        let parent = self.pose.rotation.quaternion();
-        let child = local.rotation.quaternion();
-        let (w, x, y, z) = (parent.w, parent.i, parent.j, parent.k);
-        let (a, b, c, d) = (child.w, child.i, child.j, child.k);
-        let mut rotation = Quaternion::new(
-            w * a - x * b - y * c - z * d,
-            w * b + x * a + y * d - z * c,
-            w * c - x * d + y * a + z * b,
-            w * d + x * c - y * b + z * a,
-        );
-        let norm =
-            (rotation.w.powi(2) + rotation.i.powi(2) + rotation.j.powi(2) + rotation.k.powi(2))
-                .sqrt();
-        if (norm - 1.).abs() > f64::EPSILON {
-            rotation /= norm;
-        }
         Pose::from_parts(
             Translation3::from(
                 self.pose.translation.vector
                     + rotate_authored(self.pose.rotation, local.translation.vector),
             ),
-            UnitQuaternion::new_unchecked(rotation),
+            compose_authored(self.pose.rotation, local.rotation),
         )
     }
 

@@ -3,15 +3,12 @@
 use std::cell::Cell;
 
 use nalgebra::{Matrix3, Point3};
-use parry3d_f64::{
-    query,
-    shape::{SharedShape, SupportMap},
-};
+use parry3d_f64::{query, shape::SupportMap};
 
 use super::{Contact, Ellipsoid, capsule, capsule_box, collide, sphere_box};
 use crate::{
     Shape,
-    mjcf::{Geom, MeshSupport, Model, Pose, Vec3},
+    mjcf::{MeshSupport, Model, Pose, Vec3},
 };
 
 pub(crate) struct QueryShape<'a> {
@@ -43,17 +40,13 @@ impl<'a> QueryShape<'a> {
         }
     }
 
-    fn support(&self, direction: Vec3) -> Vec3 {
-        self.support_point(&self.pose, &direction).coords
-    }
-
     // The enclosure iteration uses unit directions and the same support
     // arithmetic as the native solver, including cap and vertex ties.
-    fn unit_support(&self, rotation: &Matrix3<f64>, direction: Vec3) -> Vec3 {
+    pub(super) fn unit_support(&self, rotation: &Matrix3<f64>, direction: Vec3) -> Vec3 {
         if self.shape == Shape::Sphere {
             return self.pose.translation.vector + direction * self.size.x;
         }
-        let local = Vec3::from_fn(|axis, _| dot(&rotation.column(axis).into_owned(), &direction));
+        let local = mul_mat_transpose_vec(rotation, direction);
         let point = match self.shape {
             Shape::Capsule => {
                 let mut point = local * self.size.x;
@@ -65,6 +58,7 @@ impl<'a> QueryShape<'a> {
                 point
             }
             Shape::Cylinder => {
+                self.vertex.set(Some(usize::from(local.z < 0.)));
                 let squared = local.x * local.x + local.y * local.y;
                 let scale = if squared >= 1e-30 {
                     self.size.x / squared.sqrt()
@@ -81,20 +75,38 @@ impl<'a> QueryShape<'a> {
                     },
                 )
             }
-            Shape::Ellipsoid => {
-                let point = local.component_mul(&self.size);
-                let squared = dot(&point, &point);
-                if squared < 1e-30 {
-                    Vec3::new(self.size.x, 0., 0.)
-                } else {
-                    let reciprocal = 1. / squared.sqrt();
-                    point.component_mul(&(reciprocal * self.size))
-                }
-            }
+            Shape::Ellipsoid => ellipsoid_local_support(self.size, local),
             _ => self.local_support_point(&local).coords,
         };
-        Vec3::from_fn(|axis, _| dot(&rotation.row(axis).transpose(), &point))
-            + self.pose.translation.vector
+        mul_mat_vec(rotation, point) + self.pose.translation.vector
+    }
+
+    pub(super) fn rounded_core_support(&self, rotation: &Matrix3<f64>, direction: Vec3) -> Vec3 {
+        match self.shape {
+            Shape::Sphere => self.pose.translation.vector,
+            Shape::Capsule => {
+                // MuJoCo uses the same feature index for both segment endpoints.
+                self.vertex.set(Some(0));
+                let axis = rotation.column(2).into_owned();
+                let length = if dot(&axis, &direction) >= 0. {
+                    self.size.y
+                } else {
+                    -self.size.y
+                };
+                length * axis + self.pose.translation.vector
+            }
+            _ => self.unit_support(rotation, direction),
+        }
+    }
+
+    pub(super) fn support_vertex(&self) -> Option<usize> {
+        self.vertex.get().map(|index| {
+            if let Some(hull) = self.hull {
+                hull.vertex_ids()[index] as usize
+            } else {
+                index
+            }
+        })
     }
 
     fn endpoints(&self) -> [Vec3; 2] {
@@ -133,13 +145,19 @@ impl SupportMap for QueryShape<'_> {
                     },
                 )
             }
-            Shape::Box => Vec3::from_fn(|axis, _| {
-                if direction[axis] >= 0. {
-                    self.size[axis]
-                } else {
-                    -self.size[axis]
-                }
-            }),
+            Shape::Box => {
+                let mut index = 0;
+                let point = Vec3::from_fn(|axis, _| {
+                    if direction[axis] >= 0. {
+                        index |= 1 << axis;
+                        self.size[axis]
+                    } else {
+                        -self.size[axis]
+                    }
+                });
+                self.vertex.set(Some(index));
+                point
+            }
             Shape::Mesh(_) => {
                 if let Some(hull) = self.hull {
                     let best = hull.support_vertex(self.vertices, *direction, self.vertex.get());
@@ -147,9 +165,10 @@ impl SupportMap for QueryShape<'_> {
                     self.vertices[hull.vertex_ids()[best] as usize]
                 } else {
                     let mut best = self.vertex.get().unwrap_or_default();
-                    let mut best_dot = direction.dot(&self.vertices[best]);
-                    for (id, vertex) in self.vertices.iter().enumerate() {
-                        let dot = direction.dot(vertex);
+                    let project = |id: usize| local_mesh_dot(*direction, self.vertices[id]);
+                    let mut best_dot = project(best);
+                    for id in 0..self.vertices.len() {
+                        let dot = project(id);
                         if dot > best_dot {
                             best = id;
                             best_dot = dot;
@@ -189,21 +208,91 @@ pub(crate) fn geom_witness(
     second: usize,
     cutoff: f64,
 ) -> Option<Witness> {
-    geom_witness_at(
+    query_witness(
         model,
         [first, second],
         [poses[first], poses[second]],
         cutoff,
+        true,
+        false,
     )
 }
 
-pub(crate) fn geom_witness_at(
+pub(crate) fn geom_distance_witness(
+    model: &Model,
+    poses: &[Pose],
+    first: usize,
+    second: usize,
+    cutoff: f64,
+) -> Option<Witness> {
+    query_witness(
+        model,
+        [first, second],
+        [poses[first], poses[second]],
+        cutoff,
+        true,
+        true,
+    )
+}
+
+pub(crate) fn geoms_within_margin(
+    model: &Model,
+    ids: [usize; 2],
+    poses: [Pose; 2],
+    margin: f64,
+) -> bool {
+    super::native_ccd::sweep_witness(model, ids, poses, margin, None).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_distance_uses_the_ccd_iteration_budget() {
+    let mut model = Model::from_xml(
+        r#"<mujoco><worldbody><geom type="capsule" size=".25 1"/><geom size=".25"/></worldbody></mujoco>"#,
+        &crate::Assets::new(),
+    )
+    .unwrap();
+    let poses = [Pose::identity(), Pose::translation(1., 0., 1.)];
+    model.ccd_iterations = 0;
+    assert!(!geoms_within_margin(&model, [0, 1], poses, 0.6));
+    model.ccd_iterations = 50;
+    assert!(geoms_within_margin(&model, [0, 1], poses, 0.6));
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_occlusion_includes_pairs_at_the_margin() {
+    let model = Model::from_xml(
+        r#"<mujoco><worldbody><geom size=".25"/><geom size=".25"/></worldbody></mujoco>"#,
+        &crate::Assets::new(),
+    )
+    .unwrap();
+    let poses = [Pose::identity(), Pose::translation(0.625, 0., 0.)];
+    let margin = 0.125_f64;
+    assert!(geoms_within_margin(&model, [0, 1], poses, margin));
+    assert!(!geoms_within_margin(
+        &model,
+        [0, 1],
+        poses,
+        margin.next_down()
+    ));
+}
+
+fn query_witness(
     model: &Model,
     [first, second]: [usize; 2],
     [p, q]: [Pose; 2],
     cutoff: f64,
+    use_native_ccd: bool,
+    inclusive_contacts: bool,
 ) -> Option<Witness> {
-    let flip = model.geoms[first].shape.mujoco_type() > model.geoms[second].shape.mujoco_type();
+    let ccd_cutoff = cutoff;
+    let cutoff = if inclusive_contacts {
+        cutoff.next_up()
+    } else {
+        cutoff
+    };
+    let flip = model.geoms[first].mujoco_type() > model.geoms[second].mujoco_type();
     let ids = if flip {
         [second, first]
     } else {
@@ -227,37 +316,39 @@ pub(crate) fn geom_witness_at(
     };
     use Shape::*;
     match (left.shape, right.shape) {
-        (Plane, Plane | HeightField(_)) | (HeightField(_), HeightField(_)) => (),
-        (Plane, _) => {
-            let normal = left.pose.rotation * Vec3::z();
-            let point = plane_support(&right, normal);
-            let distance = (point - left.pose.translation.vector).dot(&normal);
-            record(Contact {
-                point: point - normal * (0.5 * distance),
-                normal,
-                distance,
-            });
+        _ if super::sdf::collide(model, ids, poses, &mut record) => (),
+        _ if !model.nativeccd_enabled
+            && super::legacy_ccd::collide(model, ids, poses, cutoff, &mut record) =>
+        {
+            ()
         }
-        (HeightField(_), shape) => {
-            let a = &model.geoms[ids[0]];
-            let b = &model.geoms[ids[1]];
-            let mut proxy;
-            let b = if b.collider.is_none() && shape != Ellipsoid {
-                proxy = b.clone();
-                proxy.collider = make_collider(model, b);
-                &proxy
-            } else {
-                b
-            };
-            collide(
-                a,
-                b,
-                &left.pose,
-                &right.pose,
-                &model.heightfields,
+        (Box, Box) if !model.nativeccd_enabled => {
+            super::box_box::collide(
+                [left.size, right.size],
+                [&left.pose, &right.pose],
                 cutoff,
                 record,
             );
+        }
+        (Plane, Plane | HeightField(_)) | (HeightField(_), HeightField(_)) => (),
+        (Plane, Mesh(mesh)) => super::plane_mesh(
+            &left.pose,
+            &right.pose,
+            &model.meshes[mesh].vertices,
+            &model.mesh_frames[mesh],
+            cutoff,
+            record,
+        ),
+        (Plane, _) => collide(
+            &model.geoms[ids[0]],
+            &model.geoms[ids[1]],
+            &left.pose,
+            &right.pose,
+            cutoff,
+            record,
+        ),
+        (HeightField(field), _) => {
+            super::native_ccd::terrain_contacts(model, field, ids[1], poses, ccd_cutoff, record);
         }
         (Sphere, Sphere | Capsule) => {
             let center = left.pose.translation.vector;
@@ -304,6 +395,20 @@ pub(crate) fn geom_witness_at(
             cutoff,
             record,
         ),
+        _ if use_native_ccd => {
+            let result = super::native_ccd::compact_witness_with_cutoff(
+                model,
+                [first, second],
+                [p, q],
+                0.,
+                ccd_cutoff,
+            )?;
+            let distance = result.contact.distance;
+            return (distance < ccd_cutoff).then_some(Witness {
+                distance,
+                points: [result.point_on_first, result.point_on_second],
+            });
+        }
         _ => {
             // MuJoCo's convex query uses the authored order even if the collision table swaps types.
             let (a, b) = if flip {
@@ -322,7 +427,7 @@ pub(crate) fn geom_witness_at(
     })
 }
 
-pub(super) struct CoreShape<'a, 'b>(pub(super) &'a QueryShape<'b>);
+struct CoreShape<'a, 'b>(&'a QueryShape<'b>);
 
 impl SupportMap for CoreShape<'_, '_> {
     fn local_support_point(&self, direction: &Vec3) -> Point3<f64> {
@@ -388,37 +493,6 @@ fn convex_witness(a: &QueryShape<'_>, b: &QueryShape<'_>, cutoff: f64) -> Option
     })
 }
 
-fn plane_support(shape: &QueryShape<'_>, normal: Vec3) -> Vec3 {
-    let pose = &shape.pose;
-    match shape.shape {
-        Shape::Box => {
-            let local = pose.inverse_transform_vector(&normal);
-            let point = Vec3::from_fn(|axis, _| {
-                if local[axis] < 0. {
-                    shape.size[axis]
-                } else {
-                    -shape.size[axis]
-                }
-            });
-            pose.transform_point(&point.into()).coords
-        }
-        Shape::Cylinder => {
-            let axis = pose.rotation * Vec3::z();
-            let projection = normal.dot(&axis);
-            let end = if projection > 0. {
-                -shape.size.y
-            } else {
-                shape.size.y
-            };
-            let radial = (projection * axis - normal)
-                .try_normalize(1e-15)
-                .unwrap_or_else(|| pose.rotation * Vec3::x());
-            pose.translation.vector + end * axis + shape.size.x * radial
-        }
-        _ => shape.support(-normal),
-    }
-}
-
 fn sphere_cylinder(
     sphere: &QueryShape<'_>,
     cylinder: &QueryShape<'_>,
@@ -453,23 +527,51 @@ fn sphere_cylinder(
     capsule::round_contact(center, corner, [radius, 0.], cutoff, Vec3::x())
 }
 
-fn make_collider(model: &Model, geom: &Geom) -> Option<SharedShape> {
-    let size = geom.size;
-    Some(match geom.shape {
-        Shape::Sphere => SharedShape::ball(size.x),
-        Shape::Capsule => SharedShape::capsule_z(size.y, size.x),
-        Shape::Cylinder => SharedShape::cylinder(size.y, size.x),
-        Shape::Box => SharedShape::cuboid(size.x, size.y, size.z),
-        Shape::Mesh(id) => model.mesh_frames[id].collision_hull(&model.meshes[id])?,
-        _ => return None,
-    })
+fn ellipsoid_local_support(size: Vec3, local: Vec3) -> Vec3 {
+    let point = local.component_mul(&size);
+    let squared = dot(&point, &point);
+    if squared < 1e-30 {
+        Vec3::new(size.x, 0., 0.)
+    } else {
+        let reciprocal = 1. / squared.sqrt();
+        point.component_mul(&(reciprocal * size))
+    }
+}
+
+pub(super) fn plane_ellipsoid_support(size: Vec3, pose: &Pose, normal: Vec3) -> Vec3 {
+    // mjc_PlaneConvex uses the same matrix-based support as native CCD.
+    let rotation = rotation_matrix(pose);
+    let local = mul_mat_transpose_vec(&rotation, -normal);
+    mul_mat_vec(&rotation, ellipsoid_local_support(size, local)) + pose.translation.vector
 }
 
 fn dot(a: &Vec3, b: &Vec3) -> f64 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
-fn rotation_matrix(pose: &Pose) -> Matrix3<f64> {
+fn local_mesh_dot(direction: Vec3, vertex: Vec3) -> f64 {
+    direction.x * vertex.x + direction.y * vertex.y + direction.z * vertex.z
+}
+
+// Keep the component order used by engine_collision_convex.c's
+// mulMatTVec3/localToGlobal helpers for support mapping.
+fn mul_mat_transpose_vec(matrix: &Matrix3<f64>, vector: Vec3) -> Vec3 {
+    Vec3::new(
+        matrix[(0, 0)] * vector.x + matrix[(1, 0)] * vector.y + matrix[(2, 0)] * vector.z,
+        matrix[(0, 1)] * vector.x + matrix[(1, 1)] * vector.y + matrix[(2, 1)] * vector.z,
+        matrix[(0, 2)] * vector.x + matrix[(1, 2)] * vector.y + matrix[(2, 2)] * vector.z,
+    )
+}
+
+fn mul_mat_vec(matrix: &Matrix3<f64>, vector: Vec3) -> Vec3 {
+    Vec3::new(
+        matrix[(0, 0)] * vector.x + matrix[(0, 1)] * vector.y + matrix[(0, 2)] * vector.z,
+        matrix[(1, 0)] * vector.x + matrix[(1, 1)] * vector.y + matrix[(1, 2)] * vector.z,
+        matrix[(2, 0)] * vector.x + matrix[(2, 1)] * vector.y + matrix[(2, 2)] * vector.z,
+    )
+}
+
+pub(crate) fn rotation_matrix(pose: &Pose) -> Matrix3<f64> {
     let q = pose.rotation.quaternion();
     let (w, x, y, z) = (q.w, q.i, q.j, q.k);
     let (ww, xx, yy, zz) = (w * w, x * x, y * y, z * z);

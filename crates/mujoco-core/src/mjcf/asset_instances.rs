@@ -1,6 +1,6 @@
 //! Resolve asset instances in geom order, followed by sites, as MuJoCo does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Compiler, Element, Frame, FramedChild, GeomUsage, Matrix3};
 
@@ -78,6 +78,7 @@ struct AssetUses {
     site_meshes: Vec<(usize, Matrix3<f64>)>,
     inertia_meshes: Vec<(usize, Matrix3<f64>)>,
     heightfields: Vec<(usize, Matrix3<f64>)>,
+    collision_hulls: BTreeSet<(usize, MatrixKey)>,
 }
 
 impl Compiler<'_> {
@@ -108,7 +109,8 @@ impl Compiler<'_> {
         let meshes = AssetInstances::plan(self.meshes.len(), uses.geom_meshes);
         let names = meshes.names(&self.meshes)?;
         for ((asset, map), name) in meshes.entries.iter().zip(names) {
-            self.mesh(&mesh_specs[*asset], name, *map)?;
+            let need_hull = uses.collision_hulls.contains(&(*asset, matrix_key(*map)));
+            self.mesh(&mesh_specs[*asset], name, *map, need_hull)?;
         }
         self.mesh_instances = meshes;
 
@@ -178,12 +180,24 @@ impl Compiler<'_> {
                 }
                 if let Some(name) = node.attr("mesh").filter(|name| !name.is_empty()) {
                     let map = self.asset_map(&node, framed.frame)?;
+                    let mesh = self.mesh_id(name)?;
+                    if matches!(usage, GeomUsage::Keep)
+                        && node.attr("type") == Some("mesh")
+                        && (node.tag == "site"
+                            || node.collision_mask("contype")? != 0
+                            || node.collision_mask("conaffinity")? != 0
+                            || node
+                                .attr("name")
+                                .is_some_and(|name| self.explicit_contact_geoms.contains(name)))
+                    {
+                        uses.collision_hulls.insert((mesh, matrix_key(map)));
+                    }
                     let assets = match (usage, node.tag.as_str()) {
                         (GeomUsage::InertiaOnly, _) => &mut uses.inertia_meshes,
                         (_, "geom") => &mut uses.geom_meshes,
                         _ => &mut uses.site_meshes,
                     };
-                    assets.push((self.mesh_id(name)?, map));
+                    assets.push((mesh, map));
                 }
                 if node.tag == "geom"
                     && let Some(name) = node.attr("hfield")

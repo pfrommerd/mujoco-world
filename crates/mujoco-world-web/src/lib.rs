@@ -7,6 +7,9 @@ use serde::Deserialize;
 
 mod keyboard;
 
+#[cfg(any(test, target_arch="wasm32"))]
+mod graphics;
+
 #[cfg(target_arch = "wasm32")]
 mod browser;
 #[cfg(target_arch = "wasm32")]

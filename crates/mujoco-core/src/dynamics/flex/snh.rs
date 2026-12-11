@@ -32,7 +32,7 @@ pub(super) fn forces(
     elongation: &EdgeVector,
     springs: bool,
     damping: Option<(f64, [Vec3; 4])>,
-) -> [Vec3; 4] {
+) -> ([Vec3; 4], [Vec3; 4]) {
     let mut forces = [Vec3::zeros(); 4];
     if springs {
         let tension = quadratic_metric(stiffness) * elongation
@@ -50,15 +50,18 @@ pub(super) fn forces(
             *force -= pressure * gradient;
         }
     }
+    let mut dampers = [Vec3::zeros(); 4];
     if let Some((damping, velocities)) = damping {
         let projected = Projected::new(stiffness, reference, current, elongation);
         for (row, force) in forces.iter_mut().enumerate() {
             for (column, velocity) in velocities.iter().enumerate() {
-                *force -= damping * (projected.block(row, column) * velocity);
+                let term = damping * (projected.block(row, column) * velocity);
+                *force -= term;
+                dampers[row] -= term;
             }
         }
     }
-    forces
+    (forces, dampers)
 }
 
 pub(super) struct Projected {

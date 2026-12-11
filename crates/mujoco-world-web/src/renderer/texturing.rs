@@ -1,3 +1,4 @@
+use crate::graphics::texture::UploadTexture;
 use bytemuck::cast_slice;
 use mujoco_core::{Material, Model, Texture, TextureKind, TextureRole};
 use wgpu::{self as gpu, util::DeviceExt};

@@ -160,7 +160,9 @@ impl Data {
         let torque = frame.rotation * (scale * wrench.angular);
         for &row in chain {
             let (linear, angular) = self.jacobian_column(row, frame.point);
-            self.passive[row] += linear.dot(&force) + angular.dot(&torque);
+            let contribution = linear.dot(&force) + angular.dot(&torque);
+            self.fluid_force[row] += contribution;
+            self.passive[row] += contribution;
         }
     }
 

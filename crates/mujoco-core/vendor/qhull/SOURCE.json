@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/qhull/qhull",
+  "commit": "0c8fc90d2037588024d9964515c1e684f6007ecc",
+  "archive_url": "https://codeload.github.com/qhull/qhull/tar.gz/0c8fc90d2037588024d9964515c1e684f6007ecc",
+  "archive_sha256": "227afadbfe4b934ef7da385dac0c7e7abf5d977fb3d4734b299e7b38a334a45a",
+  "subdirectory": "src/libqhull_r",
+  "license": "COPYING.txt",
+  "pinned_by": "https://github.com/google-deepmind/mujoco/blob/3.3.1/cmake/MujocoDependencies.cmake"
+}

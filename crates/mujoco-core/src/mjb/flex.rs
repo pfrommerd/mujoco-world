@@ -13,7 +13,10 @@ pub(crate) use grid::{CutCells, FlexGrid, GridElement};
 
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeFlex {
+    pub compiled_rigid: Option<bool>,
     pub info: Flex,
+    pub interpolation: bool,
+    pub collision_bvh: Vec<FlexBvhNode>,
     pub vertices: Vec<(usize, Vec3)>,
     pub active_edges: Vec<FlexEdge>,
     pub stiffness: f64,
@@ -24,6 +27,110 @@ pub(crate) struct EdgeFlex {
     pub elements: Vec<usize>,
     pub layers: Vec<i32>,
     pub grid: Option<FlexGrid>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FlexBvhNode {
+    Element(usize),
+    Branch([usize; 2]),
+}
+
+struct FlexElementBounds {
+    element: usize,
+    min: Vec3,
+    max: Vec3,
+}
+
+impl FlexBvhNode {
+    pub(crate) fn build(
+        dimension: usize,
+        elements: &[usize],
+        layers: &[i32],
+        positions: &[Vec3],
+        active_layers: i32,
+        radius: f64,
+    ) -> Vec<Self> {
+        let pad = Vec3::repeat(radius);
+        let mut bounds: Vec<_> = elements
+            .chunks_exact(dimension + 1)
+            .enumerate()
+            .filter(|(id, _)| dimension != 3 || layers[*id] < active_layers)
+            .map(|(element, indices)| {
+                let first = positions[indices[0]];
+                let (min, max) = indices[1..].iter().fold((first, first), |(min, max), &id| {
+                    (min.inf(&positions[id]), max.sup(&positions[id]))
+                });
+                FlexElementBounds { element, min: min - pad, max: max + pad }
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        if !bounds.is_empty() {
+            Self::append(&mut nodes, &mut bounds);
+        }
+        nodes
+    }
+
+    fn append(nodes: &mut Vec<Self>, bounds: &mut [FlexElementBounds]) {
+        if bounds.len() == 1 {
+            nodes.push(Self::Element(bounds[0].element));
+            return;
+        }
+        let (min, max) = bounds[1..].iter().fold((bounds[0].min, bounds[0].max), |(lo, hi), item| {
+            (lo.inf(&item.min), hi.sup(&item.max))
+        });
+        let span = max - min;
+        let mut axis = 0;
+        for i in 1..3 {
+            if span[i] >= span[axis] + 1e-14 {
+                axis = i;
+            }
+        }
+        let split = bounds.len() / 2;
+        bounds.select_nth_unstable_by(split, |a, b| {
+            (a.min[axis] + a.max[axis])
+                .total_cmp(&(b.min[axis] + b.max[axis]))
+                .then(a.element.cmp(&b.element))
+        });
+        let left = nodes.len() + 1;
+        nodes.push(Self::Branch([left, left + 2 * split - 1]));
+        let (first, second) = bounds.split_at_mut(split);
+        Self::append(nodes, first);
+        Self::append(nodes, second);
+    }
+}
+
+fn read_collision_bvh(
+    image: &Image<'_>,
+    id: usize,
+    elements: usize,
+) -> Result<Option<Vec<FlexBvhNode>>, String> {
+    let Some(root) = image.optional_index("flex_bvhadr", id, image.count("nbvh"))? else {
+        return Ok(None);
+    };
+    let range = checked_range(root as i32, image.int("flex_bvhnum", id)?, image.count("nbvh"), "flex BVH")?;
+    let count = range.len();
+    if count == 0 || root < image.count("nbvhstatic") {
+        return Err(invalid("flex BVH"));
+    }
+    let mut has_parent = vec![false; count];
+    range.enumerate()
+        .map(|(local, index)| {
+            if let Some(element) = image.optional_index("bvh_nodeid", index, elements)? {
+                return Ok(FlexBvhNode::Element(element));
+            }
+            let children = [
+                image.index("bvh_child", 2 * index, count)?,
+                image.index("bvh_child", 2 * index + 1, count)?,
+            ];
+            if children.into_iter().any(|child| {
+                child <= local || std::mem::replace(&mut has_parent[child], true)
+            }) {
+                return Err(invalid("flex BVH child order"));
+            }
+            Ok(FlexBvhNode::Branch(children))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 impl EdgeFlex {
@@ -85,6 +192,9 @@ impl EdgeFlex {
     }
 
     pub(crate) fn is_rigid(&self) -> bool {
+        if let Some(rigid) = self.compiled_rigid {
+            return rigid;
+        }
         if let Some(grid) = &self.grid {
             return grid.rigid;
         }
@@ -356,6 +466,20 @@ pub(crate) struct FlexTopology {
     pub bending_plastic_scale: f64,
 }
 
+impl FlexTopology {
+    pub(crate) fn edge_flaps(&self, vertices: &[usize], edges: usize) -> Vec<[Option<usize>; 2]> {
+        let mut flaps = vec![[None; 2]; edges];
+        for (triangle, edge_ids) in vertices.chunks_exact(3).zip(self.element_edges.chunks_exact(3)) {
+            for (&vertex, &edge) in triangle.iter().zip(edge_ids) {
+                let opposite = &mut flaps[edge];
+                let slot = usize::from(opposite[0].is_some());
+                opposite[slot] = Some(vertex);
+            }
+        }
+        flaps
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlexEdge {
     pub endpoints: [usize; 2],
@@ -513,6 +637,31 @@ pub(super) fn read(
             } else {
                 Vec::new()
             };
+            // Keep source arrays as well as their compiled rendering form. MJB
+            // stores these independently, so dropping them prevents MJB roundtrips.
+            let source_texcoords = if let Some(start) = texcoord_addresses[id] {
+                let end = texcoord_addresses[id + 1..]
+                    .iter()
+                    .find_map(|&address| address)
+                    .unwrap_or_else(|| image.count("nflextexcoord"));
+                (start..end)
+                    .map(|index| image.floats("flex_texcoord", index))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            let source_texcoord_indices = if source_texcoords.is_empty() {
+                Vec::new()
+            } else {
+                data_range
+                    .clone()
+                    .map(|corner| {
+                        image
+                            .index("flex_elemtexcoord", corner, source_texcoords.len())
+                            .map(|index| index as i32)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let elements = data_range
                 .map(|index| image.index("flex_elem", index, length))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -520,8 +669,7 @@ pub(super) fn read(
                 .map(|index| image.int("flex_elemlayer", index))
                 .collect::<Result<Vec<_>, _>>()?;
             let material = image.optional_index("flex_matid", first_element, materials.len())?;
-            let group =
-                u32::try_from(image.int("flex_group", id)?).map_err(|_| invalid("flex_group"))?;
+            let group = image.int("flex_group", id)? as u32;
             let (stretch, bending, rod, grid) = if interpolation != 0 {
                 let grid = grid::read(
                     image,
@@ -551,7 +699,7 @@ pub(super) fn read(
                 } else {
                     (
                         stretch,
-                        read_shell_bending(image, id, dimension, edge_range, length)?,
+                        read_shell_bending(image, id, dimension, edge_range.clone(), length)?,
                         Vec::new(),
                         None,
                     )
@@ -574,11 +722,40 @@ pub(super) fn read(
             } else {
                 0.
             };
+            let element_edge_count =
+                element_count * dimension as usize * (dimension as usize + 1) / 2;
+            let element_edge_start =
+                image.index("flex_elemedgeadr", id, image.count("nflexelemedge") + 1)?;
+            let element_edges = (element_edge_start..element_edge_start + element_edge_count)
+                .map(|index| image.index("flex_elemedge", index, edge_range.len()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let shell_count = image.int("flex_shellnum", id)? as usize * dimension as usize;
+            let shell_start =
+                image.optional_index("flex_shelldataadr", id, image.count("nflexshelldata"))?;
+            let shell = if let Some(start) = shell_start {
+                (start..start + shell_count)
+                    .map(|index| image.index("flex_shell", index, length))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            let source = FlexTopology {
+                element_edges,
+                shell,
+                texcoords: source_texcoords,
+                texcoord_indices: source_texcoord_indices,
+                rgba: image.floats("flex_rgba", id)?,
+                flat_skin: image.flag("flex_flatskin", id)?,
+                length_scale: 1.,
+                bending_plastic_scale: 1.,
+            };
             let rayleigh = image.double("flex_damping", id)?;
             if rayleigh < 0. {
                 return Err(invalid("flex_damping"));
             }
+            let collision_bvh = read_collision_bvh(image, id, element_count)?.unwrap_or_default();
             let mut flex = EdgeFlex {
+                compiled_rigid: Some(rigid),
                 info: Flex {
                     name: image.name("name_flexadr", id)?,
                     dimension: dimension as u32,
@@ -594,6 +771,8 @@ pub(super) fn read(
                     group,
                     material,
                 },
+                interpolation: interpolation != 0,
+                collision_bvh,
                 vertices,
                 active_edges,
                 stiffness,
@@ -608,7 +787,7 @@ pub(super) fn read(
                     shell_thickness,
                     plastic_address: None,
                 },
-                source: None,
+                source: Some(source),
                 elements,
                 layers,
                 grid,

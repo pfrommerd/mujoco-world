@@ -1,0 +1,43 @@
+group	entry	first outcome	native source	Rust source	metadata	native MJB to Rust	Rust MJB to native	Rust source trajectory	native MJB trajectory	Rust MJB trajectory	runner
+upstream	flex/bag.xml	runner	pass	pass	pass	pass	pass	-	-	-	fail: case exceeded 60 seconds during Rust source trajectory
+upstream	flex/bag_hoop.xml	runner	pass	pass	pass	pass	pass	-	-	-	fail: case exceeded 60 seconds during Rust source trajectory
+upstream	flex/basket.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/belt.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: qpos[0]: native -2.273099644040e-6, candidate -1.490775118323e-6	fail: checkpoint 10: qpos[0]: native -2.273099644040e-6, candidate -1.490775118321e-6	fail: checkpoint 100: qpos[0]: native 2.374316632998e-5, candidate 3.537839318578e-5	-
+upstream	flex/bunny.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_multicell.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_quadratic.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_shell.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/bunny_with_uv.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/cable.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/cloth_sdf.xml	expected plugin rejection	expected plugin rejection: mujoco.sdf.torus	expected plugin rejection: mujoco.sdf.torus	-	-	-	-	-	-	-
+upstream	flex/coil.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 10: contact[0].normal[1]: native -5.13894797963148978e-2, candidate -5.13894797974567552e-2	fail: checkpoint 10: contact[0].normal[0]: native 8.54150745157255753e-1, candidate 8.54150745153569702e-1	fail: checkpoint 100: contact[0].normal[0]: native 6.88997440603486555e-1, candidate 6.88997440609034895e-1	-
+upstream	flex/curved_rods.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qacc[153]: native -3.805709828619e-8, candidate 1.502327201992e-7	fail: checkpoint 100: qacc[163]: native 2.971089666620e-8, candidate 1.533440148628e-7	fail: checkpoint 100: qacc[153]: native -3.805709828619e-8, candidate 1.103529544716e-7	-
+upstream	flex/drape.xml	Rust source trajectory	pass	pass	pass	pass	pass	fail: checkpoint 100: qpos[0]: native 5.178909441341e-5, candidate 5.160145428695e-5	fail: checkpoint 100: qpos[1]: native 5.181962995550e-5, candidate 5.165553539353e-5	fail: checkpoint 100: qvel[12]: native 7.419642646215e-2, candidate 7.419666565900e-2	-
+upstream	flex/flag.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/floppy.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper_2d.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/gripper_trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/hollow_vs_solid.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/jelly.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mannequin.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/cantilever.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/dipper.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/mechanisms/slidercrank.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pancake.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pinch.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/plate.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/poncho.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/poncho_edgeequality.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/press.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/pulley.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/quadratic.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/scene.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/softbox.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_full.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_radial.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/sphere_trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/strain.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/trampoline.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
+upstream	flex/trilinear.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	-
