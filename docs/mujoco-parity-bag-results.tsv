@@ -1,2 +1,0 @@
-group	entry	first outcome	native source	Rust source	metadata	native MJB to Rust	Rust MJB to native	Rust source trajectory	native MJB trajectory	Rust MJB trajectory	runner
-upstream	flex/bag.xml	pass	pass	pass	pass	pass	pass	pass	pass	pass	targeted after unconstrained warmstart reset
