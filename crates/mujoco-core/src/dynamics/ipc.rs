@@ -620,7 +620,7 @@ impl Data {
         if !self.constraints.is_empty() {
             read_primal_forces(
                 &self.constraints,
-                &self.rows,
+                self.jacobian.dense(),
                 &self.qacc,
                 &mut self.dual_force,
             );
@@ -883,12 +883,12 @@ impl Data {
                     .skip(native_rows)
                 {
                     for &dof in &self.constraint_structural_columns[row] {
-                        contact_force[dof] += self.rows[row * n + dof] * force;
+                        contact_force[dof] += self.jacobian.dense()[row * n + dof] * force;
                     }
                 }
             }
             self.constraints.truncate(native_rows);
-            self.rows.truncate(native_rows * n);
+            self.jacobian.truncate(native_rows);
             self.constraint_structural_columns.truncate(native_rows);
             self.warmstart.copy_from_slice(&warmstart);
             let proposal = result?;
@@ -1129,7 +1129,7 @@ impl Data {
         if trace_working_set {
             for index in 0..native_rows {
                 let constraint = &self.constraints[index];
-                let values = self.rows[index * n..(index + 1) * n]
+                let values = self.jacobian.dense()[index * n..(index + 1) * n]
                     .iter()
                     .enumerate()
                     .filter(|(_, value)| **value != 0.)
@@ -1158,17 +1158,18 @@ impl Data {
                 working_round += 1;
             }
             self.constraints.truncate(native_rows);
-            self.rows.truncate(native_rows * n);
+            self.jacobian.truncate(native_rows);
             self.constraint_structural_columns.truncate(native_rows);
             for (pair, &enabled) in pairs.iter().zip(&working) {
                 if !enabled {
                     continue;
                 }
-                let row_start = self.rows.len();
-                self.rows.resize(row_start + n, 0.);
+                let _row_index = self.jacobian.rows();
+                let mut row = vec![0.; n];
                 for &(dof, jacobian) in &pair.jacobian {
-                    self.rows[row_start + dof] += dt * dt * jacobian;
+                    row[dof] += dt * dt * jacobian;
                 }
+                self.jacobian.push(&row);
                 let motion = pair
                     .jacobian
                     .iter()
@@ -1208,7 +1209,9 @@ impl Data {
                 #[cfg(test)]
                 if trace_working_set {
                     let row = self.constraints.last().unwrap();
-                    let values = self.rows[row_start..row_start + n]
+                    let values = self
+                        .jacobian
+                        .row(_row_index)
                         .iter()
                         .enumerate()
                         .filter(|(_, value)| **value != 0.)

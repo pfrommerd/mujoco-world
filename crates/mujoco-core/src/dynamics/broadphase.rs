@@ -1,6 +1,6 @@
 //! MuJoCo's rigid-body sweep-and-prune candidate generation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::mjcf::{Model, Pose, Vec3};
 
@@ -76,6 +76,7 @@ pub(super) fn body_bvh_geom_pairs(
     bodies: [usize; 2],
     poses: &[Pose],
     pairs: &mut Vec<[usize; 2]>,
+    pending: &mut Vec<[usize; 2]>,
 ) {
     let trees = bodies.map(|body| &model.body_bvh[body]);
     let frames = bodies.map(|body| poses[body] * model.bodies[body].inertial_pose());
@@ -85,27 +86,112 @@ pub(super) fn body_bvh_geom_pairs(
         crate::view::quat_to_mat([q.w, q.i, q.j, q.k])
     });
     let margin = model.contacts.overrides.margin(trees[0].margin + trees[1].margin);
-    let area = |bounds: [f64; 6]| {
-        let [_, _, _, x, y, z] = bounds;
+    let area = |bounds: &[f64; 6]| {
+        let [_, _, _, x, y, z] = *bounds;
         x * y + y * z + z * x
     };
-    let mut pending = vec![[0, 0]];
+    // Both body frames are fixed for the whole traversal, so cache the
+    // frame products once per body pair, as mj_collideTree does.
+    let mut frame: Option<ObbPairFrame> = None;
+    pending.clear();
+    pending.push([0, 0]);
     while let Some([first, second]) = pending.pop() {
-        let [a, b] = [trees[0].nodes[first], trees[1].nodes[second]];
+        let (a, b) = (&trees[0].nodes[first], &trees[1].nodes[second]);
         if let (Some(a), Some(b)) = (a.geom, b.geom) {
             pairs.push([a, b]);
             continue;
         }
-        if !obb_bounds_overlap([a.bounds, b.bounds], centers, rotations, margin) {
+        let frame = frame.get_or_insert_with(|| ObbPairFrame::new(centers, rotations));
+        if !frame.overlap([&a.bounds, &b.bounds], margin) {
             continue;
         }
-        if b.geom.is_some() || (a.geom.is_none() && area(a.bounds) > area(b.bounds)) {
-            pending.extend(a.children.into_iter().flatten().map(|child| [child, second]));
+        if b.geom.is_some() || (a.geom.is_none() && area(&a.bounds) > area(&b.bounds)) {
+            for child in a.children.into_iter().flatten() {
+                pending.push([child, second]);
+            }
         } else {
-            pending.extend(b.children.into_iter().flatten().map(|child| [first, child]));
+            for child in b.children.into_iter().flatten() {
+                pending.push([first, child]);
+            }
         }
     }
     pairs.sort_unstable();
+}
+
+/// Axis products and offsets that `mj_collideOBB` caches for a pair of frames.
+struct ObbPairFrame {
+    /// `product[18 i + 9 j + 3 k + l]` is axis `l` of frame `i` dotted with axis `k` of frame `j`.
+    product: [f64; 36],
+    /// `offset[6 i + 3 j + k]` is the origin of frame `i` along axis `k` of frame `j`.
+    offset: [f64; 12],
+}
+
+impl ObbPairFrame {
+    fn new(centers: [[f64; 3]; 2], rotations: [[f64; 9]; 2]) -> Self {
+        let axis = |frame: usize, axis: usize| {
+            let r = &rotations[frame];
+            [r[axis], r[3 + axis], r[6 + axis]]
+        };
+        let mut product = [0.; 36];
+        let mut offset = [0.; 12];
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..3 {
+                    for l in 0..3 {
+                        product[18 * i + 9 * j + 3 * k + l] = dot3(axis(i, l), axis(j, k));
+                    }
+                    offset[6 * i + 3 * j + k] = dot3(centers[i], axis(j, k));
+                }
+            }
+        }
+        Self { product, offset }
+    }
+
+    /// Separating-axis test with the cached-product arithmetic of `mj_collideOBB`.
+    fn overlap(&self, bounds: [&[f64; 6]; 2], margin: f64) -> bool {
+        let infinite = |index: usize| {
+            let aabb = bounds[index];
+            [
+                aabb[3] >= f64::MAX,
+                aabb[4] >= f64::MAX,
+                aabb[5] >= f64::MAX,
+            ]
+        };
+        let infinite = [infinite(0), infinite(1)];
+        if infinite[0].iter().all(|&axis| axis) || infinite[1].iter().all(|&axis| axis) {
+            return true;
+        }
+        for owner in 0..2 {
+            if infinite[1 - owner].iter().any(|&axis| axis) {
+                continue;
+            }
+            for face in 0..3 {
+                let measure = |index: usize| {
+                    let address = 18 * index + 9 * owner + 3 * face;
+                    let p = &self.product[address..address + 3];
+                    let b = bounds[index];
+                    let projection = b[0] * p[0]
+                        + b[1] * p[1]
+                        + b[2] * p[2]
+                        + self.offset[6 * index + 3 * owner + face];
+                    let radius = (b[3] * p[0]).abs() + (b[4] * p[1]).abs() + (b[5] * p[2]).abs();
+                    (projection, radius)
+                };
+                let [(p0, r0), (p1, r1)] = [measure(0), measure(1)];
+                let reach = r0 + r1 + margin;
+                let separation = (p1 - p0).abs();
+                // Adding the non-negative roundoff cannot make `reach < separation`
+                // true when it was false, so the tolerance is only needed here.
+                if reach < separation {
+                    let roundoff = f64::EPSILON * reach.abs().max(separation.abs());
+                    if reach + roundoff < separation {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 fn obb_bounds_overlap(
@@ -114,52 +200,53 @@ fn obb_bounds_overlap(
     rotations: [[f64; 9]; 2],
     margin: f64,
 ) -> bool {
-    let infinite = bounds.map(|aabb| [aabb[3], aabb[4], aabb[5]].map(|extent| extent >= f64::MAX));
+    // This runs for every BVH node pair in the midphase, so the box centers
+    // and axes are computed once rather than per separating axis. The
+    // arithmetic order matches the per-axis form exactly.
+    let infinite = |index: usize| {
+        let aabb = &bounds[index];
+        [
+            aabb[3] >= f64::MAX,
+            aabb[4] >= f64::MAX,
+            aabb[5] >= f64::MAX,
+        ]
+    };
+    let infinite = [infinite(0), infinite(1)];
     if infinite[0].iter().all(|&axis| axis) || infinite[1].iter().all(|&axis| axis) {
         return true;
     }
+    let world_center = |index: usize| {
+        let (r, b, c) = (&rotations[index], &bounds[index], &centers[index]);
+        [
+            c[0] + (r[0] * b[0] + r[1] * b[1] + r[2] * b[2]),
+            c[1] + (r[3] * b[0] + r[4] * b[1] + r[5] * b[2]),
+            c[2] + (r[6] * b[0] + r[7] * b[1] + r[8] * b[2]),
+        ]
+    };
+    let world_centers = [world_center(0), world_center(1)];
+    let axes = |index: usize| {
+        let r = &rotations[index];
+        [[r[0], r[3], r[6]], [r[1], r[4], r[7]], [r[2], r[5], r[8]]]
+    };
+    let axes = [axes(0), axes(1)];
     for owner in 0..2 {
         let other = 1 - owner;
+        if infinite[other].iter().any(|&axis| axis) {
+            continue;
+        }
         for face in 0..3 {
-            if infinite[other].iter().any(|&axis| axis) {
-                continue;
-            }
-            let normal = [
-                rotations[owner][face],
-                rotations[owner][3 + face],
-                rotations[owner][6 + face],
+            let normal = axes[owner][face];
+            let projection = [
+                dot3(world_centers[0], normal),
+                dot3(world_centers[1], normal),
             ];
-            let center = |index: usize| {
-                Vec3::from(centers[index])
-                    + Vec3::new(
-                        rotations[index][0] * bounds[index][0]
-                            + rotations[index][1] * bounds[index][1]
-                            + rotations[index][2] * bounds[index][2],
-                        rotations[index][3] * bounds[index][0]
-                            + rotations[index][4] * bounds[index][1]
-                            + rotations[index][5] * bounds[index][2],
-                        rotations[index][6] * bounds[index][0]
-                            + rotations[index][7] * bounds[index][1]
-                            + rotations[index][8] * bounds[index][2],
-                    )
+            // Rust's f64 `Sum` folds from -0.0, which leaves `a + b + c` unchanged.
+            let radius = |index: usize| {
+                bounds[index][3] * dot3(axes[index][0], normal).abs()
+                    + bounds[index][4] * dot3(axes[index][1], normal).abs()
+                    + bounds[index][5] * dot3(axes[index][2], normal).abs()
             };
-            let projection = [0, 1].map(|index| dot3(center(index).into(), normal));
-            let radius = [0, 1].map(|index| {
-                (0..3)
-                    .map(|axis| {
-                        bounds[index][3 + axis]
-                            * dot3(
-                                [
-                                    rotations[index][axis],
-                                    rotations[index][3 + axis],
-                                    rotations[index][6 + axis],
-                                ],
-                                normal,
-                            )
-                            .abs()
-                    })
-                    .sum::<f64>()
-            });
+            let radius = [radius(0), radius(1)];
             let reach = radius[0] + radius[1] + margin;
             let separation = (projection[1] - projection[0]).abs();
             let roundoff = f64::EPSILON * reach.abs().max(separation.abs());
@@ -201,39 +288,121 @@ pub(super) fn geom_flex_bounds_overlap(
     )
 }
 
-/// Rigid body pairs admitted by MuJoCo's covariance-aligned SAP broadphase.
+/// Collision data that depends only on the model, built once per `Data`.
+#[derive(Default)]
+pub(super) struct CollisionCache {
+    /// Geoms of each body, ascending.
+    pub(super) geoms_by_body: Vec<Vec<usize>>,
+    /// Bodies other than the world that have a collidable geom, ascending.
+    sap_bodies: Vec<usize>,
+    /// Per geom: local AABB (center, half extents), bounding radius and
+    /// broadphase candidate margin.
+    geom_bounds: Vec<([f64; 6], f64, f64)>,
+    /// Geoms outside the world body, ascending.
+    dynamic_geoms: Vec<usize>,
+    /// Pairs of a world or plane body with every other collidable body:
+    /// planes have no finite broadphase bounds, so these always pass.
+    pub(super) always_pairs: Vec<(usize, usize)>,
+    /// Per body, the union of its collidable geoms' contype and conaffinity.
+    pub(super) collision_bits: Vec<(u32, u32)>,
+}
+
+impl CollisionCache {
+    pub(super) fn new(model: &Model) -> Self {
+        let mut geoms_by_body = vec![Vec::new(); model.bodies.len()];
+        for (geom, description) in model.geoms.iter().enumerate() {
+            geoms_by_body[description.body].push(geom);
+        }
+        let collidable = |geom: usize| {
+            let geom = &model.geoms[geom];
+            geom.contype != 0 || geom.conaffinity != 0
+        };
+        let sap_bodies = (1..model.bodies.len())
+            .filter(|&body| geoms_by_body[body].iter().any(|&geom| collidable(geom)))
+            .collect();
+        let geom_bounds = (0..model.geoms.len())
+            .map(|id| {
+                let geom = &model.geoms[id];
+                let (bounds, radius) = model.geom_bounds(id);
+                // MuJoCo treats a zero override margin as the unset sentinel
+                // in `makeAAMM`, even when the override flag is enabled.
+                let margin = geom_candidate_margin(
+                    model.contacts.overrides.enabled,
+                    model.contacts.overrides.softness.margin,
+                    geom.softness.margin,
+                    geom.gap,
+                );
+                (bounds, radius, margin)
+            })
+            .collect();
+        let dynamic_geoms = (0..model.geoms.len())
+            .filter(|&geom| model.geoms[geom].body != 0)
+            .collect();
+        let collidable_bodies: Vec<_> = geoms_by_body
+            .iter()
+            .enumerate()
+            .filter_map(|(body, geoms)| {
+                let mut geoms = geoms
+                    .iter()
+                    .map(|&id| &model.geoms[id])
+                    .filter(|geom| geom.contype != 0 || geom.conaffinity != 0)
+                    .peekable();
+                geoms.peek()?;
+                let always = body == 0 || geoms.any(|geom| geom.shape == crate::Shape::Plane);
+                Some((body, always))
+            })
+            .collect();
+        let mut always_pairs = Vec::new();
+        for &(first, _) in collidable_bodies.iter().filter(|(_, always)| *always) {
+            for &(second, _) in &collidable_bodies {
+                if first != second {
+                    always_pairs.push((first.min(second), first.max(second)));
+                }
+            }
+        }
+        always_pairs.sort_unstable();
+        always_pairs.dedup();
+        let collision_bits = geoms_by_body
+            .iter()
+            .map(|geoms| {
+                geoms
+                    .iter()
+                    .map(|&geom| &model.geoms[geom])
+                    .filter(|geom| geom.contype != 0 || geom.conaffinity != 0)
+                    .fold((0, 0), |(contype, affinity), geom| {
+                        (contype | geom.contype, affinity | geom.conaffinity)
+                    })
+            })
+            .collect();
+        Self {
+            geoms_by_body,
+            sap_bodies,
+            geom_bounds,
+            dynamic_geoms,
+            always_pairs,
+            collision_bits,
+        }
+    }
+}
+
+/// Rigid body pairs admitted by MuJoCo's covariance-aligned SAP broadphase,
+/// unordered and without duplicates.
 pub(super) fn rigid_body_pairs(
+    cache: &CollisionCache,
     model: &Model,
     geom_poses: &[Pose],
     flex_positions: &[Vec3],
     geom_sweeps: &[(Vec3, f64)],
-) -> BTreeSet<(usize, usize)> {
-    let frame = covariance_frame(model, geom_poses, flex_positions);
-    let mut geoms_by_body = BTreeMap::<usize, Vec<usize>>::new();
-    for (geom, description) in model.geoms.iter().enumerate() {
-        geoms_by_body
-            .entry(description.body)
-            .or_default()
-            .push(geom);
-    }
-
-    let mut body_bounds = Vec::<(usize, Bounds)>::new();
-    for (body, geoms) in geoms_by_body {
-        if body == 0
-            || !geoms.iter().any(|&geom| {
-                let geom = &model.geoms[geom];
-                geom.contype != 0 || geom.conaffinity != 0
-            })
-        {
-            continue;
-        }
+) -> Vec<(usize, usize)> {
+    let frame = covariance_frame(&cache.dynamic_geoms, model, geom_poses, flex_positions);
+    let mut body_bounds = Vec::<(usize, Bounds)>::with_capacity(cache.sap_bodies.len());
+    for &body in &cache.sap_bodies {
         let mut bounds = Bounds {
             min: [f64::INFINITY; 3],
             max: [f64::NEG_INFINITY; 3],
         };
-        for geom_id in geoms {
-            let geom = &model.geoms[geom_id];
-            let ([cx, cy, cz, hx, hy, hz], radius) = model.geom_bounds(geom_id);
+        for &geom_id in &cache.geoms_by_body[body] {
+            let ([cx, cy, cz, hx, hy, hz], radius, margin) = cache.geom_bounds[geom_id];
             let center_local = Vec3::new(cx, cy, cz);
             let half_local = Vec3::new(hx, hy, hz);
             let pose = geom_poses[geom_id];
@@ -244,14 +413,6 @@ pub(super) fn rigid_body_pairs(
             let aabb_axes: [[f64; 3]; 3] = std::array::from_fn(|column| {
                 [rotation[column], rotation[3 + column], rotation[6 + column]]
             });
-            // MuJoCo treats a zero override margin as the unset sentinel in
-            // `makeAAMM`, even when the override flag itself is enabled.
-            let margin = geom_candidate_margin(
-                model.contacts.overrides.enabled,
-                model.contacts.overrides.softness.margin,
-                geom.softness.margin,
-                geom.gap,
-            );
             let (translation, rotation_sweep) = geom_sweeps[geom_id];
             for axis in 0..3 {
                 let frame_axis = frame[axis];
@@ -273,18 +434,34 @@ pub(super) fn rigid_body_pairs(
         body_bounds.push((body, bounds));
     }
 
+    // MuJoCo's SAP comparator orders all minimum endpoints before all
+    // maximum endpoints at equal f32 coordinates. Ties otherwise keep body
+    // order, so packing (coordinate, is_max, index) into one integer key and
+    // sorting it gives the same order as a stable sort on the first two.
+    assert!(
+        body_bounds.len() < 1 << 31,
+        "too many bodies for the SAP sort key"
+    );
+    let total_order = |value: f32| {
+        let bits = value.to_bits();
+        if bits >> 31 == 1 {
+            !bits
+        } else {
+            bits | 1 << 31
+        }
+    };
     let mut endpoints = Vec::with_capacity(2 * body_bounds.len());
     for (index, (_, bounds)) in body_bounds.iter().enumerate() {
-        endpoints.push((bounds.min[0] as f32, false, index));
-        endpoints.push((bounds.max[0] as f32, true, index));
+        let index = index as u64;
+        endpoints.push(u64::from(total_order(bounds.min[0] as f32)) << 32 | index);
+        endpoints.push(u64::from(total_order(bounds.max[0] as f32)) << 32 | 1 << 31 | index);
     }
-    // MuJoCo's SAP comparator orders all minimum endpoints before all
-    // maximum endpoints at equal f32 coordinates.
-    endpoints.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    endpoints.sort_unstable();
 
-    let mut candidates = BTreeSet::new();
+    let mut candidates = Vec::new();
     let mut active = Vec::<usize>::new();
-    for (_, is_max, index) in endpoints {
+    for key in endpoints {
+        let (is_max, index) = (key >> 31 & 1 == 1, (key & 0x7fff_ffff) as usize);
         if is_max {
             active.retain(|&other| other != index);
             continue;
@@ -295,7 +472,7 @@ pub(super) fn rigid_body_pairs(
             let overlaps =
                 (1..3).all(|axis| a.min[axis] <= b.max[axis] && b.min[axis] <= a.max[axis]);
             if overlaps {
-                candidates.insert((body_a.min(body_b), body_a.max(body_b)));
+                candidates.push((body_a.min(body_b), body_a.max(body_b)));
             }
         }
         active.push(index);
@@ -432,14 +609,17 @@ fn geom_candidate_margin(
     }
 }
 
-fn covariance_frame(model: &Model, geom_poses: &[Pose], flex_positions: &[Vec3]) -> [[f64; 3]; 3] {
+fn covariance_frame(
+    dynamic_geoms: &[usize],
+    model: &Model,
+    geom_poses: &[Pose],
+    flex_positions: &[Vec3],
+) -> [[f64; 3]; 3] {
     let mut count = 0usize;
     let mut center = [0.; 3];
-    for (geom, pose) in model.geoms.iter().zip(geom_poses) {
-        if geom.body != 0 {
-            add3(&mut center, pose.translation.vector.into());
-            count += 1;
-        }
+    for &geom in dynamic_geoms {
+        add3(&mut center, geom_poses[geom].translation.vector.into());
+        count += 1;
     }
     for flex in &model.flexes {
         for_each_dynamic_flex_position(flex, flex_positions, |position| {
@@ -470,9 +650,9 @@ fn covariance_frame(model: &Model, geom_poses: &[Pose], flex_positions: &[Vec3])
         covariance[7] += delta[1] * delta[2];
         covariance[8] += delta[2] * delta[2];
     };
-    for (geom, pose) in model.geoms.iter().zip(geom_poses) {
-        if geom.body != 0 {
-            accumulate(pose.translation.vector.into());
+    for &geom in dynamic_geoms {
+        {
+            accumulate(geom_poses[geom].translation.vector.into());
         }
     }
     for flex in &model.flexes {

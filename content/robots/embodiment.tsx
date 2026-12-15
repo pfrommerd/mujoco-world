@@ -15,6 +15,7 @@
 //   <body name="robot_mount" pos={pos} quat={quat}>{robot.render()}</body>
 //   robot.declare();                            // task controls, observations, targets
 import {e, load, rename, task, tree, update, withChildren, dist} from "mjcf";
+import {standardGroups} from "./groups.ts";
 
 const ROBOSUITE = "@robocasa/assets/robosuite-assets/";
 
@@ -191,6 +192,8 @@ function prune(node: Node, names: string[], sections: string[], top = true): Nod
 /// This compiler keeps one name table per scope, so give assets, geoms and equality
 /// constraints kind-specific names and update every reference.
 function disambiguate(node: Node): Node {
+  // robosuite renders group 1 (visuals); its collision geoms are group 0.
+  node = standardGroups(node, [1]);
   // Collision classes: robot geoms collide with the world but not with the robot itself
   // (contype 2, conaffinity 1; world geoms keep MuJoCo's defaults of 1/1).
   const classes = new Map<string, Record<string, string>>();

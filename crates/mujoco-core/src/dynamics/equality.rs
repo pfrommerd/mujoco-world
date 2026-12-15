@@ -289,6 +289,7 @@ impl Data {
                     impedance,
                     0.,
                     &[],
+                    None,
                 );
                 unprojected[index] = (constraint.acceleration - bias * constraint.reference_scale)
                     * constraint.inverse_regularizer;

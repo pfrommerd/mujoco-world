@@ -3,6 +3,7 @@
 // configuration come from the exported kitchen's metadata.
 import {task, e, load, update, withChildren} from "mjcf";
 import Panda, {observeArm, targetHome} from "@robots/panda";
+import {standardGroups} from "@robots/groups.ts";
 import kitchen from "@frankakitchen/assets/franka-kitchen/kitchen.xml";
 
 export const parameters = {
@@ -92,10 +93,10 @@ export default function Kitchen({props: selected}: {props: KitchenProps}) {
   observeArm(0, PREFIX);
   task.observe("object", [...meta.joints.map(j => e.qpos(j)), ...meta.joints.map(j => e.qvel(j))]);
   task.camera("agentview");
-  task.groups([1]);
   task.controller("arm");
   const camera = look();
-  let scene = update(kitchen, "body", "kettle", {name: "kettle_body"});
+  // The kitchen renders groups 0 and 1; its collision geoms are group 4.
+  let scene = update(standardGroups(kitchen, [0, 1]), "body", "kettle", {name: "kettle_body"});
   scene = update(scene, "body", "microwave", {name: "microwave_body"});
   scene = update(scene, "mesh", "kettle", {name: "kettle_mesh"});
   scene = update(scene, "geom", "geom227", {mesh: "kettle_mesh"});

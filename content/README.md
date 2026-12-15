@@ -72,5 +72,30 @@ trajectories.
 For camera observations, call `task.observe(data, mode="image", renderer=callback)`
 or use `mode="both"` to include state. The callback follows the
 [`Rendering` protocol](../crates/mujoco-world/python/mujoco_world/__init__.py) and receives the
-model, data, camera name, image dimensions, and geometry groups. The same
-options are available on `step()`.
+model, data, camera name, and image dimensions. The same options are available on
+`step()`. Renderers show [geometry groups](#geometry-groups) 0–2.
+
+## Geometry groups
+
+Every environment follows one geometry group convention, defined in
+[`robots/groups.ts`](robots/groups.ts). Renderers follow MuJoCo's `mjvOption`
+defaults. They show groups 0–2 and hide groups 3–5. This applies to the web
+viewer, image observations, and `mujoco.viewer`. Visual geometry therefore
+appears by default and collision-only geometry stays hidden. The web viewer can
+toggle each group.
+
+| Group | Contents |
+| --- | --- |
+| 0 | Geoms that are both seen and collide (MuJoCo's default) |
+| 1 | Visual-only geoms (`contype` and `conaffinity` are 0) |
+| 3 | Collision-only geoms, drawn in a flat color when shown (`COLLISION`) |
+| 4 | Debug and marker geoms |
+| 5 | Sites |
+
+The shared Panda MJCF follows the convention directly. Imported models use
+their own conventions, such as robosuite's collision group 0 and Franka
+Kitchen's collision group 4. These pass through `standardGroups(doc, visible)`,
+which regroups each geom by whether the source model rendered it and whether it
+collides. Group-based inertia (`inertiagrouprange`) becomes explicit
+`mass="0"` attributes, so masses do not change.
+

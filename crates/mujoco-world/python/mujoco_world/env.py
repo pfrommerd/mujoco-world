@@ -90,15 +90,12 @@ class MujocoRenderer:
         self._renderers: dict[tuple[int, int, int], mujoco.Renderer] = {}
         self._option = mujoco.MjvOption()
 
-    def __call__(self, model, data, *, camera, width, height, groups):
+    def __call__(self, model, data, *, camera, width, height):
         key = (id(model), width, height)
         renderer = self._renderers.get(key)
         if renderer is None:
             renderer = self._renderers[key] = mujoco.Renderer(model, height, width)
-        option = self._option
-        if groups is not None:
-            option.geomgroup[:] = [i in groups for i in range(len(option.geomgroup))]
-        renderer.update_scene(data, camera=camera if camera is not None else -1, scene_option=option)
+        renderer.update_scene(data, camera=camera if camera is not None else -1, scene_option=self._option)
         return renderer.render()
 
     def close(self) -> None:
@@ -277,7 +274,7 @@ class TaskEnv(_Base):
             return None
         renderer = self.renderer or MujocoRenderer()
         width, height = self.task.image_size
-        return renderer(self.model, self.data, camera=self.task.camera, width=width, height=height, groups=self.task.groups)
+        return renderer(self.model, self.data, camera=self.task.camera, width=width, height=height)
 
     def close(self):
         if isinstance(self.renderer, MujocoRenderer):

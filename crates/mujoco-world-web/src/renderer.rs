@@ -12,6 +12,13 @@ use wgpu::{self as gpu, util::DeviceExt};
 mod shadow;
 mod texturing;
 
+/// Whether each of MuJoCo's six geometry groups (`mjNGROUP`) is drawn. It applies to
+/// geoms, sites, tendons, flexes and skins.
+pub type Groups = [bool; 6];
+/// MuJoCo's `mjvOption` default: groups 0-2 shown, 3-5 hidden. Content keeps visual
+/// geoms in groups 0 and 1, collision-only geoms in group 3 and sites in group 5.
+pub const DEFAULT_GROUPS: Groups = [true, true, true, false, false, false];
+
 type V3 = Vector3<f64>;
 type M4 = Matrix4<f64>;
 
@@ -463,7 +470,7 @@ impl Renderer {
         model: &Model,
         data: &Data,
         view: View,
-        groups: Option<&[u32]>,
+        groups: &Groups,
         scale: f64,
     ) -> Result<(), String> {
         if let Some(error) = self.lost.lock().unwrap().as_ref() {
@@ -560,7 +567,8 @@ impl Renderer {
         }
         self.queue
             .write_buffer(&self.camera, 0, bytes_of(&uniforms));
-        let visible = |group| groups.is_none_or(|groups| groups.contains(&group));
+        // MuJoCo clamps groups past the last to it.
+        let visible = |group: u32| groups[(group as usize).min(groups.len() - 1)];
         self.instances
             .truncate(model.geoms().len() + model.sites().len());
         for (index, (geom, pose)) in model.geoms().iter().zip(data.geom_poses()).enumerate() {

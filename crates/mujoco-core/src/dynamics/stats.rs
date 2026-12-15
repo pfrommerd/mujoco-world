@@ -1,5 +1,5 @@
 //! Bounded per-island convergence records shared by the primal and dual solvers.
-use super::{Constraint, ConstraintKind, Data, Solver, elliptic, island_index, islands::Island};
+use super::{Constraint, ConstraintKind, Data, Solver, elliptic, islands::Island};
 use crate::{ConstraintState, SolverIteration, SolverStats};
 use ConstraintState::*;
 
@@ -64,11 +64,16 @@ impl Data {
                     stat.updates += dim;
                 }
             }
-            for (k, &id) in island.rows[i..i + dim].iter().enumerate() {
-                for &dof in &self.constraint_columns[id] {
-                    if let Some(j) = island_index(&island.dofs, &self.island_indices, dof) {
-                        gradient[j] += derivatives[k] * self.rows[id * self.qvel.len() + dof];
-                    }
+            for k in 0..dim {
+                // The island Jacobian holds this row's in-island columns in
+                // `constraint_columns` order.
+                let jacobian = &self.island_jacobian;
+                for (&j, &value) in jacobian
+                    .row_columns(i + k)
+                    .iter()
+                    .zip(jacobian.row_values(i + k))
+                {
+                    gradient[j] += derivatives[k] * value;
                 }
             }
             i += dim;

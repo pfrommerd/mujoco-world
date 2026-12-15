@@ -2,6 +2,7 @@
 // with the shared Panda, robosuite-style observations, placements and contacts.
 import {task, e, load, update} from "mjcf";
 import Panda, {FINGERS, HOME, observeArm, targetHome} from "@robots/panda";
+import {standardGroups} from "@robots/groups.ts";
 
 export type MjcfElement = {
   tag: string;
@@ -104,7 +105,8 @@ export function address(tree: MjcfElement, joint: string, velocity = false) {
 /// initial coordinates are restored by joint name. `home()` adds planning targets putting the
 /// arms home with the initial finger opening.
 export function robosuite(name: string) {
-  const archive: MjcfElement = load(`@robomimic/assets/robomimic/${name}.xml`);
+  // robosuite renders group 1 only.
+  const archive: MjcfElement = standardGroups(load(`@robomimic/assets/robomimic/${name}.xml`), [1]);
   const initial: {qpos: number[]; qvel: number[]} = load(`@robomimic/assets/robomimic/${name}.json`);
   const world = archive.children.find(c => c.tag === "worldbody");
   if (!world) throw new Error(`No worldbody in ${name}`);
@@ -145,7 +147,6 @@ export function robosuite(name: string) {
     .map(c => c.tag === "option" ? update(c, "option", undefined, PHYSICS) : c.tag !== "asset" ? c :
       <asset>{c.children.filter(a => !robot.test(a.attributes.name || ""))}</asset>);
   task.camera("agentview");
-  task.groups([1]);
   task.image(84, 84);
   task.controller("arm");
   const scene = (

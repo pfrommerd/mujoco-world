@@ -90,7 +90,8 @@ impl Data {
         if vector.is_empty() {
             return vec![0.; self.nefc()];
         }
-        self.rows
+        self.jacobian
+            .dense()
             .chunks_exact(vector.len())
             .map(|row| super::dot(row, vector))
             .collect()
@@ -102,9 +103,26 @@ impl Data {
         if result.is_empty() {
             return;
         }
-        for (row, &scale) in self.rows.chunks_exact(result.len()).zip(&self.dual_force) {
-            if scale != 0. {
-                for (force, coefficient) in result.iter_mut().zip(row) {
+        // Each entry starts at +0 and so never becomes -0; adding a finite
+        // scale times an unstored zero cannot change it.
+        for (row, &scale) in self
+            .dual_force
+            .iter()
+            .enumerate()
+            .take(self.jacobian.rows())
+        {
+            if scale == 0. {
+                continue;
+            }
+            if scale.is_finite() {
+                self.jacobian.for_each_stored(row, |column, coefficient| {
+                    result[column] += scale * coefficient;
+                });
+            } else {
+                for (force, coefficient) in result
+                    .iter_mut()
+                    .zip(self.jacobian.rows_slice(row, 1).iter())
+                {
                     *force += scale * coefficient;
                 }
             }
@@ -114,7 +132,7 @@ impl Data {
     pub(crate) fn mul_jac_t_vec(&self, vector: &[f64]) -> Vec<f64> {
         let mut result = vec![0.; self.qvel.len()];
         if !result.is_empty() {
-            for (row, scale) in self.rows.chunks_exact(result.len()).zip(vector) {
+            for (row, scale) in self.jacobian.dense().chunks_exact(result.len()).zip(vector) {
                 for (slot, coefficient) in result.iter_mut().zip(row) {
                     *slot += scale * coefficient;
                 }

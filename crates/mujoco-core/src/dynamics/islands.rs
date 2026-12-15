@@ -50,6 +50,24 @@ impl Data {
         self.connected_constraint_islands(model)
     }
 
+    /// `constraint_islands` for the row solver, which has just indexed each
+    /// row's columns. Scanning those instead of the dense rows gives the
+    /// same islands without an nefc x nv pass.
+    pub(super) fn solver_constraint_islands(&self, model: &Model) -> Vec<Island> {
+        if !model.islands_enabled || model.ipc {
+            return self.constraint_islands(model);
+        }
+        let flex_terms = model.flexes.iter().any(|flex| flex.has_metric_terms());
+        if self.constraints.is_empty()
+            && !(model.sleep && model.integrator == Integrator::Discrete && flex_terms)
+        {
+            return Vec::new();
+        }
+        let columns = (self.constraint_columns.len() == self.constraints.len())
+            .then_some(self.constraint_columns.as_slice());
+        self.build_islands(model, flex_terms, columns)
+    }
+
     pub(super) fn connected_constraint_islands(&self, model: &Model) -> Vec<Island> {
         let flex_terms = model.flexes.iter().any(|flex| flex.has_metric_terms());
         if self.constraints.is_empty()
@@ -57,7 +75,7 @@ impl Data {
         {
             return Vec::new();
         }
-        self.build_islands(model, flex_terms)
+        self.build_islands(model, flex_terms, None)
     }
 
     pub(super) fn sleep_islands(&self, model: &Model) -> Vec<Island> {
@@ -67,7 +85,14 @@ impl Data {
         self.connected_constraint_islands(model)
     }
 
-    fn build_islands(&self, model: &Model, flex_terms: bool) -> Vec<Island> {
+    /// `columns`, when given, must list a superset of each row's nonzero
+    /// columns in ascending order.
+    fn build_islands(
+        &self,
+        model: &Model,
+        flex_terms: bool,
+        columns: Option<&[Vec<usize>]>,
+    ) -> Vec<Island> {
         let n = self.dof_roots.len();
         let count = self.constraints.len();
         let mut parents = (0..n).collect::<Vec<_>>();
@@ -129,21 +154,46 @@ impl Data {
             }
         }
         let mut row_tree = Vec::with_capacity(count);
-        for (row, constraint) in self.rows.chunks_exact(n).zip(&self.constraints) {
+        let rows = self.jacobian.rows();
+        for (index, constraint) in self.constraints.iter().enumerate().take(rows) {
             let [start, end] = constraint.structural_trees;
-            let mut trees = self.constraint_trees[start..end].iter().copied().chain(
-                row.iter()
-                    .zip(&self.dof_roots)
-                    .filter_map(|(&entry, &root)| (entry != 0.).then_some(root)),
-            );
-            // Rows without a Jacobian are filtered when the constraints are assembled.
-            let first = trees.next().expect("Constraint has no dynamic tree");
-            for tree in trees {
+            let structural = &self.constraint_trees[start..end];
+            let mut first = structural.first().copied();
+            let mut join = |first: usize, tree: usize| {
                 let a = find(&mut parents, first);
                 let b = find(&mut parents, tree);
                 parents[a.max(b)] = a.min(b);
+            };
+            for &tree in structural.iter().skip(1) {
+                join(first.unwrap(), tree);
             }
-            row_tree.push(first);
+            // A tree's DOFs are contiguous, so consecutive nonzero entries
+            // usually share a root. Repeating a union is a no-op, and the
+            // component root is always its smallest tree, so skipping
+            // repeats leaves the islands unchanged.
+            let mut previous = None;
+            let mut visit = |dof: usize, value: f64| {
+                let root = self.dof_roots[dof];
+                if value == 0. || previous == Some(root) {
+                    return;
+                }
+                previous = Some(root);
+                match first {
+                    None => first = Some(root),
+                    Some(first) => join(first, root),
+                }
+            };
+            // Every nonzero lies in the row's column list and among the
+            // stored entries, so either ascending walk visits the same ones.
+            match columns {
+                Some(columns) if !self.jacobian.is_sparse() => {
+                    let row = self.jacobian.row(index);
+                    columns[index].iter().for_each(|&dof| visit(dof, row[dof]));
+                }
+                _ => self.jacobian.for_each_stored(index, visit),
+            }
+            // Rows without a Jacobian are filtered when the constraints are assembled.
+            row_tree.push(first.expect("Constraint has no dynamic tree"));
         }
         // Passive contacts and elastic flexes can couple trees without any constraint rows.
         if flex_terms {

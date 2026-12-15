@@ -20,7 +20,7 @@ impl Data {
         if model.warmstart_enabled {
             read_primal_forces(
                 &self.constraints,
-                &self.rows,
+                self.jacobian.dense(),
                 &self.warmstart,
                 &mut self.dual_force,
             );
@@ -156,7 +156,7 @@ impl Data {
         self.dual_force.resize(self.constraints.len(), 0.);
         read_primal_forces_sparse(
             &self.constraints,
-            &self.rows,
+            &self.jacobian,
             &self.constraint_columns,
             &self.acceleration,
             &mut self.dual_force,
@@ -164,7 +164,8 @@ impl Data {
     }
 
     fn dual_rhs(&self, smooth: &[f64]) -> Vec<f64> {
-        self.rows
+        self.jacobian
+            .dense()
             .chunks_exact(smooth.len())
             .zip(&self.constraints)
             .enumerate()
@@ -183,7 +184,7 @@ impl Data {
         let count = self.constraints.len();
         // Whiten Jacobian rows against the factored mass. Their Gram matrix
         // is the Delassus operator J M^-1 Jᵀ.
-        let mut whitened = self.rows.clone();
+        let mut whitened = self.jacobian.dense().to_vec();
         for row in whitened.chunks_exact_mut(n) {
             self.inertia_factor.forward(&self.factor, row);
         }
@@ -216,7 +217,7 @@ impl Data {
         // that NoSlip's ill-conditioned contact QCQPs can amplify.
         let (row_adr, row_columns, qld, inverse_diagonal) = super::reference_ldlt(metric, model);
         let factor = qld.iter().copied().chain(inverse_diagonal).collect();
-        let mut whitened = self.rows.clone();
+        let mut whitened = self.jacobian.dense().to_vec();
         for row in whitened.chunks_exact_mut(nv) {
             for i in (0..nv).rev() {
                 let value = row[i];
@@ -260,7 +261,7 @@ impl Data {
     fn map_dual_force(&mut self) {
         let n = self.qvel.len();
         self.candidate.fill(0.);
-        for (row, &force) in self.rows.chunks_exact(n).zip(&self.dual_force) {
+        for (row, &force) in self.jacobian.dense().chunks_exact(n).zip(&self.dual_force) {
             for (joint_force, &entry) in self.candidate.iter_mut().zip(row) {
                 *joint_force += entry * force;
             }
@@ -299,34 +300,29 @@ pub(super) fn read_primal_forces(
 
 fn read_primal_forces_sparse(
     constraints: &[Constraint],
-    jacobian: &[f64],
+    jacobian: &super::constraint_jacobian::ConstraintJacobian,
     columns: &[Vec<usize>],
     acceleration: &[f64],
     force: &mut [f64],
 ) {
-    let n = acceleration.len();
     for block in blocks(constraints) {
         if block.len() == 1 {
             let constraint = constraints[block.start];
-            let row = &jacobian[block.start * n..(block.start + 1) * n];
             let product = columns.get(block.start).map_or_else(
-                || super::mujoco_dot(row, acceleration),
-                |columns| super::mujoco_sparse_dot(columns.iter().copied(), row, acceleration),
+                || super::mujoco_dot(&jacobian.rows_slice(block.start, 1), acceleration),
+                |columns| jacobian.sparse_dot(block.start, columns, acceleration),
             );
             let residual = product - constraint.acceleration;
             force[block.start] = -constraint.derivatives(residual).0;
         } else {
             let residuals = constraints[block.clone()]
                 .iter()
-                .zip(jacobian[block.start * n..block.end * n].chunks_exact(n))
                 .enumerate()
-                .map(|(offset, (&constraint, row))| {
+                .map(|(offset, &constraint)| {
                     let index = block.start + offset;
                     let product = columns.get(index).map_or_else(
-                        || super::mujoco_dot(row, acceleration),
-                        |columns| {
-                            super::mujoco_sparse_dot(columns.iter().copied(), row, acceleration)
-                        },
+                        || super::mujoco_dot(&jacobian.rows_slice(index, 1), acceleration),
+                        |columns| jacobian.sparse_dot(index, columns, acceleration),
                     );
                     product - constraint.acceleration
                 })

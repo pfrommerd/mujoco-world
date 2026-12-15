@@ -1,6 +1,7 @@
 // Non-articulated furniture: tables, sofas, armchairs, benches. Where a converted
 // SimReady asset of the right class and size exists, it replaces the procedural body
 // (see objects/simready.ts); the affordance regions stay the same.
+import {COLLISION} from "@robots/groups.ts";
 import {Fixture} from "../lib/fixture.ts";
 import {Ctx} from "./common.tsx";
 import {simreadyFor, simreadyBody} from "../objects/simready.ts";
@@ -23,10 +24,10 @@ function skin(fx: Fixture, ctx: Ctx, cls: string[], height: number): boolean {
   fx.size[2] = Math.round(extent[2] * scale * 1000) / 1000;
   fx.params.simready = asset.name;
   // The convex decomposition of a mesh top can leave gaps (a coaster near the edge falls
-  // through): an invisible slab makes the surface the regions promise. Regions are then
+  // through): a collision-only slab makes the surface the regions promise. Regions are then
   // kept on it (clampTop).
   const hx = Math.min(fx.w, extent[0] * scale) / 2 - 0.02, hy = Math.min(fx.d, extent[1] * scale) / 2 - 0.02;
-  const hidden = {rgba: [0.5, 0.5, 0.5, 0], group: 3};
+  const hidden = COLLISION;
   fx.root.box([0, 0, fx.h - 0.012], [hx, hy, 0.012], hidden);
   const leg = Math.min(0.03, hx / 4, hy / 4);
   for (const sx of [-1, 1]) for (const sy of [-1, 1]) {

@@ -637,10 +637,6 @@ impl Task {
         self.camera.as_ref().map(|(name, id)| (name.as_str(), *id))
     }
 
-    pub fn groups(&self) -> Option<&[u32]> {
-        self.spec.groups.as_deref()
-    }
-
     /// Image observation width and height.
     pub fn image(&self) -> [u32; 2] {
         self.spec.image.unwrap_or([128, 128])

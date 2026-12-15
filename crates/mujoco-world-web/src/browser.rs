@@ -5,7 +5,7 @@ use web_sys::HtmlCanvasElement;
 
 use crate::{
     World,
-    renderer::{self, Orbit, Renderer, View},
+    renderer::{self, DEFAULT_GROUPS, Groups, Orbit, Renderer, View},
     task::Output,
 };
 
@@ -18,6 +18,8 @@ pub struct Viewer {
     observation: Option<Renderer>,
     orbit: Orbit,
     camera: Option<usize>,
+    /// Geometry groups drawn in the main view (image observations use the defaults).
+    groups: Groups,
     controls: Vec<(String, usize)>,
     output: Option<Output>,
     drag_plane: Option<(V3, V3)>,
@@ -68,6 +70,7 @@ impl Viewer {
             observation: None,
             orbit,
             camera,
+            groups: DEFAULT_GROUPS,
             controls,
             output,
             drag_plane: None,
@@ -196,6 +199,20 @@ impl Viewer {
         Ok(())
     }
 
+    /// Whether each of the six geometry groups is drawn in the main view.
+    pub fn groups(&self) -> Vec<u8> {
+        self.groups.map(u8::from).to_vec()
+    }
+
+    pub fn set_group(&mut self, group: usize, visible: bool) -> Result<(), JsValue> {
+        let slot = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| js_error(format!("geometry group {group} is not in 0-5")))?;
+        *slot = visible;
+        Ok(())
+    }
+
     pub fn select_camera(&mut self, camera: i32) -> Result<(), JsValue> {
         self.end_drag();
         self.camera = if camera == -1 {
@@ -302,7 +319,7 @@ impl Viewer {
         let view = self.view();
         let world = &self.world;
         self.renderer
-            .render(&world.model, &world.data, view, None, self.orbit.scale)
+            .render(&world.model, &world.data, view, &self.groups, self.orbit.scale)
             .map_err(js_error)?;
         if let (Some(renderer), Some((task, _))) = (&mut self.observation, &world.task) {
             let camera = task.camera().map(|(_, id)| id);
@@ -318,7 +335,7 @@ impl Viewer {
                     &world.model,
                     &world.data,
                     view,
-                    task.groups(),
+                    &DEFAULT_GROUPS,
                     self.orbit.scale,
                 )
                 .map_err(js_error)?;

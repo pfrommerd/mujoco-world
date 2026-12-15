@@ -10,6 +10,7 @@ import {eulerMatrix, matmul, matQuat, add} from "./lib/math.js";
 import {FixtureType as T, extSites, getFixture, isA, pointInFixture, robotBasePlacement} from "./lib/placement.js";
 import PandaOmron, {observeRobot, PREFIX, KITCHEN_HOME} from "./robot.tsx";
 import {targetHome} from "@robots/panda";
+import {standardGroups} from "@robots/groups.ts";
 
 export const parameters = {
   task: {type: "string", default: "OpenDrawer"},
@@ -138,8 +139,9 @@ export default function RoboCasa({props: {task: name, layout, style}}: {props: R
     obj.get_obj().set("pos", a2s(pos));
     obj.get_obj().set("quat", a2s(quat));
   }
-  const document = toMJCF(kitchenDocument([...Object.values(kitchen.fixtures), ...Object.values(kitchen.objects)],
-                                          {name: `robocasa_${name}_${layout}_${style}`}));
+  // robosuite conventions: visual geoms in group 1, collision geoms in group 0.
+  const document = standardGroups(toMJCF(kitchenDocument([...Object.values(kitchen.fixtures), ...Object.values(kitchen.objects)],
+                                                         {name: `robocasa_${name}_${layout}_${style}`})), [1]);
 
   // The drawer: closed for opening, 27-30% open for closing; success at 95% / 5%.
   const drawer = kitchen.drawer;
@@ -165,7 +167,6 @@ export default function RoboCasa({props: {task: name, layout, style}}: {props: R
   task.settle(250);  // Physics steps used by RoboCasa's reset.
   task.horizon(12500);  // Physics steps in the original 25-second episode.
   task.camera(`${PREFIX}agentview_center`);
-  task.groups([1]);  // visual geoms (collision geoms are group 0)
   task.image(128, 128);
   task.controller("arm");
 

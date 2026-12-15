@@ -2,6 +2,7 @@
 // tools/index_assets.py the catalog module). Meshes are normalised to metres, z up,
 // with the origin at the bottom centre. Collision is a set of convex parts.
 import {exists} from "mjcf";
+import {COLLISION} from "@robots/groups.ts";
 import CATALOG from "../data/simready.ts";
 import {Part} from "../lib/part.tsx";
 import {Rand} from "../lib/rand.ts";
@@ -70,7 +71,7 @@ export function simreadyBody(part: Part, asset: SimReadyAsset, size?: number[], 
   const volume = asset.extent.reduce((p, e) => p * e * s, 1);
   const density = isStatic ? undefined : r4(Math.min(2000, Math.max(50, (asset.mass * s ** 3) / Math.max(volume * 0.4, 1e-5))));
   if (collide) asset.collision.forEach((file, i) => {
-    part.mesh(assets.mesh(`sr_col_${key}_${i}`, file, scale), {rgba: [0.5, 0.5, 0.5, 0], group: 3, density, quat});
+    part.mesh(assets.mesh(`sr_col_${key}_${i}`, file, scale), {...COLLISION, density, quat});
   });
   return s;
 }

@@ -152,13 +152,6 @@ impl PythonTask {
         keywords.set_item("camera", self.task.camera().map(|(name, _)| name))?;
         keywords.set_item("width", width)?;
         keywords.set_item("height", height)?;
-        keywords.set_item(
-            "groups",
-            self.task
-                .groups()
-                .map(|groups| PyTuple::new(py, groups))
-                .transpose()?,
-        )?;
         let image = renderer
             .expect("checked renderer")
             .call((self.model.bind(py), data), Some(&keywords))?;
@@ -254,14 +247,6 @@ impl PythonTask {
     #[getter]
     fn camera(&self) -> Option<String> {
         self.task.camera().map(|(name, _)| name.to_owned())
-    }
-
-    #[getter]
-    fn groups<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.task
-            .groups()
-            .map(|groups| PyTuple::new(py, groups))
-            .transpose()
     }
 
     #[getter]

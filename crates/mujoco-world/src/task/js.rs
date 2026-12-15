@@ -431,15 +431,6 @@ fn task_object(context: &mut Context) -> JsObject {
         )
         .function(
             NativeFunction::from_copy_closure(|_, args, context| {
-                let groups = parse(&arg(args, 0), "task.groups", context)?;
-                update(context, |spec| spec.groups = Some(groups));
-                Ok(JsValue::undefined())
-            }),
-            js_string!("groups"),
-            1,
-        )
-        .function(
-            NativeFunction::from_copy_closure(|_, args, context| {
                 let image = [0, 1].map(|i| count(&arg(args, i), "task.image size"));
                 let [width, height] = image;
                 let size = [width?, height?].map(|side| u32::try_from(side).unwrap_or(u32::MAX));

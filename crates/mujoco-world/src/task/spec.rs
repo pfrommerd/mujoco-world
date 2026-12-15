@@ -44,8 +44,6 @@ pub struct Spec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<u32>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instructions: Vec<String>,

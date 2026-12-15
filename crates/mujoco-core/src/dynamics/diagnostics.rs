@@ -145,7 +145,7 @@ impl Data {
         self.dual_force.resize(self.constraints.len(), 0.);
         read_primal_forces(
             &self.constraints,
-            &self.rows,
+            self.jacobian.dense(),
             &self.qacc,
             &mut self.dual_force,
         );
@@ -274,11 +274,16 @@ impl Data {
         let mut constraints = vec![0.; self.constraints.len()];
         read_primal_forces(
             &self.constraints,
-            &self.rows,
+            self.jacobian.dense(),
             &acceleration,
             &mut constraints,
         );
-        for (row, scalar) in self.rows.chunks_exact(force.len().max(1)).zip(&constraints) {
+        for (row, scalar) in self
+            .jacobian
+            .dense()
+            .chunks_exact(force.len().max(1))
+            .zip(&constraints)
+        {
             for (force, coefficient) in force.iter_mut().zip(row) {
                 *force -= coefficient * scalar;
             }
@@ -324,7 +329,7 @@ impl Data {
         let mut inverse_rows = vec![0.; self.constraints.len()];
         read_primal_forces(
             &self.constraints,
-            &self.rows,
+            self.jacobian.dense(),
             &inverse_acceleration,
             &mut inverse_rows,
         );
@@ -339,7 +344,8 @@ impl Data {
         debug_assert_eq!(self.dual_force.len(), inverse_rows.len());
         let mut constraint_error = vec![0.; n];
         for ((row, &forward), inverse) in self
-            .rows
+            .jacobian
+            .dense()
             .chunks_exact(n)
             .zip(&self.dual_force)
             .zip(inverse_rows)

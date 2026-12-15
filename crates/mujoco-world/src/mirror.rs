@@ -326,7 +326,6 @@ declare module "mjcf" {
         horizon(steps: number): void;
         controller(name: string): void;
         camera(name: string): void;
-        groups(groups: readonly number[]): void;
         image(width: number, height: number): void;
         /** Natural-language instructions (paraphrases) for the task. */
         instruction(...texts: (string | readonly string[])[]): void;

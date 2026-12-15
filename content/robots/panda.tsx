@@ -1,4 +1,6 @@
-// Franka Panda with absolute-pose OSC and a parallel gripper.
+// Franka Panda with absolute-pose OSC and a parallel gripper. Geoms follow the
+// repository's group convention (`./groups.ts`): visuals in group 1, collision geoms in
+// group 3 (hidden by default), sites in group 5.
 import {dist, e, inline, remove, rename, task, update, withChildren} from "mjcf";
 import panda from "./panda.xml";
 
@@ -17,12 +19,11 @@ type PandaProps = {
   pos?: number[];
   quat?: number[];
   keyboard?: boolean;
-  hideCollision?: boolean;
 };
 
 export default inline(function Panda({props}: {props: PandaProps}) {
   const {prefix = "robot_", mount = true, fingerCollision = false,
-    home, noise = 0.02, gripper, pos, quat, keyboard = false, hideCollision = false} = props;
+    home, noise = 0.02, gripper, pos, quat, keyboard = false} = props;
   let robot = mount ? panda : remove(panda, "body", "mount_base");
   if (pos || quat) {
     robot = update(robot, "body", "base", {...(pos && {pos}), ...(quat && {quat})});
@@ -31,15 +32,6 @@ export default inline(function Panda({props}: {props: PandaProps}) {
     for (const i of [1, 2]) {
       robot = update(robot, "geom", `gripper_right_finger${i}_collision`, {contype: 1});
     }
-  }
-  if (hideCollision) {
-    const names = [
-      ...Array.from({length: 8}, (_, i) => `link${i}_collision`),
-      "gripper_right_hand_collision",
-      ...[1, 2].flatMap(i => [`gripper_right_finger${i}_collision`, `gripper_right_finger${i}_pad_collision`]),
-      ...(mount ? ["mount_controller_box_col", "mount_pedestal_feet_col", "mount_pedestal_col"] : []),
-    ];
-    for (const name of names) robot = update(robot, "geom", name, {rgba: [0, 0, 0, 0]});
   }
   robot = rename(robot, prefix);
 

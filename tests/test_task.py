@@ -28,7 +28,6 @@ export default function World(self) {
   task.reward(e.qpos("slide"));
   task.success(e.gt(e.qpos("slide"), 0));
   task.camera("process_view");
-  task.groups([1]);
   task.image(32, 24);
   return <mujoco>
     <custom><text name="note" data="preserved"/></custom>
@@ -59,10 +58,9 @@ export default function World(self) {
         task.step(first, [])
     assert first.time == 0
 
-    def renderer(model, data, *, camera, width, height, groups):
+    def renderer(model, data, *, camera, width, height):
         assert model is world.model and data is first
         assert camera == "process_view"
-        assert groups == (1,)
         return np.zeros((height, width, 3), dtype=np.uint8)
 
     observation, reward, terminated, truncated, info = task.step(

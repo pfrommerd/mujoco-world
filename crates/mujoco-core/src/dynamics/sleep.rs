@@ -509,7 +509,7 @@ impl Data {
         // The first forward evaluation regenerates rows using the initial sleep states.
         self.contacts.clear();
         self.constraints.clear();
-        self.rows.clear();
+        self.jacobian.clear();
         self.constraint_islands_prepared = false;
     }
 

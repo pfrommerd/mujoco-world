@@ -503,6 +503,10 @@ impl Data {
 
     pub(super) fn add_tendon_inertia(&mut self) {
         for tendon in &self.tendons {
+            if tendon.effective_armature != 0. {
+                // Tendon inertia couples DOFs outside the tree pattern.
+                self.mass_pattern_exact = false;
+            }
             tendon.add_matrix(&mut self.mass, tendon.effective_armature);
         }
     }
@@ -708,7 +712,7 @@ impl Data {
             return 0.;
         };
         let n = self.qvel.len();
-        let jacobian = &self.rows[row * n..(row + 1) * n];
+        let jacobian = &self.jacobian.dense()[row * n..(row + 1) * n];
         match kind {
             JointLimitPosition | TendonLimitPosition => distance,
             JointLimitVelocity | TendonLimitVelocity => self.constraints[row].velocity,

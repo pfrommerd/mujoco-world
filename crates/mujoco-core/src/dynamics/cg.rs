@@ -464,7 +464,7 @@ impl Data {
                         .rows
                         .iter()
                         .map(|&row| {
-                            let jacobian = self.rows[row * self.qvel.len() + dof];
+                            let jacobian = self.jacobian.dense()[row * self.qvel.len() + dof];
                             self.constraints[row].inverse_regularizer * jacobian * jacobian
                         })
                         .sum::<f64>();
@@ -1001,7 +1001,7 @@ impl Data {
                 for &row_id in &island.rows {
                     let constraint = self.constraints[row_id];
                     if constraint.inverse_regularizer != 0. {
-                        let jacobian = self.rows[row_id * nv + dof];
+                        let jacobian = self.jacobian.dense()[row_id * nv + dof];
                         folded += constraint.inverse_regularizer * jacobian * jacobian;
                     }
                 }

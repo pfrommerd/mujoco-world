@@ -19,6 +19,7 @@ use crate::{
 
 mod broadphase;
 mod cg;
+mod constraint_jacobian;
 mod constraints;
 mod custom_contact;
 mod diagnostics;
@@ -328,6 +329,39 @@ struct RungeKutta {
     plastic_tendons: Vec<plasticity::SpatialTendon>,
 }
 
+/// Body-relative geom and site poses, as (body, local pose).
+struct FrameLocals {
+    geoms: Vec<(usize, Pose)>,
+    sites: Vec<(usize, Pose)>,
+}
+
+impl FrameLocals {
+    fn new(model: &Model) -> Self {
+        let geoms = model
+            .geoms
+            .iter()
+            .map(|geom| {
+                let local = geom
+                    .same_frame
+                    .local_pose(geom.pose, model.bodies[geom.body].inertial_pose());
+                (geom.body, local)
+            })
+            .collect();
+        let sites = model
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(id, site)| {
+                let same_frame = model.site_frames.get(id).copied().unwrap_or_default();
+                let local =
+                    same_frame.local_pose(site.pose, model.bodies[site.body].inertial_pose());
+                (site.body, local)
+            })
+            .collect();
+        Self { geoms, sites }
+    }
+}
+
 #[derive(Clone)]
 pub struct Data {
     mass_factor_ready: bool,
@@ -340,6 +374,12 @@ pub struct Data {
     position_qpos: Vec<f64>,
     position_mocap_pos: Vec<f64>,
     position_mocap_quat: Vec<f64>,
+    /// Velocities used by the frame pass at the end of the last step.
+    frames_qvel: Vec<f64>,
+    /// Whether the frames from the end of the last step are still unused.
+    frames_after_step: bool,
+    frames_motion: Vec<Motion>,
+    frames_tendon_speeds: Vec<f64>,
     pub time: f64,
     pub qpos: Vec<f64>,
     pub qvel: Vec<f64>,
@@ -417,6 +457,10 @@ pub struct Data {
     flex_grid_rotation_cache: Vec<Option<Vec<[f64; 4]>>>,
     pub(crate) plugin_state: Vec<Vec<f64>>,
     pub(crate) mass: DMatrix<f64>,
+    /// Per row, the ascending columns the composite inertia pass writes.
+    mass_pattern: Vec<Vec<usize>>,
+    /// Whether every entry of `mass` outside `mass_pattern` is zero.
+    mass_pattern_exact: bool,
     // Fixed qpos0 inertia including armature for MuJoCo's simple DOFs.
     simple_m0: Vec<Option<f64>>,
     pub(crate) bias: Vec<f64>,
@@ -510,10 +554,16 @@ pub struct Data {
     gradient: Vec<f64>,
     factor: DMatrix<f64>,
     inertia_factor: inertia_factor::InertiaFactor,
+    /// Spare Newton factors, reused across islands to avoid reallocating.
+    newton_factor_pool: Vec<inertia_factor::InertiaFactor>,
     mass_columns: Vec<Vec<usize>>,
     primal_physical_mass_columns: Vec<Vec<usize>>,
     primal_effective_delta_columns: Vec<Vec<usize>>,
     constraint_columns: Vec<Vec<usize>>,
+    /// The current island's Jacobian (sparse Jacobian mode only).
+    island_jacobian: IslandJacobian,
+    jtj_super_suffix: Vec<usize>,
+    jtj_buffer: Vec<[f64; 4]>,
     prepared_cone_updates: Vec<(Vec<usize>, Vec<f64>)>,
     prepared_cone_blocks: Vec<(Vec<usize>, usize, Vec<f64>)>,
     prepared_hessian_diagonal: Vec<f64>,
@@ -523,16 +573,30 @@ pub struct Data {
     contact_loads: Vec<sensors::ContactLoad>,
     wrench_rows: sensors::WrenchRows,
     explicit_geoms: BTreeSet<(usize, usize)>,
-    rows: Vec<f64>,
+    collision_cache: Option<std::sync::Arc<broadphase::CollisionCache>>,
+    /// Geom and site poses relative to their bodies, which depend only on the model.
+    frame_locals: Option<std::sync::Arc<FrameLocals>>,
+    /// Constraint Jacobian, dense or sparse as `uses_dense_jacobian` selects.
+    jacobian: constraint_jacobian::ConstraintJacobian,
     constraints: Vec<Constraint>,
     constraint_structural_columns: Vec<Vec<usize>>,
     pending_contact_columns: Vec<usize>,
+    /// Columns of `joint_row` whose bits are nonzero, for unstructured rows.
+    joint_row_support: Vec<usize>,
+    /// The contact rows being added are `+0.` outside `pending_contact_columns`.
+    contact_rows_structural: bool,
     constraint_trees: Vec<usize>,
     constraint_islands_prepared: bool,
     line_rows: Vec<(Constraint, f64, f64)>,
     primal_momentum: Vec<f64>,
     primal_jaref: Vec<f64>,
     primal_cache_valid: bool,
+    /// Per-row constraint slopes for the island in `prepare_primal`. All zero between calls.
+    primal_row_gradient: Vec<f64>,
+    /// DOFs of simple bodies, refreshed once per constraint solve.
+    primal_simple_dofs: Vec<bool>,
+    /// J^T times the row slopes, indexed by DOF. All zero between calls.
+    primal_constraint_gradient: Vec<f64>,
     pub(crate) dual_force: Vec<f64>,
     pub(crate) generalized_constraint_force: Vec<f64>,
     joint_row: Vec<f64>,
@@ -576,67 +640,144 @@ fn factor_cone_hessian(hessian: &elliptic::ConeMatrix, dimension: usize) -> elli
     lower
 }
 
+/// One island's constraint Jacobian in compressed sparse form, built once per
+/// island solve. Columns are local island indices, kept in the ascending
+/// global-DOF order of `constraint_columns`; structural zeros are retained.
+#[derive(Clone, Default)]
+struct IslandJacobian {
+    /// Island row `k` has entries `row_start[k]..row_start[k + 1]`.
+    row_start: Vec<usize>,
+    columns: Vec<usize>,
+    values: Vec<f64>,
+    /// Local column `c` has entries `column_start[c]..column_start[c + 1]`
+    /// as (constraint id, island row, value), in island row order.
+    column_start: Vec<usize>,
+    transpose: Vec<(usize, usize, f64)>,
+    fill: Vec<usize>,
+    gathered: Vec<f64>,
+}
+
+impl IslandJacobian {
+    fn build(
+        &mut self,
+        rows: &[usize],
+        size: usize,
+        mut local: impl FnMut(usize) -> Option<usize>,
+        row_columns: &[Vec<usize>],
+        jacobian: &constraint_jacobian::ConstraintJacobian,
+    ) {
+        self.row_start.clear();
+        self.columns.clear();
+        self.values.clear();
+        self.column_start.clear();
+        self.column_start.resize(size + 1, 0);
+        self.row_start.push(0);
+        for &row in rows {
+            self.gathered.clear();
+            jacobian.gather(row, &row_columns[row], &mut self.gathered);
+            for (&dof, &value) in row_columns[row].iter().zip(&self.gathered) {
+                if let Some(column) = local(dof) {
+                    self.columns.push(column);
+                    self.values.push(value);
+                    self.column_start[column + 1] += 1;
+                }
+            }
+            self.row_start.push(self.columns.len());
+        }
+        for column in 0..size {
+            self.column_start[column + 1] += self.column_start[column];
+        }
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.column_start[..size]);
+        self.transpose.clear();
+        self.transpose.resize(self.columns.len(), (0, 0, 0.));
+        for (k, &row) in rows.iter().enumerate() {
+            for entry in self.row_start[k]..self.row_start[k + 1] {
+                let column = self.columns[entry];
+                self.transpose[self.fill[column]] = (row, k, self.values[entry]);
+                self.fill[column] += 1;
+            }
+        }
+    }
+
+    fn row_columns(&self, k: usize) -> &[usize] {
+        &self.columns[self.row_start[k]..self.row_start[k + 1]]
+    }
+
+    fn row_values(&self, k: usize) -> &[f64] {
+        &self.values[self.row_start[k]..self.row_start[k + 1]]
+    }
+
+    fn column(&self, column: usize) -> &[(usize, usize, f64)] {
+        &self.transpose[self.column_start[column]..self.column_start[column + 1]]
+    }
+
+    /// J_k . vector with `vector` indexed by local column, in the
+    /// mju_dotSparse reduction order.
+    fn row_dot(&self, k: usize, vector: &[f64]) -> f64 {
+        let columns = self.row_columns(k);
+        mujoco_sparse_dot_pairs(
+            self.row_values(k)
+                .iter()
+                .zip(columns)
+                .map(|(&value, &column)| (value, vector[column])),
+        )
+    }
+}
+
 // Port of MuJoCo's mju_sqrMatTDSparseNumeric accumulation order for the
 // lower triangle of J' * diag * J. Building each output entry as an ordinary
 // dot product changes cancellation in small off-diagonal entries, which feeds
 // directly into Newton's sparse Cholesky factorization.
 fn add_sparse_jtj_lower(
     output: &mut DMatrix<f64>,
-    jacobian: &[f64],
-    row_width: usize,
-    row_columns: &[Vec<usize>],
+    jacobian: &IslandJacobian,
     diagonal: &[f64],
-    rows: &[usize],
-    dofs: &[usize],
+    size: usize,
+    super_suffix: &mut Vec<usize>,
+    buffer: &mut Vec<[f64; 4]>,
 ) {
     const MAX_SUPER: usize = 4;
-    let size = dofs.len();
-    let mut transpose = vec![Vec::<(usize, f64)>::new(); size];
-    for &row in rows {
-        for &dof in &row_columns[row] {
-            if let Ok(local) = dofs.binary_search(&dof) {
-                transpose[local].push((row, jacobian[row * row_width + dof]));
-            }
-        }
-    }
-
     // MuJoCo's JT supernodes combine adjacent rows with identical columns.
-    let mut super_suffix = vec![0usize; size];
+    super_suffix.clear();
+    super_suffix.resize(size, 0);
     if size > 1 {
         for row in (0..size - 1).rev() {
-            let left = &transpose[row];
-            let right = &transpose[row + 1];
+            let left = jacobian.column(row);
+            let right = jacobian.column(row + 1);
             if left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.0 == b.0) {
                 super_suffix[row] = super_suffix[row + 1] + 1;
             }
         }
     }
 
+    buffer.clear();
+    buffer.resize(size, [0.0; MAX_SUPER]);
     let mut row = 0;
     while row < size {
         let width = (super_suffix[row] + 1).min(MAX_SUPER).min(size - row);
-        let nnz_t = transpose[row].len();
+        let transpose = jacobian.column(row);
+        let nnz_t = transpose.len();
         if nnz_t == 0 {
             row += width;
             continue;
         }
-        let mut buffer = vec![[0.0; MAX_SUPER]; row];
+        let buffer = &mut buffer[..row];
+        buffer.fill([0.0; MAX_SUPER]);
         if width == 1 {
             let mut diagonal_value = 0.0;
-            for &(constraint, value_t) in &transpose[row] {
+            for &(constraint, k, value_t) in transpose {
                 let scale = diagonal[constraint] * value_t;
                 if scale == 0.0 {
                     continue;
                 }
                 diagonal_value += scale * value_t;
-                for &dof in &row_columns[constraint] {
-                    let Ok(column) = dofs.binary_search(&dof) else {
-                        continue;
-                    };
+                for (&column, &value) in jacobian.row_columns(k).iter().zip(jacobian.row_values(k))
+                {
                     if column >= row {
                         break;
                     }
-                    buffer[column][0] += scale * jacobian[constraint * row_width + dof];
+                    buffer[column][0] += scale * value;
                 }
             }
             for column in 0..row {
@@ -646,25 +787,22 @@ fn add_sparse_jtj_lower(
         } else {
             let mut block = [[0.0; MAX_SUPER]; MAX_SUPER];
             for entry in 0..nnz_t {
-                let constraint = transpose[row][entry].0;
+                let (constraint, k, _) = transpose[entry];
                 let mut scale = [0.0; MAX_SUPER];
                 for offset in 0..width {
-                    scale[offset] = diagonal[constraint] * transpose[row + offset][entry].1;
+                    scale[offset] = diagonal[constraint] * jacobian.column(row + offset)[entry].2;
                 }
                 for t in 0..width {
-                    let value_t = transpose[row + t][entry].1;
+                    let value_t = jacobian.column(row + t)[entry].2;
                     for s in 0..MAX_SUPER {
                         block[t][s] += scale[s] * value_t;
                     }
                 }
-                for &dof in &row_columns[constraint] {
-                    let Ok(column) = dofs.binary_search(&dof) else {
-                        continue;
-                    };
+                for (&column, &value) in jacobian.row_columns(k).iter().zip(jacobian.row_values(k))
+                {
                     if column >= row {
                         break;
                     }
-                    let value = jacobian[constraint * row_width + dof];
                     for s in 0..width {
                         buffer[column][s] += scale[s] * value;
                     }
@@ -861,6 +999,55 @@ impl Data {
         model: &Model,
         rne_input: &[f64],
     ) -> DMatrix<f64> {
+        let mut matrix = DMatrix::zeros(0, 0);
+        self.composite_mass_matrix_into(model, rne_input, &mut matrix, false);
+        matrix
+    }
+
+    /// Write the composite mass matrix into `matrix`, reusing its storage.
+    /// Reallocating nv x nv every step was a large share of the bias stage.
+    /// Record the entries `composite_mass_matrix_into` writes, which hold
+    /// every nonzero of a freshly built mass matrix.
+    fn refresh_mass_pattern(&mut self, model: &Model) {
+        let nv = model.nv;
+        if self.mass_pattern.len() != nv {
+            let mut dof_parent = vec![None; nv];
+            for body in model.bodies.iter().skip(1) {
+                for pair in body.ancestors.windows(2) {
+                    dof_parent[pair[1]] = Some(pair[0]);
+                }
+            }
+            let mut pattern = vec![Vec::new(); nv];
+            for dof in 0..nv {
+                pattern[dof].push(dof);
+                if self.simple_m0[dof].is_some() {
+                    continue;
+                }
+                let mut ancestor = dof_parent[dof];
+                while let Some(column) = ancestor {
+                    pattern[dof].push(column);
+                    pattern[column].push(dof);
+                    ancestor = dof_parent[column];
+                }
+            }
+            for columns in &mut pattern {
+                columns.sort_unstable();
+                columns.dedup();
+            }
+            self.mass_pattern = pattern;
+        }
+        self.mass_pattern_exact = true;
+    }
+
+    /// With `reuse`, every entry of `matrix` this pass does not write must
+    /// already be zero, so only the written entries are reset.
+    fn composite_mass_matrix_into(
+        &self,
+        model: &Model,
+        rne_input: &[f64],
+        matrix: &mut DMatrix<f64>,
+        reuse: bool,
+    ) {
         let nbody = model.bodies.len();
         let nv = model.nv;
         let mut centers = vec![Vec3::zeros(); nbody];
@@ -924,7 +1111,14 @@ impl Data {
             }
         }
 
-        let mut matrix = DMatrix::zeros(nv, nv);
+        let reuse = reuse && matrix.shape() == (nv, nv);
+        if !reuse {
+            if matrix.shape() == (nv, nv) {
+                matrix.fill(0.);
+            } else {
+                *matrix = DMatrix::zeros(nv, nv);
+            }
+        }
         for dof in 0..nv {
             if let Some(diagonal) = self.simple_m0[dof] {
                 matrix[(dof, dof)] = diagonal;
@@ -948,12 +1142,14 @@ impl Data {
             matrix[(dof, dof)] = self.dof_armature[dof];
             while let Some(column) = ancestor {
                 let value = mujoco_dot6(&cdof[column], &product);
+                if reuse && column != dof {
+                    matrix[(dof, column)] = 0.;
+                }
                 matrix[(dof, column)] += value;
                 matrix[(column, dof)] = matrix[(dof, column)];
                 ancestor = dof_parent[column];
             }
         }
-        matrix
     }
 
     #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
@@ -1083,7 +1279,7 @@ impl Data {
 
     #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
     pub(crate) fn constraint_jacobian_trace(&self) -> Vec<f64> {
-        self.rows.clone()
+        self.jacobian.dense().to_vec()
     }
 
     #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
@@ -1097,7 +1293,8 @@ impl Data {
     #[cfg(all(test, feature = "rust-engine", feature = "native-bindings"))]
     pub(crate) fn constraint_residual_trace(&self) -> Vec<f64> {
         let n = self.acceleration.len();
-        self.rows
+        self.jacobian
+            .dense()
             .chunks_exact(n)
             .zip(&self.constraints)
             .enumerate()
@@ -1862,6 +2059,10 @@ impl Data {
             position_qpos: qpos.clone(),
             position_mocap_pos: mocap_pos.clone(),
             position_mocap_quat: mocap_quat.clone(),
+            frames_qvel: vec![0.; n],
+            frames_after_step: false,
+            frames_motion: Vec::new(),
+            frames_tendon_speeds: Vec::new(),
             mocap_pos,
             mocap_quat,
             qvel: vec![0.; n],
@@ -2020,6 +2221,8 @@ impl Data {
             flex_positions: Vec::new(),
             flex_grid_rotation_cache: vec![None; model.flexes.len()],
             mass: DMatrix::zeros(n, n),
+            mass_pattern: Vec::new(),
+            mass_pattern_exact: false,
             simple_m0: vec![None; n],
             bias: vec![0.; n],
             passive: vec![0.; n],
@@ -2118,10 +2321,16 @@ impl Data {
             gradient: vec![0.; n],
             factor: DMatrix::zeros(n, n),
             inertia_factor: inertia_factor::InertiaFactor::default(),
+            newton_factor_pool: Vec::new(),
+            collision_cache: None,
+            frame_locals: None,
             mass_columns: Vec::new(),
             primal_physical_mass_columns: Vec::new(),
             primal_effective_delta_columns: Vec::new(),
             constraint_columns: Vec::new(),
+            island_jacobian: IslandJacobian::default(),
+            jtj_super_suffix: Vec::new(),
+            jtj_buffer: Vec::new(),
             prepared_cone_updates: Vec::new(),
             prepared_cone_blocks: Vec::new(),
             prepared_hessian_diagonal: Vec::new(),
@@ -2139,16 +2348,25 @@ impl Data {
                     (first.min(second), first.max(second))
                 })
                 .collect(),
-            rows: Vec::with_capacity(64 * n),
+            jacobian: {
+                let mut jacobian = constraint_jacobian::ConstraintJacobian::default();
+                jacobian.reset(n, !uses_dense_jacobian(model));
+                jacobian
+            },
             constraints: Vec::with_capacity(64),
             constraint_structural_columns: Vec::with_capacity(64),
             pending_contact_columns: Vec::new(),
+            joint_row_support: Vec::new(),
+            contact_rows_structural: false,
             constraint_trees: Vec::new(),
             constraint_islands_prepared: false,
             line_rows: Vec::with_capacity(64),
             primal_momentum: vec![0.; n],
             primal_jaref: Vec::new(),
             primal_cache_valid: false,
+            primal_row_gradient: Vec::new(),
+            primal_simple_dofs: Vec::new(),
+            primal_constraint_gradient: Vec::new(),
             dual_force: Vec::new(),
             generalized_constraint_force: vec![0.; n],
             joint_row: vec![0.; n],
@@ -2304,6 +2522,17 @@ impl Data {
     }
 
     fn update_frames(&mut self, model: &Model, wake: bool) {
+        // A step ends with a frame pass so the stepped state can be read, and
+        // the next forward starts with another. When nothing it depends on
+        // has changed in between, the second pass reproduces the same outputs.
+        // Only the velocity outputs were rolled back after the first pass.
+        if std::mem::take(&mut self.frames_after_step) && self.frames_reusable(model) {
+            self.motion.clone_from(&self.frames_motion);
+            for (tendon, &speed) in self.tendons.iter_mut().zip(&self.frames_tendon_speeds) {
+                tendon.speed = speed;
+            }
+            return;
+        }
         self.position_qpos.copy_from_slice(&self.qpos);
         self.position_mocap_pos.copy_from_slice(&self.mocap_pos);
         self.position_mocap_quat.copy_from_slice(&self.mocap_quat);
@@ -2439,16 +2668,24 @@ impl Data {
             &self.body_subtree_masses,
             &mut self.body_subtree_centers,
         );
-        for (id, geom) in model.geoms.iter().enumerate() {
-            let local = geom
-                .same_frame
-                .local_pose(geom.pose, model.bodies[geom.body].inertial_pose());
-            self.geom_poses[id] = local_to_global_pose(self.body_poses[geom.body], local);
+        let locals = match &self.frame_locals {
+            Some(locals)
+                if locals.geoms.len() == model.geoms.len()
+                    && locals.sites.len() == model.sites.len() =>
+            {
+                locals.clone()
+            }
+            _ => {
+                let locals = std::sync::Arc::new(FrameLocals::new(model));
+                self.frame_locals = Some(locals.clone());
+                locals
+            }
+        };
+        for (pose, &(body, local)) in self.geom_poses.iter_mut().zip(&locals.geoms) {
+            *pose = local_to_global_pose(self.body_poses[body], local);
         }
-        for (id, site) in model.sites.iter().enumerate() {
-            let same_frame = model.site_frames.get(id).copied().unwrap_or_default();
-            let local = same_frame.local_pose(site.pose, model.bodies[site.body].inertial_pose());
-            self.site_poses[id] = local_to_global_pose(self.body_poses[site.body], local);
+        for (pose, &(body, local)) in self.site_poses.iter_mut().zip(&locals.sites) {
+            *pose = local_to_global_pose(self.body_poses[body], local);
         }
         if !self.view_centers.is_empty() {
             model.subtree_centers(&self.body_poses, &self.view_masses, &mut self.view_centers);
@@ -2576,7 +2813,10 @@ impl Data {
         let rne_input = self.rne_input_trace(model);
         self.bias = self.rne_from_inputs(model, &rne_input, false);
         if update_mass {
-            self.mass = self.composite_mass_matrix_from_rne_input(model, &rne_input);
+            let mut mass = std::mem::take(&mut self.mass);
+            self.composite_mass_matrix_into(model, &rne_input, &mut mass, self.mass_pattern_exact);
+            self.mass = mass;
+            self.refresh_mass_pattern(model);
         }
         for joint in &model.joints {
             if !joint.actuator_gravity_compensation {
@@ -3057,6 +3297,23 @@ impl Data {
         }
     }
 
+    /// Whether the last frame pass used exactly the current inputs. Waking and
+    /// flex or IPC state also feed the pass, so reuse is limited to models
+    /// without them.
+    fn frames_reusable(&self, model: &Model) -> bool {
+        let same = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        self.sleep.is_none()
+            && !model.sleep
+            && model.flexes.is_empty()
+            && !model.ipc
+            && same(&self.qpos, &self.position_qpos)
+            && same(&self.qvel, &self.frames_qvel)
+            && same(&self.mocap_pos, &self.position_mocap_pos)
+            && same(&self.mocap_quat, &self.position_mocap_quat)
+    }
+
     pub(crate) fn fwd_position(&mut self, model: &Model) -> Result<(), String> {
         self.potential_energy_valid = false;
         self.fwd_kinematics(model);
@@ -3086,6 +3343,7 @@ impl Data {
 
     fn update_mass_matrix(&mut self, model: &Model) {
         self.mass = self.composite_mass_matrix(model);
+        self.refresh_mass_pattern(model);
         self.add_tendon_inertia();
     }
 
@@ -3768,7 +4026,7 @@ impl Data {
         self.strain_equality_scratch.clear();
         self.dense_skipped_rows = 0;
         self.dual_force.clear();
-        self.rows.clear();
+        self.jacobian.clear();
         self.constraints.clear();
         self.constraint_structural_columns.clear();
         #[cfg(test)]
@@ -3888,39 +4146,27 @@ impl Data {
             return;
         }
         let geom_sweeps = self.broadphase_geom_sweeps(model);
+        let cache = match &self.collision_cache {
+            Some(cache) if cache.geoms_by_body.len() == model.bodies.len() => cache.clone(),
+            _ => {
+                let cache = std::sync::Arc::new(broadphase::CollisionCache::new(model));
+                self.collision_cache = Some(cache.clone());
+                cache
+            }
+        };
+        let geoms_by_body = &cache.geoms_by_body;
         let mut body_pairs = broadphase::rigid_body_pairs(
+            &cache,
             model,
             &self.geom_poses,
             &self.flex_positions,
             &geom_sweeps,
         );
-        let mut geoms_by_body = vec![Vec::new(); model.bodies.len()];
-        for (geom, description) in model.geoms.iter().enumerate() {
-            geoms_by_body[description.body].push(geom);
-        }
-        let collidable_bodies: Vec<_> = geoms_by_body
-            .iter()
-            .enumerate()
-            .filter_map(|(body, geoms)| {
-                let mut collidable = geoms
-                    .iter()
-                    .map(|&id| &model.geoms[id])
-                    .filter(|geom| geom.contype != 0 || geom.conaffinity != 0)
-                    .peekable();
-                collidable.peek()?;
-                let always_candidate =
-                    body == 0 || collidable.any(|geom| geom.shape == Shape::Plane);
-                Some((body, always_candidate))
-            })
-            .collect();
         // Planes are absent from finite broadphase bounds, even outside world.
-        for &(first, _) in collidable_bodies.iter().filter(|(_, always)| *always) {
-            for &(second, _) in &collidable_bodies {
-                if first != second {
-                    body_pairs.insert((first.min(second), first.max(second)));
-                }
-            }
-        }
+        body_pairs.extend_from_slice(&cache.always_pairs);
+        // Visit pairs in ascending order, as a sorted set would.
+        body_pairs.sort_unstable();
+        body_pairs.dedup();
         let body_sweeps =
             (model.midphase_enabled && model.speculative_enabled && model.nativeccd_enabled)
                 .then(|| self.body_sweep_bounds(model));
@@ -3949,9 +4195,36 @@ impl Data {
             self.collide_geoms(model, a, b, margin, Some(index), false, &geom_sweeps);
         }
         let mut candidate_geoms = Vec::new();
+        let mut bvh_pending = Vec::new();
         for (body_a, body_b) in body_pairs {
             // A fixed child moves with its welded ancestor.
             if body_dof_count(model, body_a) == 0 && body_dof_count(model, body_b) == 0 {
+                continue;
+            }
+            // These filters depend only on the bodies, and on the union of
+            // their geoms' collision bits, so a rejected pair yields no
+            // geom pairs: skip its traversal.
+            let first_body = &model.bodies[body_a];
+            let second_body = &model.bodies[body_b];
+            let [(contype_a, affinity_a), (contype_b, affinity_b)] =
+                [body_a, body_b].map(|body| cache.collision_bits[body]);
+            if first_body.weld == second_body.weld
+                || (model.contacts.filter_parent
+                    && first_body.weld != 0
+                    && second_body.weld != 0
+                    && (model.bodies[model.bodies[first_body.weld].parent].weld
+                        == second_body.weld
+                        || model.bodies[model.bodies[second_body.weld].parent].weld
+                            == first_body.weld))
+                || (contype_a & affinity_b == 0 && contype_b & affinity_a == 0)
+                || model
+                    .contacts
+                    .excludes
+                    .binary_search_by_key(&body_signature(body_a, body_b), |exclude| {
+                        exclude.signature
+                    })
+                    .is_ok()
+            {
                 continue;
             }
             let test_leaf_bounds = use_midphase([body_a, body_b]);
@@ -3962,6 +4235,7 @@ impl Data {
                     [body_a, body_b],
                     &self.body_poses,
                     &mut candidate_geoms,
+                    &mut bvh_pending,
                 );
             } else {
                 for &geom_a in &geoms_by_body[body_a] {
@@ -4249,8 +4523,18 @@ impl Data {
         objects: [sensors::ContactObject<'_>; 2],
         rods: [Option<RodContact<'_>>; 2],
         columns: &mut [(Vec3, Vec3)],
+        full: bool,
     ) {
-        columns.fill((Vec3::zeros(), Vec3::zeros()));
+        if full {
+            columns.fill((Vec3::zeros(), Vec3::zeros()));
+        } else {
+            // Only the side bodies' ancestor columns are read afterwards.
+            for &(body, _) in sides.iter().flat_map(|side| side.iter()) {
+                for &joint in &model.bodies[body].ancestors {
+                    columns[joint] = (Vec3::zeros(), Vec3::zeros());
+                }
+            }
+        }
         for (weights, sign) in sides.into_iter().zip([-1., 1.]) {
             for &(body, weight) in weights {
                 let scale = sign * weight;
@@ -4441,11 +4725,60 @@ impl Data {
         if !responds && !adhesive_pull {
             return;
         }
+        // In sparse mode the contact rows are nonzero only on the pending
+        // columns. When every row's value for a zero motion column is +0,
+        // the dense rows are exactly +0 elsewhere, so only those columns are
+        // computed and stored.
+        let structural = !uses_dense_jacobian(model)
+            && single_body_sides
+            && !adhesive_pull
+            && !passive_flex
+            && rods.iter().all(Option::is_none)
+            && {
+                let zero = Vec3::zeros();
+                let positive = |value: f64| value.to_bits() == 0;
+                let normal_zero = mujoco_contact_projection(&zero, &contact.normal);
+                let mut positive_zeros = positive(normal_zero);
+                if parameters.dimension > 1 && !in_gap {
+                    let friction = parameters.friction.map(|value| value.max(1e-5));
+                    let directions = [tangent, bitangent, contact.normal, tangent, bitangent];
+                    for axis in 0..parameters.dimension as usize - 1 {
+                        if model.contacts.elliptic {
+                            positive_zeros &=
+                                positive(mujoco_contact_projection(&zero, &directions[axis]));
+                        } else {
+                            for sign in [1., -1.] {
+                                positive_zeros &= positive(
+                                    normal_zero
+                                        + sign * friction[axis] * zero.dot(&directions[axis]),
+                                );
+                            }
+                        }
+                    }
+                }
+                positive_zeros
+            };
         let mut field = std::mem::take(&mut self.field);
-        self.contact_motion_columns(model, contact, sides, objects, rods, &mut field);
+        self.contact_motion_columns(
+            model,
+            contact,
+            sides,
+            objects,
+            rods,
+            &mut field,
+            !structural,
+        );
         self.field = field;
-        for (output, (column, _)) in self.joint_row.iter_mut().zip(&self.field) {
-            *output = mujoco_contact_projection(column, &contact.normal);
+        if structural {
+            self.joint_row.fill(0.);
+            for &dof in &self.pending_contact_columns {
+                self.joint_row[dof] =
+                    mujoco_contact_projection(&self.field[dof].0, &contact.normal);
+            }
+        } else {
+            for (output, (column, _)) in self.joint_row.iter_mut().zip(&self.field) {
+                *output = mujoco_contact_projection(column, &contact.normal);
+            }
         }
         if adhesive_pull {
             for (dof, &normal) in self.joint_row.iter().enumerate() {
@@ -4468,6 +4801,7 @@ impl Data {
             self.add_passive_flex_contact(model, sides, contact.distance, width);
             return;
         }
+        self.contact_rows_structural = structural;
         let friction = friction.map(|value| value.max(1e-5));
         let weight = sides
             .iter()
@@ -4547,11 +4881,23 @@ impl Data {
                     tangential_softness.reference = friction_reference;
                 }
                 for axis in 0..friction_count {
-                    for (output, (linear, angular)) in self.joint_row.iter_mut().zip(&self.field) {
-                        *output = mujoco_contact_projection(
-                            if axis < 2 { linear } else { angular },
-                            &directions[axis],
-                        );
+                    if structural {
+                        for &dof in &self.pending_contact_columns {
+                            let (linear, angular) = &self.field[dof];
+                            self.joint_row[dof] = mujoco_contact_projection(
+                                if axis < 2 { linear } else { angular },
+                                &directions[axis],
+                            );
+                        }
+                    } else {
+                        for (output, (linear, angular)) in
+                            self.joint_row.iter_mut().zip(&self.field)
+                        {
+                            *output = mujoco_contact_projection(
+                                if axis < 2 { linear } else { angular },
+                                &directions[axis],
+                            );
+                        }
                     }
                     let row = self
                         .add_position_row_with_impedance(
@@ -4569,6 +4915,7 @@ impl Data {
                     row.inverse_regularizer = 1. / regularizer;
                     row.regularizer = regularizer;
                 }
+                self.contact_rows_structural = false;
                 self.mark_constraint_trees(model, bodies, twist_dofs, first_row);
                 self.finish_contact_load(record, first_row, parameters.adhesion, frame);
                 return;
@@ -4588,14 +4935,23 @@ impl Data {
                 .take(parameters.dimension as usize - 1)
             {
                 for sign in [1., -1.] {
-                    for ((output, normal), (linear, angular)) in self
-                        .joint_row
-                        .iter_mut()
-                        .zip(&self.auxiliary_row)
-                        .zip(&self.field)
-                    {
-                        let column = if axis < 2 { linear } else { angular };
-                        *output = normal + sign * coefficient * column.dot(&direction);
+                    if structural {
+                        for &dof in &self.pending_contact_columns {
+                            let (linear, angular) = &self.field[dof];
+                            let column = if axis < 2 { linear } else { angular };
+                            self.joint_row[dof] = self.auxiliary_row[dof]
+                                + sign * coefficient * column.dot(&direction);
+                        }
+                    } else {
+                        for ((output, normal), (linear, angular)) in self
+                            .joint_row
+                            .iter_mut()
+                            .zip(&self.auxiliary_row)
+                            .zip(&self.field)
+                        {
+                            let column = if axis < 2 { linear } else { angular };
+                            *output = normal + sign * coefficient * column.dot(&direction);
+                        }
                     }
                     if axis == 0 && sign > 0. {
                         diagonal = Some(self.constraint_inverse_weight(model, diagonal));
@@ -4616,6 +4972,7 @@ impl Data {
                 }
             }
         }
+        self.contact_rows_structural = false;
         self.mark_constraint_trees(model, bodies, twist_dofs, first_row);
         self.finish_contact_load(record, first_row, parameters.adhesion, frame);
     }
@@ -4834,14 +5191,28 @@ impl Data {
         surface_velocity: f64,
         columns: Vec<usize>,
     ) -> Option<&mut Constraint> {
-        if !kind.is_contact() && columns.is_empty() {
+        // Sparse rows without structural columns: find the nonzero entries
+        // once for the zero test, the velocity and storage.
+        let unstructured = !kind.is_contact() && columns.is_empty();
+        let mut support = std::mem::take(&mut self.joint_row_support);
+        support.clear();
+        let sparse_support = unstructured && !uses_dense_jacobian(model);
+        if sparse_support {
+            push_nonzero_bit_columns(&self.joint_row, &mut support);
+        }
+        if unstructured {
             if uses_dense_jacobian(model) {
                 if self.joint_row.iter().all(|&value| value == 0.) {
                     // Dense counting reserves the row before testing whether its Jacobian is zero.
                     self.dense_skipped_rows += 1;
+                    self.joint_row_support = support;
                     return None;
                 }
-            } else if self.joint_row.iter().all(|x| x.abs() < 1e-14) {
+            } else if support
+                .iter()
+                .all(|&column| self.joint_row[column].abs() < 1e-14)
+            {
+                self.joint_row_support = support;
                 return None;
             }
         }
@@ -4854,14 +5225,22 @@ impl Data {
             impedance,
             surface_velocity,
             &columns,
+            sparse_support.then_some(support.as_slice()),
         );
         let row = self.constraints.len();
         self.constraints.push(constraint);
         if !kind.is_contact() && !columns.is_empty() {
             self.mark_constraint_trees(model, std::iter::empty(), columns.iter().copied(), row);
         }
+        if self.contact_rows_structural && kind.is_contact() && !columns.is_empty() {
+            self.jacobian.push_columns(&self.joint_row, &columns);
+        } else if sparse_support {
+            self.jacobian.push_columns(&self.joint_row, &support);
+        } else {
+            self.jacobian.push(&self.joint_row);
+        }
+        self.joint_row_support = support;
         self.constraint_structural_columns.push(columns);
-        self.rows.extend_from_slice(&self.joint_row);
         self.constraints.last_mut()
     }
 
@@ -4875,6 +5254,7 @@ impl Data {
         impedance: f64,
         surface_velocity: f64,
         columns: &[usize],
+        support: Option<&[usize]>,
     ) -> Constraint {
         let pyramid = matches!(kind, ConstraintKind::ContactPyramid(_));
         let elliptic_friction = matches!(kind, ConstraintKind::EllipticFriction(_));
@@ -4884,6 +5264,13 @@ impl Data {
         } else {
             let velocity = if kind.is_contact() || !columns.is_empty() {
                 mujoco_sparse_dot(columns.iter().copied(), &self.joint_row, &self.qvel)
+            } else if let Some(support) = support {
+                // The same nonzero columns, in the same order, as the scan below.
+                let columns = support
+                    .iter()
+                    .copied()
+                    .filter(|&column| self.joint_row[column] != 0.);
+                mujoco_sparse_dot(columns, &self.joint_row, &self.qvel)
             } else {
                 let columns = self
                     .joint_row
@@ -5003,10 +5390,15 @@ impl Data {
 
     pub(crate) fn factor_m(&mut self) -> Result<(), String> {
         self.factor.copy_from(&self.mass);
-        if let Some(id) = self
-            .inertia_factor
-            .factor_mass(&mut self.factor, &self.mass, true)?
-        {
+        let pattern = self
+            .mass_pattern_exact
+            .then_some(self.mass_pattern.as_slice());
+        if let Some(id) = self.inertia_factor.factor_mass_with_pattern(
+            &mut self.factor,
+            &self.mass,
+            true,
+            pattern,
+        )? {
             self.record_warning(crate::WarningKind::Inertia, id as i32);
         }
         Ok(())
@@ -5073,9 +5465,11 @@ impl Data {
                 self.solve_smooth(model, None, Some(&acceleration))?;
                 return Ok(());
             }
+            let pattern_exact = std::mem::replace(&mut self.mass_pattern_exact, false);
             std::mem::swap(&mut self.mass, &mut metric);
             let result = self.solve_smooth(model, Some(&metric), None);
             std::mem::swap(&mut self.mass, &mut metric);
+            self.mass_pattern_exact = pattern_exact;
             self.discrete_metric = Some(metric);
             result?;
         } else {
@@ -5240,6 +5634,7 @@ impl Data {
         if let Some(mut metric) = self.discrete_metric.take() {
             // The row solver uses the effective inertia. Restore the physical
             // mass matrix afterward, including on a failed factorization.
+            let pattern_exact = std::mem::replace(&mut self.mass_pattern_exact, false);
             std::mem::swap(&mut self.mass, &mut metric);
             let result = self.solve_rows(model, Some(&metric), constrained, smooth);
             if result.is_ok() && constrained {
@@ -5250,6 +5645,7 @@ impl Data {
                 }
             }
             std::mem::swap(&mut self.mass, &mut metric);
+            self.mass_pattern_exact = pattern_exact;
             self.discrete_metric = Some(metric);
             return result;
         }
@@ -5368,6 +5764,7 @@ impl Data {
             self.index_primal_mass(bare_mass);
         }
         self.index_primal_constraints();
+        self.index_primal_simple_dofs(model);
         let smooth = (model.noslip_iterations > 0).then(|| self.acceleration.clone());
         let smooth_acceleration = self.acceleration.clone();
         let mut use_warmstart = false;
@@ -5392,7 +5789,7 @@ impl Data {
             use_warmstart = inertia_cost + self.constraint_cost(&self.warmstart)
                 <= self.constraint_cost(&self.acceleration);
         }
-        let islands = self.constraint_islands(model);
+        let islands = self.solver_constraint_islands(model);
         #[cfg(test)]
         if std::env::var_os("MUJOCO_PARITY_TRACE_ISLANDS").is_some() {
             for (index, island) in islands.iter().enumerate() {
@@ -5469,6 +5866,17 @@ impl Data {
             for (index, &dof) in island.dofs.iter().enumerate() {
                 self.island_indices[dof] = index;
             }
+            {
+                let dofs = &island.dofs;
+                let indices = &self.island_indices;
+                self.island_jacobian.build(
+                    &island.rows,
+                    dofs.len(),
+                    |dof| island_index(dofs, indices, dof),
+                    &self.constraint_columns,
+                    &self.jacobian,
+                );
+            }
             if use_warmstart {
                 for &dof in &island.dofs {
                     self.acceleration[dof] = if unconstrained_dofs
@@ -5502,7 +5910,7 @@ impl Data {
         {
             if model.noslip_iterations == 0 {
                 self.generalized_constraint_force_trace.fill(0.);
-                for (row, &force) in self.rows.chunks_exact(n).zip(&self.dual_force) {
+                for (row, &force) in self.jacobian.dense().chunks_exact(n).zip(&self.dual_force) {
                     for (joint_force, &entry) in
                         self.generalized_constraint_force_trace.iter_mut().zip(row)
                     {
@@ -5525,10 +5933,25 @@ impl Data {
         for row in &mut self.mass_columns {
             row.clear();
         }
-        for (column, values) in self.mass.column_iter().enumerate() {
-            for (row, &value) in values.iter().enumerate() {
-                if value != 0. {
-                    self.mass_columns[row].push(column);
+        if physical_mass.is_none() && self.mass_pattern_exact && self.mass_pattern.len() == n {
+            // Every nonzero lies in the tree pattern: visit only those
+            // entries, in the same ascending column order.
+            for (row, columns) in self.mass_columns.iter_mut().enumerate() {
+                columns.extend(
+                    self.mass_pattern[row]
+                        .iter()
+                        .copied()
+                        .filter(|&column| self.mass[(row, column)] != 0.),
+                );
+            }
+        } else {
+            // Column-major storage: visit columns in order, rows within each.
+            let rows = self.mass.nrows();
+            for (column, values) in self.mass.as_slice().chunks_exact(rows.max(1)).enumerate() {
+                for (row, &value) in values.iter().enumerate() {
+                    if value != 0. {
+                        self.mass_columns[row].push(column);
+                    }
                 }
             }
         }
@@ -5558,22 +5981,18 @@ impl Data {
     }
 
     fn index_primal_constraints(&mut self) {
-        let n = self.qvel.len();
         self.constraint_columns
             .resize_with(self.constraints.len(), Vec::new);
-        for ((columns, values), structural) in self
+        let rows = self.jacobian.rows();
+        for (row, (columns, structural)) in self
             .constraint_columns
             .iter_mut()
-            .zip(self.rows.chunks_exact(n))
             .zip(&self.constraint_structural_columns)
+            .enumerate()
+            .take(rows)
         {
             columns.clear();
-            columns.extend(
-                values
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, &value)| (value != 0.).then_some(j)),
-            );
+            self.jacobian.push_nonzero_columns(row, columns);
             columns.extend_from_slice(structural);
             columns.sort_unstable();
             columns.dedup();
@@ -5629,6 +6048,37 @@ impl Data {
         product
     }
 
+    /// Refresh `primal_momentum` (M qacc) for the island's DOFs only.
+    ///
+    /// The solver reads momentum only at island DOFs, and recomputing all nv
+    /// entries per island made scenes with many small islands quadratic.
+    /// When no island row couples to a DOF outside the island and the DOFs
+    /// are ascending, this visits the same entries in the same order as
+    /// `primal_mass_product`, so the island entries are bitwise identical.
+    /// Returns false without writing anything when that does not hold.
+    fn island_primal_momentum(&mut self, dofs: &[usize]) -> bool {
+        let closed = dofs.is_sorted()
+            && dofs.iter().all(|&row| {
+                self.mass_columns[row]
+                    .iter()
+                    .all(|&column| island_index(dofs, &self.island_indices, column).is_some())
+            });
+        if !closed || self.primal_momentum.len() != self.qvel.len() {
+            return false;
+        }
+        for &row in dofs {
+            self.primal_momentum[row] = self.mass[(row, row)] * self.acceleration[row];
+            for &column in self.mass_columns[row].iter().rev() {
+                if column < row {
+                    let value = self.mass[(row, column)];
+                    self.primal_momentum[row] += value * self.acceleration[column];
+                    self.primal_momentum[column] += value * self.acceleration[row];
+                }
+            }
+        }
+        true
+    }
+
     fn solve_newton(
         &mut self,
         model: &Model,
@@ -5639,7 +6089,7 @@ impl Data {
         let dofs = &island.dofs;
         let n = dofs.len();
         let dense = uses_dense_jacobian(model);
-        let structural_pattern = (!dense).then(|| self.primal_hessian_pattern(model, island));
+        let structural_pattern = (!dense).then(|| self.primal_hessian_pattern(island));
         // The effective metric determines curvature; convergence is scaled
         // by the physical mass trace even during discrete integration.
         let mass = bare_mass.unwrap_or(&self.mass);
@@ -5657,33 +6107,32 @@ impl Data {
             self.prepare_primal(island, true, bare_mass, Some(iteration), dense);
             if !dense {
                 if let Some(base_hessian) = &mut newton_base_hessian {
-                    for &row_id in &island.rows {
-                        let delta = self.prepared_hessian_diagonal[row_id]
-                            - previous_hessian_diagonal[row_id];
+                    for (k, &row_id) in island.rows.iter().enumerate() {
+                        let delta =
+                            self.prepared_hessian_diagonal[row_id] - previous_hessian_diagonal[k];
                         if delta == 0. {
                             continue;
                         }
-                        let support = self.constraint_columns[row_id]
-                            .iter()
-                            .filter_map(|&dof| {
-                                dofs.binary_search(&dof).ok().map(|local| (local, dof))
-                            })
-                            .collect::<Vec<_>>();
-                        let row =
-                            &self.rows[row_id * self.qvel.len()..(row_id + 1) * self.qvel.len()];
-                        for (a, &(row_index, row_dof)) in support.iter().enumerate() {
-                            let scaled = delta * row[row_dof];
+                        let columns = self.island_jacobian.row_columns(k);
+                        let values = self.island_jacobian.row_values(k);
+                        for (a, (&row_index, &row_value)) in columns.iter().zip(values).enumerate()
+                        {
+                            let scaled = delta * row_value;
                             if scaled == 0. {
                                 continue;
                             }
-                            for &(column_index, column_dof) in &support[..=a] {
-                                base_hessian[(row_index, column_index)] += scaled * row[column_dof];
+                            for (&column_index, &column_value) in
+                                columns[..=a].iter().zip(&values[..=a])
+                            {
+                                base_hessian[(row_index, column_index)] += scaled * column_value;
                             }
                         }
                     }
-                    self.factor.copy_from(base_hessian);
+                    self.factor.view_mut((0, 0), (n, n)).copy_from(base_hessian);
                 } else {
-                    newton_base_hessian = Some(self.factor.clone());
+                    // Only the leading island block is live; copying all nv x nv
+                    // entries made every one-dof island cost O(nv^2).
+                    newton_base_hessian = Some(self.factor.view((0, 0), (n, n)).clone_owned());
                 }
             }
             let gradient = &self.gradient[..n];
@@ -5712,16 +6161,16 @@ impl Data {
                 let mut valid = false;
                 if let Some(base) = &mut dense_base {
                     valid = true;
-                    for &id in &island.rows {
+                    for (k, &id) in island.rows.iter().enumerate() {
                         let delta =
-                            self.prepared_hessian_diagonal[id] - previous_hessian_diagonal[id];
+                            self.prepared_hessian_diagonal[id] - previous_hessian_diagonal[k];
                         if delta == 0. {
                             continue;
                         }
                         let scale = delta.abs().sqrt();
                         let mut update = dofs
                             .iter()
-                            .map(|&dof| scale * self.rows[id * self.qvel.len() + dof])
+                            .map(|&dof| scale * self.jacobian.dense()[id * self.qvel.len() + dof])
                             .collect::<Vec<_>>();
                         if !inertia_factor::update_dense(base, &mut update, delta > 0.) {
                             valid = false;
@@ -5730,38 +6179,44 @@ impl Data {
                     }
                 }
                 if valid {
-                    self.factor.copy_from(dense_base.as_ref().unwrap());
+                    self.factor
+                        .view_mut((0, 0), (n, n))
+                        .copy_from(dense_base.as_ref().unwrap());
                 } else {
                     self.inertia_factor
                         .factor_newton_dense(&mut self.factor, n)?;
-                    dense_base = Some(self.factor.clone());
+                    dense_base = Some(self.factor.view((0, 0), (n, n)).clone_owned());
                 }
-                previous_hessian_diagonal.clone_from(&self.prepared_hessian_diagonal);
+                previous_hessian_diagonal.clear();
+                previous_hessian_diagonal.extend(
+                    island
+                        .rows
+                        .iter()
+                        .map(|&id| self.prepared_hessian_diagonal[id]),
+                );
                 for (_, update) in &mut self.prepared_cone_updates {
                     inertia_factor::update_dense(&mut self.factor, update, true);
                 }
             } else {
                 let mut quadratic_update_cost = 0usize;
                 let base_factor = if let Some(previous_factor) = &newton_base_factor {
-                    let mut updated = previous_factor.clone();
+                    let mut updated = self.newton_factor_pool.pop().unwrap_or_default();
+                    updated.clone_from(previous_factor);
                     let mut rebuild = false;
-                    for &row_id in &island.rows {
-                        let delta = self.prepared_hessian_diagonal[row_id]
-                            - previous_hessian_diagonal[row_id];
+                    let mut path_cost = Vec::new();
+                    let mut values = Vec::new();
+                    for (k, &row_id) in island.rows.iter().enumerate() {
+                        let delta =
+                            self.prepared_hessian_diagonal[row_id] - previous_hessian_diagonal[k];
                         if delta == 0. {
                             continue;
                         }
-                        let support = self.constraint_columns[row_id]
-                            .iter()
-                            .filter_map(|&dof| {
-                                dofs.binary_search(&dof).ok().map(|local| (local, dof))
-                            })
-                            .collect::<Vec<_>>();
-                        if support.is_empty() {
+                        let columns = self.island_jacobian.row_columns(k);
+                        let Some(&last_column) = columns.last() else {
                             continue;
-                        }
-                        let last_column = support.last().unwrap().0;
-                        let mut path_cost = vec![0usize; n];
+                        };
+                        path_cost.clear();
+                        path_cost.resize(n, 0usize);
                         for row in 0..n {
                             let width = updated.newton_cols[row].len();
                             let parent = width
@@ -5771,15 +6226,15 @@ impl Data {
                         }
                         quadratic_update_cost += path_cost[last_column];
                         let scale = delta.abs().sqrt();
-                        let row =
-                            &self.rows[row_id * self.qvel.len()..(row_id + 1) * self.qvel.len()];
-                        let columns = support.iter().map(|&(local, _)| local).collect::<Vec<_>>();
-                        let values = support
-                            .iter()
-                            .map(|&(_, dof)| row[dof] * scale)
-                            .collect::<Vec<_>>();
+                        values.clear();
+                        values.extend(
+                            self.island_jacobian
+                                .row_values(k)
+                                .iter()
+                                .map(|&value| value * scale),
+                        );
                         if updated
-                            .update_newton_rank_one(&values, &columns, delta > 0.)
+                            .update_newton_rank_one(&values, columns, delta > 0.)
                             .is_err()
                         {
                             rebuild = true;
@@ -5787,7 +6242,8 @@ impl Data {
                         }
                     }
                     if rebuild {
-                        let mut rebuilt = inertia_factor::InertiaFactor::default();
+                        self.newton_factor_pool.push(updated);
+                        let mut rebuilt = self.newton_factor_pool.pop().unwrap_or_default();
                         rebuilt.factor_newton_with_pattern(
                             &mut self.factor,
                             n,
@@ -5798,7 +6254,7 @@ impl Data {
                         updated
                     }
                 } else {
-                    let mut initial = inertia_factor::InertiaFactor::default();
+                    let mut initial = self.newton_factor_pool.pop().unwrap_or_default();
                     initial.factor_newton_with_pattern(
                         &mut self.factor,
                         n,
@@ -5806,7 +6262,13 @@ impl Data {
                     )?;
                     initial
                 };
-                previous_hessian_diagonal.clone_from(&self.prepared_hessian_diagonal);
+                previous_hessian_diagonal.clear();
+                previous_hessian_diagonal.extend(
+                    island
+                        .rows
+                        .iter()
+                        .map(|&id| self.prepared_hessian_diagonal[id]),
+                );
                 let mut path_cost = vec![0usize; n];
                 let mut factor_flops = 0usize;
                 for row in 0..n {
@@ -5878,14 +6340,16 @@ impl Data {
                         n,
                         structural_pattern.as_deref(),
                     )?;
-                    newton_base_factor = None;
+                    self.newton_factor_pool.push(base_factor);
+                    self.newton_factor_pool.extend(newton_base_factor.take());
                 } else {
-                    self.inertia_factor = base_factor.clone();
+                    self.inertia_factor.clone_from(&base_factor);
                     for (columns, values) in &self.prepared_cone_updates {
                         self.inertia_factor
                             .update_newton_rank_one(values, columns, true)?;
                     }
-                    newton_base_factor = Some(base_factor);
+                    self.newton_factor_pool
+                        .extend(newton_base_factor.replace(base_factor));
                 }
             }
             let candidate = &mut self.candidate[..n];
@@ -6082,34 +6546,44 @@ impl Data {
         self.solver_iterations_trace.push(iterations);
         #[cfg(test)]
         self.solver_improvement_trace.push(improvement_trace);
+        self.newton_factor_pool.extend(newton_base_factor);
         Ok(())
     }
 
-    fn primal_hessian_pattern(&self, model: &Model, island: &islands::Island) -> Vec<Vec<usize>> {
-        let dofs = &island.dofs;
-        let mut pattern = vec![std::collections::BTreeSet::new(); dofs.len()];
-        let mut simple = vec![false; self.qvel.len()];
+    /// Mark DOFs of simple bodies. This scans every body, so it runs once per
+    /// solve rather than once per island.
+    fn index_primal_simple_dofs(&mut self, model: &Model) {
+        self.primal_simple_dofs.clear();
+        self.primal_simple_dofs.resize(self.qvel.len(), false);
         for body in &model.bodies {
             if body.simple != 0 {
                 for dof in model.joints[body.joints.clone()]
                     .iter()
                     .flat_map(|joint| joint.dofs())
                 {
-                    simple[dof] = true;
+                    self.primal_simple_dofs[dof] = true;
                 }
             }
         }
+    }
+
+    fn primal_hessian_pattern(&self, island: &islands::Island) -> Vec<Vec<usize>> {
+        let dofs = &island.dofs;
+        // Rows collect columns with repeats, then sort and dedup at the end:
+        // the same sorted sets as a BTreeSet per row, without its allocations.
+        let mut pattern = vec![Vec::<usize>::new(); dofs.len()];
+        let simple = &self.primal_simple_dofs;
 
         // M has the articulated ancestor pattern. MuJoCo stores simple-body
         // rows as diagonal-only, while descendants still include those DOFs
         // in their own ancestor rows.
         for (row, &dof) in dofs.iter().enumerate() {
-            pattern[row].insert(row);
+            pattern[row].push(row);
             if !simple[dof] {
                 let mut ancestor = self.dof_parents[dof];
                 while let Some(column_dof) = ancestor {
                     if let Ok(column) = dofs.binary_search(&column_dof) {
-                        pattern[row].insert(column.min(row));
+                        pattern[row].push(column.min(row));
                     }
                     ancestor = self.dof_parents[column_dof];
                 }
@@ -6119,14 +6593,25 @@ impl Data {
         // The symbolic J' * D * J structure is the union of every sparse
         // Jacobian row's outer-product support, including entries whose
         // current numeric value is zero.
+        // Rows of one contact share their columns; a repeated column set adds
+        // nothing to the union, so only its first row is expanded.
+        let mut previous: Option<&[usize]> = None;
+        let mut columns = Vec::new();
         for &constraint in &island.rows {
-            let columns = self.constraint_columns[constraint]
-                .iter()
-                .filter_map(|&dof| dofs.binary_search(&dof).ok())
-                .collect::<Vec<_>>();
+            let global = self.constraint_columns[constraint].as_slice();
+            if previous == Some(global) {
+                continue;
+            }
+            previous = Some(global);
+            columns.clear();
+            columns.extend(
+                global
+                    .iter()
+                    .filter_map(|&dof| dofs.binary_search(&dof).ok()),
+            );
             for (index, &row) in columns.iter().enumerate() {
                 for &column in &columns[..=index] {
-                    pattern[row.max(column)].insert(row.min(column));
+                    pattern[row.max(column)].push(row.min(column));
                 }
             }
         }
@@ -6136,15 +6621,16 @@ impl Data {
             for (row, &dof_row) in dofs.iter().enumerate() {
                 for (column, &dof_column) in dofs[..=row].iter().enumerate() {
                     if metric[(dof_row, dof_column)] != 0. {
-                        pattern[row].insert(column);
+                        pattern[row].push(column);
                     }
                 }
             }
         }
+        for columns in &mut pattern {
+            columns.sort_unstable();
+            columns.dedup();
+        }
         pattern
-            .into_iter()
-            .map(|columns| columns.into_iter().collect())
-            .collect()
     }
 
     fn prepare_primal(
@@ -6166,7 +6652,9 @@ impl Data {
             );
         }
         if !self.primal_cache_valid {
-            self.primal_momentum = self.primal_mass_product(&self.acceleration, physical_mass);
+            if physical_mass.is_some() || !self.island_primal_momentum(dofs) {
+                self.primal_momentum = self.primal_mass_product(&self.acceleration, physical_mass);
+            }
             self.primal_jaref.resize(self.constraints.len(), 0.);
         }
         let gradient = &mut self.gradient[..dofs.len()];
@@ -6184,24 +6672,40 @@ impl Data {
         let mut cone_hessians = Vec::new();
         self.prepared_cone_updates.clear();
         self.prepared_cone_blocks.clear();
-        let mut row_gradient = vec![0.; self.constraints.len()];
-        let mut hessian_diagonal = vec![0.; self.constraints.len()];
+        // Reused nefc-sized buffers: only this island's rows are read, so only
+        // they are reset. Allocating and zeroing all rows per island was
+        // quadratic in scenes with many small islands.
+        let mut row_gradient = std::mem::take(&mut self.primal_row_gradient);
+        row_gradient.resize(self.constraints.len(), 0.);
+        let mut hessian_diagonal = std::mem::take(&mut self.prepared_hessian_diagonal);
+        if hessian {
+            hessian_diagonal.resize(self.constraints.len(), 0.);
+            for &id in &island.rows {
+                hessian_diagonal[id] = 0.;
+            }
+        }
         self.line_rows.clear();
-        for &id in &island.rows {
-            let row = &self.rows[id * nv..(id + 1) * nv];
+        for (k, &id) in island.rows.iter().enumerate() {
             let constraint = self.constraints[id];
-            let columns = self.constraint_columns[id]
-                .iter()
-                .copied()
-                .filter(|&column| index_in_island(column).is_some());
             if !self.primal_cache_valid {
                 // MuJoCo keeps the constraint residual in Jaref, rather than
                 // the unshifted J*qacc value. Preserve that update order so
                 // accepted Newton steps use the same floating-point arithmetic.
                 let product = if dense {
-                    dense_island_dot(dofs, row, &self.acceleration)
+                    dense_island_dot(
+                        dofs,
+                        &self.jacobian.dense()[id * nv..(id + 1) * nv],
+                        &self.acceleration,
+                    )
                 } else {
-                    mujoco_sparse_dot(columns, row, &self.acceleration)
+                    let jacobian = &self.island_jacobian;
+                    mujoco_sparse_dot_pairs(
+                        jacobian
+                            .row_values(k)
+                            .iter()
+                            .zip(jacobian.row_columns(k))
+                            .map(|(&value, &column)| (value, self.acceleration[dofs[column]])),
+                    )
                 };
                 self.primal_jaref[id] = product - constraint.acceleration;
             }
@@ -6322,25 +6826,25 @@ impl Data {
         }
         // Dense mju_mulMatTVec accumulates whole rows in order. Sparse
         // mju_mulMatVecSparse reduces each transposed row in SIMD lanes.
-        let mut constraint_gradient = vec![0.; nv];
+        let mut constraint_gradient = std::mem::take(&mut self.primal_constraint_gradient);
+        constraint_gradient.resize(nv, 0.);
         if dense {
             for &id in &island.rows {
                 let slope = row_gradient[id];
                 if slope != 0. {
                     for &dof in dofs {
-                        constraint_gradient[dof] += self.rows[id * nv + dof] * slope;
+                        constraint_gradient[dof] += self.jacobian.dense()[id * nv + dof] * slope;
                     }
                 }
             }
         } else {
-            for &dof in dofs {
-                constraint_gradient[dof] =
-                    mujoco_sparse_dot_pairs(island.rows.iter().filter_map(|&row_id| {
-                        self.constraint_columns[row_id]
-                            .binary_search(&dof)
-                            .ok()
-                            .map(|_| (self.rows[row_id * nv + dof], row_gradient[row_id]))
-                    }));
+            for (local, &dof) in dofs.iter().enumerate() {
+                constraint_gradient[dof] = mujoco_sparse_dot_pairs(
+                    self.island_jacobian
+                        .column(local)
+                        .iter()
+                        .map(|&(row_id, _, value)| (value, row_gradient[row_id])),
+                );
             }
         }
         for (i, &dof) in dofs.iter().enumerate() {
@@ -6423,21 +6927,25 @@ impl Data {
                 .collect::<Vec<_>>();
             println!("PARITY_RUST_CG_ROW_GRADIENT\t{:?}", values);
         }
+        for &id in &island.rows {
+            row_gradient[id] = 0.;
+        }
+        for &dof in dofs {
+            constraint_gradient[dof] = 0.;
+        }
+        self.primal_row_gradient = row_gradient;
+        self.primal_constraint_gradient = constraint_gradient;
+        self.prepared_hessian_diagonal = hessian_diagonal;
         if hessian {
-            self.prepared_hessian_diagonal
-                .resize(hessian_diagonal.len(), 0.);
-            self.prepared_hessian_diagonal
-                .copy_from_slice(&hessian_diagonal);
             // MuJoCo forms J' * D * J first, then adds the mass matrix, and
             // finally folds elliptic cone curvature into the Newton Hessian.
             add_sparse_jtj_lower(
                 &mut self.factor,
-                &self.rows,
-                nv,
-                &self.constraint_columns,
-                &hessian_diagonal,
-                &island.rows,
-                dofs,
+                &self.island_jacobian,
+                &self.prepared_hessian_diagonal,
+                dofs.len(),
+                &mut self.jtj_super_suffix,
+                &mut self.jtj_buffer,
             );
             for (i, &row) in dofs.iter().enumerate() {
                 for (j, &column) in dofs[..=i].iter().enumerate() {
@@ -6489,7 +6997,7 @@ impl Data {
                 ltj.fill(0.);
                 for row in 0..dimension {
                     let row_id = island.rows[start + row];
-                    let jacobian = &self.rows[row_id * nv..(row_id + 1) * nv];
+                    let jacobian = &self.jacobian.dense()[row_id * nv..(row_id + 1) * nv];
                     for column in 0..=row {
                         let target = &mut ltj[column * nnz..(column + 1) * nnz];
                         let scale = lower[(row, column)];
@@ -6582,17 +7090,21 @@ impl Data {
         let dofs = &island.dofs;
         let nv = self.qvel.len();
         let candidate = &self.candidate[..dofs.len()];
-        let index_in_island = |dof| island_index(dofs, &self.island_indices, dof);
-        let mut full_step = vec![0.; self.qvel.len()];
-        for (&dof, &step) in dofs.iter().zip(candidate) {
-            full_step[dof] = step;
-        }
+        let dense = uses_dense_jacobian(model);
+        // The global-length search vector is only needed by dense products.
+        let full_step = (dense || physical_mass.is_some() || cfg!(test)).then(|| {
+            let mut full_step = vec![0.; self.qvel.len()];
+            for (&dof, &step) in dofs.iter().zip(candidate) {
+                full_step[dof] = step;
+            }
+            full_step
+        });
         #[cfg(test)]
         if std::env::var_os("MUJOCO_PARITY_TRACE_CG_VECTOR").is_some() {
             println!(
                 "PARITY_RUST_PRIMAL_SEARCH_VECTOR\tisland_dof={:?}\titeration={iteration}\t{:?}",
                 dofs.first(),
-                &full_step
+                full_step.as_ref().unwrap()
             );
         }
         // MuJoCo packs each island into a local context. Its PrimalSearch
@@ -6603,16 +7115,15 @@ impl Data {
             return (0., 0.);
         }
         debug_assert!(self.primal_cache_valid);
-        let mass_acceleration = self.primal_momentum.clone();
         let local_mass_step = if physical_mass.is_none() {
             self.primal_island_mass_product(dofs, candidate)
         } else {
-            let mass_step = self.primal_mass_product(&full_step, physical_mass);
+            let mass_step = self.primal_mass_product(full_step.as_ref().unwrap(), physical_mass);
             dofs.iter().map(|&dof| mass_step[dof]).collect::<Vec<_>>()
         };
         let local_mass_acceleration = dofs
             .iter()
-            .map(|&dof| mass_acceleration[dof])
+            .map(|&dof| self.primal_momentum[dof])
             .collect::<Vec<_>>();
         let local_smooth_force = dofs
             .iter()
@@ -6622,15 +7133,11 @@ impl Data {
         for (_row_index, (&id, (_, _, direction))) in
             island.rows.iter().zip(&mut self.line_rows).enumerate()
         {
-            let row = &self.rows[id * nv..(id + 1) * nv];
-            let columns = self.constraint_columns[id]
-                .iter()
-                .copied()
-                .filter(|&column| index_in_island(column).is_some());
-            *direction = if uses_dense_jacobian(model) {
-                dense_island_dot(dofs, row, &full_step)
+            *direction = if dense {
+                let row = &self.jacobian.dense()[id * nv..(id + 1) * nv];
+                dense_island_dot(dofs, row, full_step.as_ref().unwrap())
             } else {
-                mujoco_sparse_dot(columns, row, &full_step)
+                self.island_jacobian.row_dot(_row_index, candidate)
             };
             #[cfg(test)]
             if std::env::var_os("MUJOCO_PARITY_TRACE_LS_ROWS").is_some() {
@@ -6638,6 +7145,7 @@ impl Data {
                     "PARITY_DETAIL_RUST_LINE_COLUMNS\t{_row_index}\t{:?}",
                     &self.constraint_columns[id]
                 );
+                let row = self.jacobian.row(id);
                 for &column in &self.constraint_columns[id] {
                     println!(
                         "PARITY_DETAIL_RUST_LINE_JVAL\t{_row_index}\t{column}\t{:.17e}",
@@ -6808,7 +7316,6 @@ impl Data {
     }
 
     fn constraint_cost(&self, acceleration: &[f64]) -> f64 {
-        let nv = acceleration.len();
         let mut cost = 0.;
         let mut i = 0;
         while i < self.constraints.len() {
@@ -6817,14 +7324,21 @@ impl Data {
             if dimension > 1 {
                 cost += elliptic::evaluate_block(
                     &self.constraints[i..i + dimension],
-                    &self.rows[i * nv..(i + dimension) * nv],
+                    &self.jacobian.rows_slice(i, dimension),
                     acceleration,
                 )
                 .cost;
             } else {
-                cost += constraint.cost(
-                    dot(&self.rows[i * nv..(i + 1) * nv], acceleration) - constraint.acceleration,
-                );
+                // `constraint_columns` lists the row's nonzeros in ascending
+                // order, so this matches the dense sequential dot for finite
+                // accelerations: the skipped products are exact zeros.
+                let product = match self.constraint_columns.get(i) {
+                    Some(columns) if self.constraint_columns.len() == self.constraints.len() => {
+                        self.jacobian.dot_columns(i, columns, acceleration)
+                    }
+                    _ => dot(&self.jacobian.rows_slice(i, 1), acceleration),
+                };
+                cost += constraint.cost(product - constraint.acceleration);
             }
             i += dimension;
         }
@@ -7297,7 +7811,22 @@ impl Data {
         }
         self.warmstart.copy_from_slice(&self.qacc);
         self.time += dt;
-        self.position_frames(model, false);
+        self.frames_after_step = false;
+        let motion = self.motion.clone();
+        let speeds: Vec<_> = self.tendons.iter().map(|t| t.speed).collect();
+        self.update_frames(model, false);
+        // Keep this pass's velocity outputs for reuse, then roll them back as
+        // `position_frames` does until fwd_velocity is requested.
+        self.frames_motion.clone_from(&self.motion);
+        self.frames_tendon_speeds.clear();
+        self.frames_tendon_speeds
+            .extend(self.tendons.iter().map(|t| t.speed));
+        self.motion = motion;
+        for (tendon, speed) in self.tendons.iter_mut().zip(speeds) {
+            tendon.speed = speed;
+        }
+        self.frames_qvel.copy_from_slice(&self.qvel);
+        self.frames_after_step = true;
         Ok(())
     }
 
@@ -7365,16 +7894,37 @@ impl Data {
             // At finite solver tolerance, the constraint forces need not
             // balance M*qacc exactly. The implicit update uses the forces.
             self.candidate.copy_from_slice(&self.smooth_force);
-            for (row, &force) in self.rows.chunks_exact(n).zip(&self.dual_force) {
-                for (target, &jacobian) in self.candidate.iter_mut().zip(row) {
-                    *target += force * jacobian;
+            // Without -0 in the start values or non-finite forces, adding a
+            // force times an unstored zero never changes an entry, so sparse
+            // rows can skip them.
+            let skip_zeros = self.jacobian.is_sparse()
+                && self
+                    .candidate
+                    .iter()
+                    .all(|value| value.to_bits() != (-0f64).to_bits())
+                && self.dual_force.iter().all(|force| force.is_finite());
+            let rows = self.jacobian.rows().min(self.dual_force.len());
+            for (row, &force) in self.dual_force.iter().enumerate().take(rows) {
+                if skip_zeros {
+                    let candidate = &mut self.candidate;
+                    self.jacobian.for_each_stored(row, |column, jacobian| {
+                        candidate[column] += force * jacobian;
+                    });
+                } else {
+                    for (target, &jacobian) in self
+                        .candidate
+                        .iter_mut()
+                        .zip(self.jacobian.rows_slice(row, 1).iter())
+                    {
+                        *target += force * jacobian;
+                    }
                 }
             }
             let mut i = self.dual_force.len();
             while i < self.constraints.len() {
                 let constraint = self.constraints[i];
                 let dimension = constraint.block_len();
-                let rows = &self.rows[i * n..(i + dimension) * n];
+                let rows = &*self.jacobian.rows_slice(i, dimension);
                 if dimension > 1 {
                     let cone = elliptic::evaluate_block(
                         &self.constraints[i..i + dimension],
@@ -7418,7 +7968,12 @@ impl Data {
             } else {
                 Vec::new()
             };
-            self.inertia_factor.factor(&mut self.factor)?;
+            // Explicit Euler only adds diagonal damping to M, so the tree
+            // pattern still holds every nonzero.
+            let pattern = (method == Integrator::Euler && self.mass_pattern_exact)
+                .then_some(self.mass_pattern.as_slice());
+            self.inertia_factor
+                .factor_with_pattern(&mut self.factor, pattern)?;
             self.inertia_factor.solve(&self.factor, &mut self.candidate);
             for (dof, acceleration) in free {
                 self.candidate[dof..dof + 6].copy_from_slice(acceleration.as_slice());
@@ -8313,7 +8868,7 @@ mod tests {
         }
         for vector in vectors {
             let upstream = native.mul_jac_vec(&vector);
-            for (row_index, row) in rust.rows.chunks_exact(nv).enumerate() {
+            for (row_index, row) in rust.jacobian.dense().chunks_exact(nv).enumerate() {
                 let columns = rust
                     .constraint_columns
                     .get(row_index)
@@ -8584,14 +9139,26 @@ mod tests {
         }
 
         let mut rust_result = DMatrix::zeros(column_count, column_count);
+        let mut jacobian = constraint_jacobian::ConstraintJacobian::default();
+        jacobian.reset(column_count, true);
+        for row in dense_jacobian.chunks_exact(column_count) {
+            jacobian.push(row);
+        }
+        let mut island_jacobian = IslandJacobian::default();
+        island_jacobian.build(
+            &(0..row_count).collect::<Vec<_>>(),
+            column_count,
+            Some,
+            &row_columns,
+            &jacobian,
+        );
         add_sparse_jtj_lower(
             &mut rust_result,
-            &dense_jacobian,
-            column_count,
-            &row_columns,
+            &island_jacobian,
             &diagonal,
-            &(0..row_count).collect::<Vec<_>>(),
-            &(0..column_count).collect::<Vec<_>>(),
+            column_count,
+            &mut Vec::new(),
+            &mut Vec::new(),
         );
         for row in 0..column_count {
             for column in 0..=row {
@@ -8795,7 +9362,7 @@ mod tests {
                     constraint.kind.is_contact()
                         && rust.constraint_structural_columns[row]
                             .iter()
-                            .any(|&column| rust.rows[row * nv + column] == 0.)
+                            .any(|&column| rust.jacobian.dense()[row * nv + column] == 0.)
                 }),
             "fixture should include zero-valued structural contact columns"
         );
@@ -9436,4 +10003,49 @@ fn island_index(dofs: &[usize], indices: &[usize], dof: usize) -> Option<usize> 
     // against the island so an index from a prior island cannot be reused.
     let index = indices[dof];
     (dofs.get(index) == Some(&dof)).then_some(index)
+}
+
+/// Append the indices of entries whose bits are nonzero (so `-0.` counts),
+/// in ascending order, skipping all-zero blocks.
+fn push_nonzero_bit_columns(values: &[f64], columns: &mut Vec<usize>) {
+    const BLOCK: usize = 8;
+    let mut blocks = values.chunks_exact(BLOCK);
+    let mut offset = 0;
+    for block in &mut blocks {
+        if block.iter().fold(0u64, |any, value| any | value.to_bits()) != 0 {
+            columns.extend(
+                (0..BLOCK)
+                    .filter(|&j| block[j].to_bits() != 0)
+                    .map(|j| offset + j),
+            );
+        }
+        offset += BLOCK;
+    }
+    let tail = blocks.remainder();
+    columns.extend(
+        (0..tail.len())
+            .filter(|&j| tail[j].to_bits() != 0)
+            .map(|j| offset + j),
+    );
+}
+
+/// Append the indices of nonzero entries in ascending order. Constraint rows
+/// are dense over all DOFs but mostly zero, so all-zero blocks are skipped
+/// with a check the compiler can vectorize.
+fn push_nonzero_columns(values: &[f64], columns: &mut Vec<usize>) {
+    const BLOCK: usize = 8;
+    let mut blocks = values.chunks_exact(BLOCK);
+    let mut offset = 0;
+    for block in &mut blocks {
+        if block.iter().fold(false, |any, &value| any | (value != 0.)) {
+            columns.extend((0..BLOCK).filter(|&j| block[j] != 0.).map(|j| offset + j));
+        }
+        offset += BLOCK;
+    }
+    let tail = blocks.remainder();
+    columns.extend(
+        (0..tail.len())
+            .filter(|&j| tail[j] != 0.)
+            .map(|j| offset + j),
+    );
 }

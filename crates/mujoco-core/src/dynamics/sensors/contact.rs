@@ -142,6 +142,7 @@ impl Data {
                         geometry.objects,
                         geometry.rods,
                         &mut columns,
+                        true,
                     );
                     columns.into_iter().zip(&self.qvel).fold(
                         (Vec3::zeros(), Vec3::zeros()),

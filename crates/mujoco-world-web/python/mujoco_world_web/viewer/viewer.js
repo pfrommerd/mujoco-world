@@ -212,7 +212,27 @@ function bindControls() {
   });
 }
 
+// The repository's group convention (content/robots/groups.ts).
+const GROUP_NAMES = ["0 · visual + collision", "1 · visual", "2", "3 · collision", "4 · markers", "5 · sites"];
+
+function populateGroups() {
+  const shown = viewer.groups();
+  element("group-toggles").replaceChildren(...GROUP_NAMES.map((name, group) => {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean(shown[group]);
+    input.addEventListener("change", () => {
+      viewer.set_group(group, input.checked);
+      dirty = true;
+    });
+    label.append(input, name);
+    return label;
+  }));
+}
+
 function populateControls() {
+  populateGroups();
   camera.replaceChildren(new Option("Orbit", -1));
   viewer.camera_names().forEach((name, index) => camera.add(new Option(name || `Camera ${index+1}`, index)));
   camera.value = viewer.camera_index();
@@ -256,7 +276,7 @@ function populateControls() {
   }
   element("actuators").hidden = inputs.length === 0;
   element("task").hidden = !viewer.has_task();
-  element("sidebar").hidden = !inputs.length && !viewer.has_task();
+  element("sidebar").hidden = false;
 
   observing = false;
   image.textContent = "Show image observation";

@@ -77,7 +77,11 @@ Drag to orbit, scroll to zoom, and Shift-drag a movable body during playback
 to apply a force. The viewer displays task observations, reward, success,
 sub-goals, and termination from the current state. The browser runs the same
 Rust task evaluator as Python, so a reset seed produces the same episode in
-both. A task camera and its geom groups apply to the separate image observation.
+both. A task camera applies to the separate image observation. The **Geometry
+groups** panel toggles MuJoCo's six groups in the main view. Like MuJoCo,
+groups 0–2 start shown and 3–5 hidden, so collision-only geoms (group 3) are
+hidden until you enable them. Image observations always use the defaults. See
+[geometry groups](../content/README.md#geometry-groups).
 
 ### Play PushT and Panda with the keyboard
 

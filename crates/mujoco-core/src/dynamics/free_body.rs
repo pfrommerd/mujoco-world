@@ -182,7 +182,8 @@ impl Data {
                             columns.iter().any(|column| slots.contains(column))
                         }))
                     || self
-                        .rows
+                        .jacobian
+                        .dense()
                         .chunks_exact(self.qvel.len())
                         .any(|row| row[slots.clone()].iter().any(|&entry| entry != 0.)))
             {

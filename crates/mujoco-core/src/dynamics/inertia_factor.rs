@@ -4,7 +4,7 @@ use nalgebra::DMatrix;
 /// Elimination can fill gaps inside a row, but cannot add entries before the
 /// row's first nonzero. The factor itself stays in the simulation's scratch
 /// matrix, which is also used to assemble dense constraint subproblems.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct InertiaFactor {
     first: Vec<usize>,
     below: Vec<Vec<usize>>,
@@ -138,6 +138,16 @@ impl InertiaFactor {
         self.factor_prefix(matrix, matrix.nrows())
     }
 
+    /// `factor` for a matrix whose lower-triangle nonzeros all lie in
+    /// `pattern` (ascending columns per row).
+    pub(super) fn factor_with_pattern(
+        &mut self,
+        matrix: &mut DMatrix<f64>,
+        pattern: Option<&[Vec<usize>]>,
+    ) -> Result<(), String> {
+        self.factor_prefix_with_pattern(matrix, matrix.nrows(), pattern)
+    }
+
     /// Fall back to MuJoCo's reverse LDL elimination when the ordinary
     /// profile factorization encounters a small pivot. Preserve the original
     /// inertia for callers and report the first clamped DOF in reverse order.
@@ -147,12 +157,21 @@ impl InertiaFactor {
         mass: &DMatrix<f64>,
         physical: bool,
     ) -> Result<Option<usize>, String> {
+        self.factor_mass_with_pattern(matrix, mass, physical, None)
+    }
+
+    pub(super) fn factor_mass_with_pattern(
+        &mut self,
+        matrix: &mut DMatrix<f64>,
+        mass: &DMatrix<f64>,
+        physical: bool,
+        pattern: Option<&[Vec<usize>]>,
+    ) -> Result<Option<usize>, String> {
         let n = mass.nrows();
-        let result = if physical {
-            self.factor_physical(matrix, n)
-        } else {
-            self.factor(matrix)
-        };
+        let result = self.factor_prefix_with_pattern(matrix, n, pattern);
+        if physical && result.is_ok() {
+            self.physical_diagonal = true;
+        }
         if result.is_ok() {
             return Ok(None);
         }
@@ -193,6 +212,7 @@ impl InertiaFactor {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn factor_physical(
         &mut self,
         matrix: &mut DMatrix<f64>,
@@ -208,6 +228,15 @@ impl InertiaFactor {
         matrix: &mut DMatrix<f64>,
         size: usize,
     ) -> Result<(), String> {
+        self.factor_prefix_with_pattern(matrix, size, None)
+    }
+
+    fn factor_prefix_with_pattern(
+        &mut self,
+        matrix: &mut DMatrix<f64>,
+        size: usize,
+        pattern: Option<&[Vec<usize>]>,
+    ) -> Result<(), String> {
         self.reverse_ldlt = false;
         self.physical_diagonal = false;
         self.newton = false;
@@ -220,11 +249,28 @@ impl InertiaFactor {
         for rows in &mut self.below {
             rows.clear();
         }
-        // The matrix is column-major. Discover the profile in storage order.
-        for column in 0..size {
-            for row in column + 1..size {
-                if self.first[row] == row && matrix[(row, column)] != 0. {
+        // The matrix is column-major. Discover the profile in storage order,
+        // reading each column as a contiguous slice.
+        if let Some(pattern) = pattern.filter(|pattern| pattern.len() >= size) {
+            // Same first nonzero column per row, read from the known support.
+            for row in 0..size {
+                if let Some(&column) = pattern[row]
+                    .iter()
+                    .take_while(|&&column| column < row)
+                    .find(|&&column| matrix[(row, column)] != 0.)
+                {
                     self.first[row] = column;
+                }
+            }
+        } else {
+            let stride = matrix.nrows();
+            let storage = matrix.as_slice();
+            for column in 0..size {
+                let values = &storage[column * stride..column * stride + size];
+                for row in column + 1..size {
+                    if self.first[row] == row && values[row] != 0. {
+                        self.first[row] = column;
+                    }
                 }
             }
         }
@@ -303,6 +349,40 @@ impl InertiaFactor {
         self.newton_dense = false;
         self.reverse_ldlt = false;
         self.physical_diagonal = false;
+        // Most constraint islands are a single DOF. The general symbolic pass
+        // then yields one row with one column and a lone supernode, and the
+        // numeric pass reduces to the diagonal check below. Skip building the
+        // general structures; the factor is identical.
+        #[cfg(test)]
+        let single = original.is_none()
+            && std::env::var_os("MUJOCO_PARITY_TRACE_HESSIAN_PATTERN").is_none()
+            && std::env::var_os("MUJOCO_PARITY_COMPARE_HESSIAN_FFI").is_none();
+        #[cfg(not(test))]
+        let single = true;
+        if single && size == 1 {
+            let mut diagonal = matrix[(0, 0)];
+            if !diagonal.is_finite() {
+                return Err("MuJoCo Newton Hessian is singular".into());
+            }
+            if diagonal < 1e-15 {
+                diagonal = 1e-15;
+            }
+            let reset = |rows: &mut Vec<Vec<usize>>| {
+                rows.truncate(1);
+                rows.resize_with(1, Vec::new);
+                rows[0].clear();
+                rows[0].push(0);
+            };
+            reset(&mut self.newton_cols);
+            reset(&mut self.newton_transpose);
+            self.newton_values.truncate(1);
+            self.newton_values.resize_with(1, Vec::new);
+            self.newton_values[0].clear();
+            self.newton_values[0].push(diagonal.sqrt());
+            self.newton_supernodes.clear();
+            self.newton_supernodes.push(1);
+            return Ok(());
+        }
         // The symbolic elimination walk consumes the upper triangle, while
         // numeric factor initialization consumes the lower triangle. Keep
         // these separate: combining them makes the no-fill test inspect a
@@ -2144,5 +2224,41 @@ mod native_ffi_tests {
                 "solve mismatch at index {index}: native {native:.17e}, Rust {rust:.17e}, error {error:.3e}"
             );
         }
+    }
+}
+
+// Field-wise `clone_from` lets the Newton solver copy a factor every
+// iteration while reusing the destination's allocations.
+impl Clone for InertiaFactor {
+    fn clone(&self) -> Self {
+        Self {
+            first: self.first.clone(),
+            below: self.below.clone(),
+            inverse_diagonal: self.inverse_diagonal.clone(),
+            row_values: self.row_values.clone(),
+            physical_diagonal: self.physical_diagonal,
+            reverse_ldlt: self.reverse_ldlt,
+            newton: self.newton,
+            newton_dense: self.newton_dense,
+            newton_cols: self.newton_cols.clone(),
+            newton_values: self.newton_values.clone(),
+            newton_transpose: self.newton_transpose.clone(),
+            newton_supernodes: self.newton_supernodes.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.first.clone_from(&source.first);
+        self.below.clone_from(&source.below);
+        self.inverse_diagonal.clone_from(&source.inverse_diagonal);
+        self.row_values.clone_from(&source.row_values);
+        self.physical_diagonal = source.physical_diagonal;
+        self.reverse_ldlt = source.reverse_ldlt;
+        self.newton = source.newton;
+        self.newton_dense = source.newton_dense;
+        self.newton_cols.clone_from(&source.newton_cols);
+        self.newton_values.clone_from(&source.newton_values);
+        self.newton_transpose.clone_from(&source.newton_transpose);
+        self.newton_supernodes.clone_from(&source.newton_supernodes);
     }
 }

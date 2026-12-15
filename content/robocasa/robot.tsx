@@ -9,6 +9,7 @@
 //   <body name="robot0_mount" pos={pos} quat={quat}><PandaOmron/></body>
 import {load, rename, remove, update, withChildren, task, e, inline} from "mjcf";
 import Panda, {observeArm} from "@robots/panda";
+import {standardGroups} from "@robots/groups.ts";
 
 export const PREFIX = "robot0_";
 export const BASE = "mobilebase0_";
@@ -34,7 +35,8 @@ function into(node: MjcfElement, name: string, children: unknown[]): MjcfElement
 }
 
 export default inline(function PandaOmron({props: {home = KITCHEN_HOME, noise = 0.02, torso = 0}}) {
-  let base = rename(load("@robocasa/assets/robosuite-assets/bases/omron_mobile_base.xml"), BASE);
+  // robosuite groups; inertia from group 0 as in the RoboCasa kitchen it joins.
+  let base = rename(standardGroups(load("@robocasa/assets/robosuite-assets/bases/omron_mobile_base.xml"), [1], {inertia: [0, 0]}), BASE);
   base = update(base, "geom", BASE + "fixed_support", {name: BASE + "fixed_support_visual"});
   base = update(base, "geom", BASE + "support", {name: BASE + "support_visual"});
   // Velocity/torque actuators give way to position servos (absolute targets).

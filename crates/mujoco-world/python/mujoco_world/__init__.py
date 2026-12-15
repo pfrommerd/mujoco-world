@@ -25,11 +25,15 @@ ObservationMode: TypeAlias = Literal["state", "image", "both"]
 
 
 class Rendering(Protocol):
-    """Produce an image observation from the current MuJoCo state."""
+    """Produce an image observation from the current MuJoCo state.
+
+    Show geometry groups 0-2 and hide 3-5, MuJoCo's default `mjvOption`: the content
+    keeps visual geoms in groups 0 and 1 and collision-only geoms in group 3.
+    """
 
     def __call__(
         self, model: mujoco.MjModel, data: mujoco.MjData, *,
-        camera: str | None, width: int, height: int, groups: tuple[int, ...] | None,
+        camera: str | None, width: int, height: int,
     ) -> np.ndarray: ...
 
 

@@ -3,6 +3,7 @@
 // priority (SimReady, then RoboCasa, then procedural); the instance records which
 // source it came from so splits can hold one out.
 import {load, exists} from "mjcf";
+import {COLLISION} from "@robots/groups.ts";
 import INDEX from "@robocasa/data/objects_index.js";
 import {Obj, Source} from "./object.ts";
 import {PROCEDURAL} from "./procedural.tsx";
@@ -192,13 +193,13 @@ function fromRobocasa(id: string, category: string, tags: string[], rel: string,
       visual++;
       o.part.mesh(meshes.get(a.mesh)!, {material: a.material ? mats.get(a.material) : undefined, collide: false, group: 1});
     } else {
-      o.part.mesh(meshes.get(a.mesh)!, {rgba: [0.5, 0.5, 0.5, 0], group: 3, density: 400, friction: [0.95, 0.3, 0.1]});
+      o.part.mesh(meshes.get(a.mesh)!, {...COLLISION, density: 400, friction: [0.95, 0.3, 0.1]});
       solid++;
     }
   }
   if (!visual) return undefined;
   // Some models ship without collision meshes: collide as their bounding box.
-  if (!solid) o.part.box(o.offset, o.half, {rgba: [0.5, 0.5, 0.5, 0], group: 3, density: 400, friction: [0.95, 0.3, 0.1]});
+  if (!solid) o.part.box(o.offset, o.half, {...COLLISION, density: 400, friction: [0.95, 0.3, 0.1]});
   if (tags.includes("container") || tags.includes("receptacle")) {
     o.region("interior", "container", [o.offset[0], o.offset[1], o.offset[2] + o.half[2] * 0.15], [o.half[0] * 0.55, o.half[1] * 0.55, o.half[2] * 0.75], [category, "container"]);
   }

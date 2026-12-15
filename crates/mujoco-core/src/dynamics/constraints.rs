@@ -61,14 +61,15 @@ impl Data {
             return Err("mj_stackAlloc: out of memory, stack overflow during constraint counting".into());
         }
         let nnz = if dense {
-            self.rows.len()
+            self.jacobian.dense().len()
         } else {
             self.constraint_structural_columns
                 .iter()
-                .zip(self.rows.chunks_exact(model.nv.max(1)))
-                .map(|(columns, row)| {
+                .enumerate()
+                .take(self.jacobian.rows())
+                .map(|(row, columns)| {
                     if columns.is_empty() {
-                        row.iter().filter(|&&entry| entry != 0.).count()
+                        self.jacobian.nonzero_count(row)
                     } else {
                         columns.len()
                     }
@@ -242,12 +243,12 @@ impl Data {
         Ok(())
     }
 
-    fn truncate_uninstantiated_constraints(&mut self, model: &super::Model, rows: usize) {
+    fn truncate_uninstantiated_constraints(&mut self, _model: &super::Model, rows: usize) {
         if rows == 0 {
             self.clear_solver_rows();
         } else {
             self.constraints.truncate(rows);
-            self.rows.truncate(rows * model.nv);
+            self.jacobian.truncate(rows);
             self.constraint_structural_columns.truncate(rows);
             self.dual_force.resize(rows, 0.);
             self.wrench_rows.equalities.retain(|equality| {
@@ -357,7 +358,7 @@ impl Data {
         for (row, (columns, values)) in self
             .constraint_structural_columns
             .iter()
-            .zip(self.rows.chunks_exact(model.nv))
+            .zip(self.jacobian.dense().chunks_exact(model.nv))
             .enumerate()
         {
             let mut add_column = |column: usize| {
@@ -448,7 +449,7 @@ impl Data {
         let discrete = model.integrator == super::Integrator::Discrete;
         for id in 0..self.constraints.len() {
             let row = self.constraints[id];
-            let jacobian = &self.rows[id * model.nv..(id + 1) * model.nv];
+            let jacobian = &self.jacobian.dense()[id * model.nv..(id + 1) * model.nv];
             let columns = &self.constraint_structural_columns[id];
             let velocity = row.surface_velocity
                 + if dense {
@@ -520,11 +521,13 @@ impl Data {
                 _ => 1,
             };
             let start = id * model.nv;
-            self.joint_row.copy_from_slice(&self.rows[start..start + model.nv]);
+            self.joint_row
+                .copy_from_slice(&self.jacobian.dense()[start..start + model.nv]);
             let weight = self.constraint_inverse_weight(model, first.approximate_weight);
             let minimum = (1. - 0.9999) * weight / 0.9999;
-            let mut regularizer = (((1. - first.impedance) * weight / first.impedance)
-                .max(1e-15) * first.reference_scale).max(minimum);
+            let mut regularizer = (((1. - first.impedance) * weight / first.impedance).max(1e-15)
+                * first.reference_scale)
+                .max(minimum);
             if let ConstraintKind::ContactPyramid(scale) = first.kind {
                 regularizer *= scale;
             }
@@ -581,7 +584,7 @@ impl Data {
 
     pub(crate) fn constraint_jacobian(&self) -> crate::SparseJacobian {
         let mut result = crate::SparseJacobian::new(self.qvel.len(), self.nefc());
-        for row in self.rows.chunks_exact(self.qvel.len().max(1)) {
+        for row in self.jacobian.dense().chunks_exact(self.qvel.len().max(1)) {
             result.push(row.iter().copied().enumerate());
         }
         result
