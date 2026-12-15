@@ -22,7 +22,10 @@ export function buildArch(plan: Floorplan, look: Look, rand: Rand): Arch {
   // Floors per room, with optional rugs.
   for (const r of plan.rooms) {
     const [x0, y0, x1, y1] = r.cell;
-    const floor = r.type === "bathroom" || r.type === "laundry" ? look.role("bath_tile", r.id) : look.role("floor", r.id);
+    const floor = r.type === "bathroom" || r.type === "laundry" ? look.role("bath_tile", r.id)
+      : r.type === "workshop" || r.type === "stockroom" || r.type === "commercial_kitchen" ? look.role("utility_floor", r.id)
+      : r.type === "retail" || r.type === "clinic" ? look.role("commercial_floor", r.id)
+      : look.role("floor", r.id);
     root.box([(x0 + x1) / 2, (y0 + y1) / 2, -0.01], [(x1 - x0) / 2, (y1 - y0) / 2, 0.01], {material: floor, name: `floor_${r.id}`});
     if ((r.type === "living" || r.type === "bedroom") && rand.fork("rug" + r.id).bool(0.6)) {
       const [ix0, iy0, ix1, iy1] = r.inner;
@@ -46,8 +49,14 @@ function buildWall(root: Part, w: Wall, look: Look, rooms: Map<string, Room>, he
   const nx = -uy, ny = ux;
   const yaw = yawOf(ux, uy);
   const quat = [Math.cos(yaw / 2), 0, 0, Math.sin(yaw / 2)];
-  const leftMat = w.left ? look.role(rooms.get(w.left)?.type === "bathroom" ? "bath_tile" : "wall", w.left) : look.role("wall", "exterior");
-  const rightMat = w.right ? look.role(rooms.get(w.right)?.type === "bathroom" ? "bath_tile" : "wall", w.right) : look.role("wall", "exterior");
+  const wallMaterial = (id?: string) => {
+    const type = id ? rooms.get(id)?.type : undefined;
+    const role = type === "bathroom" ? "bath_tile"
+      : type === "clinic" || type === "commercial_kitchen" || type === "retail" ? "commercial_wall"
+      : "wall";
+    return look.role(role, id ?? "exterior");
+  };
+  const leftMat = wallMaterial(w.left), rightMat = wallMaterial(w.right);
   const t = WALL_T / 2;
   // Extend exterior walls by half a thickness so corners close.
   const ext = w.exterior ? t : 0;

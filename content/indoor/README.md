@@ -185,7 +185,14 @@ uv run --package mujoco-world python content/fetch.py            # RoboCasa, rob
 uv run --no-project --with usd-core --with trimesh --with coacd --with pillow \
     --with scipy --with networkx --with fast-simplification python -I content/indoor/tools/simready.py
 uv run --package mujoco-world python content/indoor/tools/index_assets.py
+uv run --no-project --with pillow --with numpy python -I content/indoor/tools/pbr.py
 ```
+
+`pbr.py` installs optional CC0 Poly Haven maps and skyboxes. Large surfaces use
+installed maps when available; missing maps fall back without blocking generation.
+Commercial kitchens use steel finishes, workshops and stockrooms use utility
+floors, and retail and clinic rooms use tile. These finishes are also available
+under the procedural asset policy, without image maps or a skybox.
 
 `simready.py` scrapes NVIDIA's public SimReady index, keeps classes that map to
 benchmark categories or furniture, converts USD to OBJ (metres, z up, bottom-centre

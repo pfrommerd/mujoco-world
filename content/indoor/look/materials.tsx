@@ -6,8 +6,13 @@
 // sampled rate. Every material has an rgba fallback; image textures come from the
 // fetched RoboCasa texture sets when they are installed, and MuJoCo's builtin
 // procedural textures otherwise.
+//
+// Every family has scalar metallic/roughness. Optional CC0 assets add layered maps
+// for large surfaces and an outdoor skybox behind windows.
 import {exists} from "mjcf";
 import TEXTURES from "../data/textures.ts";
+import PBR_MAPS_DATA from "../data/pbr.ts";
+import SKYBOXES_DATA from "../data/skyboxes.ts";
 import {Rand} from "../lib/rand.ts";
 import {hsv, r4, values} from "../lib/math.ts";
 
@@ -16,10 +21,10 @@ export type Family =
   | "glass" | "fabric" | "rubber" | "paper" | "plaster" | "brick" | "concrete" | "carpet";
 
 export type Role =
-  | "floor" | "wall" | "accent_wall" | "baseboard" | "cabinet" | "cabinet_alt" | "counter"
+  | "floor" | "utility_floor" | "wall" | "accent_wall" | "baseboard" | "cabinet" | "cabinet_alt" | "counter"
   | "hardware" | "appliance" | "appliance_trim" | "furniture" | "furniture_alt" | "fabric"
   | "upholstery" | "door" | "window_frame" | "glass" | "metal" | "porcelain" | "rubber"
-  | "plastic" | "bath_tile" | "shelf" | "office" | "rug";
+  | "plastic" | "bath_tile" | "shelf" | "office" | "rug" | "commercial_floor" | "commercial_wall";
 
 type Spec = {family: Family; h: [number, number]; s: [number, number]; v: [number, number]};
 type Style = {name: string; roles: Partial<Record<Role, Spec[]>>};
@@ -31,6 +36,10 @@ const STEEL = S("metal", [0.55, 0.62], [0.02, 0.08], [0.6, 0.85]);
 
 const BASE: Record<Role, Spec[]> = {
   floor: [...WOODS, S("tile", [0, 1], [0, 0.15], [0.5, 0.9]), S("stone", [0.05, 0.12], [0.05, 0.25], [0.4, 0.8])],
+  // Sealed concrete or quarry tile: workshops, stockrooms and commercial kitchens.
+  utility_floor: [S("concrete", [0, 1], [0, 0.05], [0.4, 0.75]), S("tile", [0, 1], [0, 0.12], [0.45, 0.8])],
+  commercial_floor: [S("tile", [0.08, 0.16], [0.01, 0.09], [0.62, 0.86])],
+  commercial_wall: [NEUTRAL([0.86, 0.96])],
   wall: [NEUTRAL([0.75, 0.97]), S("plaster", [0.08, 0.14], [0.05, 0.2], [0.7, 0.95])],
   accent_wall: [S("painted", [0, 1], [0.15, 0.45], [0.35, 0.8]), S("brick", [0.02, 0.06], [0.4, 0.6], [0.35, 0.6])],
   baseboard: [NEUTRAL([0.85, 1])],
@@ -79,8 +88,16 @@ const ROLE_IMAGES: Partial<Record<Role, string[]>> = {
   floor: ["gen_floor"], wall: ["gen_wall"], cabinet: ["gen_cabinet"], counter: ["gen_counter"],
 };
 
-type Material = {name: string; rgba: number[]; texture?: string; texrepeat?: number[]; specular: number; shininess: number; reflectance?: number};
+type Material = {
+  name: string; rgba: number[]; texture?: string; texrepeat?: number[]; specular: number; shininess: number;
+  reflectance?: number; metallic: number; roughness: number; texuniform?: boolean;
+  layers?: {role: string; texture: string}[];
+};
 type Texture = {name: string; file?: string; builtin?: string; rgb1?: number[]; rgb2?: number[]; mark?: string; random?: number; width?: number; height?: number};
+const MAP_ROLES = ["rgb", "roughness", "metallic", "normal"] as const;
+type MapRole = typeof MAP_ROLES[number];
+type PbrSet = {name: string; rgb: string} & Partial<Record<Exclude<MapRole, "rgb">, string>>;
+type Skybox = {name: string; file: string; mood: string};
 
 const SURFACE: Record<Family, [number, number, number]> = {
   // specular, shininess, reflectance
@@ -90,10 +107,27 @@ const SURFACE: Record<Family, [number, number, number]> = {
   plaster: [0.05, 0.1, 0], brick: [0.05, 0.1, 0], concrete: [0.1, 0.15, 0], carpet: [0, 0.02, 0],
 };
 
+// Physically-based metallic/roughness per family: what the surface actually is, for the
+// PBR renderer (the legacy renderer ignores both and keeps using specular/shininess).
+const PBR: Record<Family, [number, number]> = {
+  wood: [0, 0.55], laminate: [0, 0.4], painted: [0, 0.5], stone: [0, 0.3], tile: [0, 0.2],
+  metal: [1, 0.35], plastic: [0, 0.45], ceramic: [0, 0.15], glass: [0, 0.05], fabric: [0, 0.9],
+  rubber: [0, 0.85], paper: [0, 0.8], plaster: [0, 0.9], brick: [0, 0.9], concrete: [0, 0.8],
+  carpet: [0, 0.95],
+};
+
+// Roles whose surfaces are large enough to justify layered CC0 map sets.
+const TILED_ROLES: Role[] = ["floor", "utility_floor", "commercial_floor", "bath_tile", "wall", "accent_wall"];
+const PBR_ROLES: Role[] = [...TILED_ROLES, "counter"];
+const PBR_MAPS = PBR_MAPS_DATA as Partial<Record<Family, PbrSet[]>>;
+const SKYBOXES = SKYBOXES_DATA as Skybox[];
+
 export type LookOptions = {images?: boolean; style?: string};
 
 /// Distinct image texture files per world.
 const IMAGE_BUDGET = 16;
+/// Distinct CC0 PBR map sets per world (each set is up to four 1k maps).
+const PBR_BUDGET = 4;
 
 /// The materials of one world.
 export class Look {
@@ -105,6 +139,9 @@ export class Look {
   private textures = new Map<string, Texture>();
   private count = 0;
   private imageCount = 0;
+  private pbrSets: Partial<Record<Family, PbrSet[]>>;
+  private pbrUsed = new Set<string>();
+  private skybox?: Skybox;
 
   constructor(rand: Rand, options: LookOptions = {}) {
     this.rand = rand;
@@ -112,6 +149,12 @@ export class Look {
       ? (STYLES.find(s => s.name === options.style) ?? fail(`Unknown style ${options.style}`))
       : rand.choice(STYLES);
     this.images = options.images ?? imagesInstalled();
+    // PBR map sets stand on their own install check (tools/pbr.py); only an explicit
+    // images: false (the procedural asset policy) switches them off.
+    this.pbrSets = options.images === false ? {} : pbrInstalled();
+    // The lights are daylight-balanced; don't put a night or indoor plate outside.
+    const skies = options.images === false ? [] : SKYBOXES.filter(s => s.mood === "partly cloudy day" && exists(s.file));
+    if (skies.length) this.skybox = rand.fork("skybox").choice(skies);
   }
 
   /// The material for a role, shared by every caller in the same `scope` (a room or
@@ -138,8 +181,9 @@ export class Look {
     let name = this.assigned.get(key);
     if (!name) {
       const [specular, shininess, reflectance] = SURFACE[family];
+      const [metallic, roughness] = PBR[family];
       name = `mat_${label}_${this.count++}`;
-      this.materials.set(name, {name, rgba: rgba.map(r4), specular, shininess, reflectance: reflectance || undefined});
+      this.materials.set(name, {name, rgba: rgba.map(r4), specular, shininess, reflectance: reflectance || undefined, metallic, roughness});
       this.assigned.set(key, name);
     }
     return name;
@@ -157,22 +201,50 @@ export class Look {
     const alpha = spec.family === "glass" ? 0.3 : 1;
     const rgba = hsv(rand.float(...spec.h), rand.float(...spec.s), rand.float(...spec.v), alpha);
     const [specular, shininess, reflectance] = SURFACE[spec.family];
+    const [metallic, roughness] = PBR[spec.family];
     const name = `mat_${role}_${this.count++}`;
-    const material: Material = {name, rgba, specular, shininess, reflectance: reflectance || undefined};
-    const texture = this.texture(role, spec.family, rgba, rand);
-    if (texture) {
-      material.texture = texture.name;
-      const tile = ["floor", "bath_tile", "wall", "accent_wall"].includes(role);
-      material.texrepeat = tile ? [rand.float(0.6, 2), rand.float(0.6, 2)] : [1, 1];
-      // Image textures carry their own colour; tint them lightly toward the sample.
-      if (texture.file) material.rgba = rgba.map((c, i) => i === 3 ? c : r4(0.75 + 0.25 * c));
+    const material: Material = {name, rgba, specular, shininess, reflectance: reflectance || undefined, metallic, roughness};
+    material.layers = this.pbr(role, spec.family, rand);
+    const texture = material.layers ? undefined : this.texture(role, spec.family, rgba, rand);
+    material.texture = texture?.name;
+    if (material.layers || texture) {
+      material.texrepeat = TILED_ROLES.includes(role) ? [rand.float(0.6, 2), rand.float(0.6, 2)] : [1, 1];
+      // Uniform box mapping uses the thin wall depth for one texture axis on
+      // the vertical face. Map each face independently to avoid long streaks.
+      material.texuniform = role !== "wall" && role !== "accent_wall";
+      // Images carry their own colour; tint them lightly toward the sample.
+      if (material.layers || texture?.file) material.rgba = rgba.map((c, i) => i === 3 ? c : r4(0.75 + 0.25 * c));
     }
     this.materials.set(name, material);
     return name;
   }
 
+  /// Layered PBR maps for a big surface, when the family has installed sets and the
+  /// world is within its PBR budget; sets are shared across rooms like image textures.
+  private pbr(role: Role, family: Family, rand: Rand): {role: string; texture: string}[] | undefined {
+    if (!PBR_ROLES.includes(role)) return undefined;
+    const sets = this.pbrSets[family];
+    if (!sets?.length || !rand.bool(0.9)) return undefined;
+    let set = rand.choice(sets);
+    if (this.pbrUsed.size >= PBR_BUDGET) {
+      const used = sets.filter(s => this.pbrUsed.has(s.name));
+      if (!used.length) return undefined;
+      set = rand.choice(used);
+    } else {
+      this.pbrUsed.add(set.name);
+    }
+    return MAP_ROLES.flatMap(role => {
+      const file = set[role];
+      if (!file) return [];
+      const name = `tex_pbr_${set.name}_${role}`;
+      if (!this.textures.has(name)) this.textures.set(name, {name, file});
+      return [{role, texture: name}];
+    });
+  }
+
   private texture(role: Role, family: Family, rgba: number[], rand: Rand): Texture | undefined {
-    if (family === "glass" || family === "metal" && !this.images) return undefined;
+    // Clean painted walls and bare steel don't need procedural speckling.
+    if (role === "commercial_wall" || family === "glass" || family === "metal" && !this.images) return undefined;
     if (this.images) {
       const sets = [...(ROLE_IMAGES[role] ?? []), ...(IMAGE_SETS[family] ?? [])];
       const files = sets.flatMap(set => (TEXTURES as Record<string, string[]>)[set] ?? []);
@@ -193,8 +265,9 @@ export class Look {
 
   private builtin(role: Role, family: Family, rgba: number[], rand: Rand): Texture {
     // Builtin procedural textures: subtle noise or checker patterns in the sample colour.
-    const dark = rgba.slice(0, 3).map(c => r4(c * rand.float(0.7, 0.9)));
-    const light = rgba.slice(0, 3).map(c => r4(Math.min(1, c * rand.float(1.0, 1.1))));
+    const commercialTile = role === "commercial_floor" || role === "utility_floor" && family === "tile";
+    const dark = rgba.slice(0, 3).map(c => r4(c * rand.float(commercialTile ? 0.94 : 0.7, commercialTile ? 0.98 : 0.9)));
+    const light = rgba.slice(0, 3).map(c => r4(Math.min(1, c * rand.float(1, commercialTile ? 1.025 : 1.1))));
     const builtin = family === "tile" || family === "carpet" && rand.bool(0.3) ? "checker" : "flat";
     const name = `tex_${role}_${this.count++}`;
     const texture: Texture = {
@@ -207,23 +280,33 @@ export class Look {
 
   render(): unknown[] {
     return [
+      ...(this.skybox
+        ? [<texture name="sky" type="skybox" file={this.skybox.file} gridsize="1 6" gridlayout="RLUDFB"/>]
+        : []),
       ...values(this.textures).map(t => t.file
         ? <texture name={t.name} type="2d" file={t.file}/>
         : <texture name={t.name} type="2d" builtin={t.builtin} rgb1={t.rgb1} rgb2={t.rgb2} mark={t.mark}
                    markrgb={t.rgb2} random={t.random} width={t.width} height={t.height}/>),
-      ...values(this.materials).map(m =>
-        <material name={m.name} rgba={m.rgba} texture={m.texture} texrepeat={m.texrepeat}
-                  texuniform={m.texture ? "true" : undefined}
-                  specular={m.specular} shininess={m.shininess} reflectance={m.reflectance}/>),
+      ...values(this.materials).map(m => m.layers
+        ? <material name={m.name} rgba={m.rgba} texrepeat={m.texrepeat} texuniform={m.texuniform ? "true" : undefined}
+                    specular={m.specular} shininess={m.shininess} reflectance={m.reflectance}
+                    metallic={m.metallic} roughness={m.roughness}>
+            {m.layers.map(l => <layer role={l.role} texture={l.texture}/>)}
+          </material>
+        : <material name={m.name} rgba={m.rgba} texture={m.texture} texrepeat={m.texrepeat}
+                    texuniform={m.texuniform ? "true" : undefined}
+                    specular={m.specular} shininess={m.shininess} reflectance={m.reflectance}
+                    metallic={m.metallic} roughness={m.roughness}/>),
     ];
   }
 
   summary() {
-    return {style: this.style.name, materials: this.materials.size, textures: this.textures.size, images: this.images};
+    return {style: this.style.name, materials: this.materials.size, textures: this.textures.size,
+            images: this.images, pbrSets: this.pbrUsed.size, skybox: this.skybox?.name};
   }
 }
 
-const overrideRate = (role: Role) => (["wall", "floor", "accent_wall", "rug"].includes(role) ? 0.45 : 0.15);
+const overrideRate = (role: Role) => (["wall", "floor", "utility_floor", "accent_wall", "rug"].includes(role) ? 0.45 : 0.15);
 const fail = (message: string): never => { throw new Error(message); };
 
 let installed: boolean | undefined;
@@ -233,6 +316,28 @@ export function imagesInstalled(): boolean {
     installed = !!first && exists(first);
   }
   return installed;
+}
+
+// The generated index lists what tools/pbr.py last indexed; the assets directory can
+// still be absent (fresh clone), so keep only sets whose maps are on disk.
+let pbrInstalledCache: Partial<Record<Family, PbrSet[]>> | undefined;
+function pbrInstalled(): Partial<Record<Family, PbrSet[]>> {
+  if (!pbrInstalledCache) {
+    pbrInstalledCache = {};
+    for (const [family, sets] of Object.entries(PBR_MAPS) as [Family, PbrSet[]][]) {
+      const present = sets.flatMap(({name, rgb, ...optional}) => {
+        if (!exists(rgb)) return [];
+        const set: PbrSet = {name, rgb};
+        for (const role of ["roughness", "metallic", "normal"] as const) {
+          const file = optional[role];
+          if (file && exists(file)) set[role] = file;
+        }
+        return [set];
+      });
+      if (present.length) pbrInstalledCache[family] = present;
+    }
+  }
+  return pbrInstalledCache;
 }
 
 // ---------------------------------------------------------------- lighting

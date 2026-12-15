@@ -3,21 +3,25 @@ import {Part} from "../lib/part.tsx";
 import {Fixture} from "../lib/fixture.ts";
 import {Look} from "../look/materials.tsx";
 import {Rand} from "../lib/rand.ts";
+import type {RoomType} from "../plan/program.ts";
 
-export type Ctx = {rand: Rand; look: Look; room: string};
+export type Ctx = {rand: Rand; look: Look; room: string; roomType?: RoomType};
 
 /// Material roles resolved for one fixture: body, front, handle, accent.
 export function mats(ctx: Ctx, id: string, body: Parameters<Look["role"]>[0] = "cabinet") {
+  const commercialKitchen = ctx.roomType === "commercial_kitchen";
+  const metal = ctx.look.role("metal");
+  const panels = commercialKitchen && body === "cabinet" ? metal : ctx.look.role(body, ctx.room);
   return {
-    body: ctx.look.role(body, ctx.room),
-    front: ctx.look.role(body, ctx.room),
+    body: panels,
+    front: panels,
     handle: ctx.look.role("hardware", ctx.room),
-    metal: ctx.look.role("metal"),
+    metal,
     glass: ctx.look.role("glass"),
     dark: ctx.look.role("appliance_trim"),
-    appliance: ctx.look.role("appliance"),
+    appliance: commercialKitchen ? metal : ctx.look.role("appliance"),
     porcelain: ctx.look.role("porcelain"),
-    counter: ctx.look.role("counter", ctx.room),
+    counter: commercialKitchen ? metal : ctx.look.role("counter", ctx.room),
     rubber: ctx.look.role("rubber"),
     id,
   };

@@ -21,6 +21,10 @@ export type Furnishing = {layouts: RoomLayout[]; fixtures: Fixture[]; heavy: Hea
 
 let counter = 0;
 const nextId = (kind: string) => `${kind}${counter++}`;
+const RUN_KINDS = new Set([
+  "base_cabinet", "drawer_stack", "corner_unit", "sink", "dishwasher", "range",
+  "cooktop", "fridge", "pantry", "wall_cabinet", "hood",
+]);
 
 export function furnish(rooms: Room[], required: Record<string, string[]>, look: Look, rand: Rand): Furnishing {
   counter = 0;
@@ -31,15 +35,16 @@ export function furnish(rooms: Room[], required: Record<string, string[]>, look:
     const r = rand.fork(room.id);
     const layout = new RoomLayout(room);
     layouts.push(layout);
-    const ctx = (kind: string): Ctx => ({rand: r.fork(kind + counter), look, room: room.id});
+    const ctx = (kind: string): Ctx => ({rand: r.fork(kind + counter), look, room: room.id, roomType: room.type});
     const req = required[room.id] ?? [];
     const make = (kind: string, o?: Record<string, unknown>) => KINDS[kind].make(nextId(kind), ctx(kind), o);
-    if (room.type === "kitchen") kitchen(layout, req, make, r.fork("runs"), missing);
+    // Home and commercial kitchens are both packed from the run module grammar.
+    const isKitchen = room.type === "kitchen" || room.type === "commercial_kitchen";
+    if (isKitchen) kitchen(layout, req, make, r.fork("runs"), missing);
     // Required non-run fixtures first, then the recipe.
-    const runKinds = new Set(["base_cabinet", "drawer_stack", "corner_unit", "sink", "dishwasher", "range", "cooktop", "fridge", "pantry", "wall_cabinet", "hood"]);
     const placed = (kind: string) => layout.fixtures.filter(f => f.kind === kind).length;
     const want: [string, boolean][] = [];
-    for (const kind of req) if (!runKinds.has(kind) || room.type !== "kitchen") want.push([kind, true]);
+    for (const kind of req) if (!isKitchen || !RUN_KINDS.has(kind)) want.push([kind, true]);
     for (const [kind, p, max] of RECIPES[room.type]) {
       const n = r.fork("n" + kind).bool(p) ? 1 + (max > 1 && r.fork("m" + kind).bool(0.4) ? 1 : 0) : 0;
       for (let i = 0; i < Math.min(n, max); i++) want.push([kind, false]);
@@ -80,6 +85,7 @@ function placeOne(layout: RoomLayout, fx: Fixture, rand: Rand, heavy: HeavySpec[
     case "wallmount": {
       if (fx.kind === "medicine_cabinet") return alignAbove(layout, fx, "vanity", rand);
       if (fx.kind === "toilet_paper_holder") return besides(layout, fx, "toilet", rand);
+      if (fx.kind === "pegboard") return alignAbove(layout, fx, "workbench", rand);
       return layout.placeWallMount(fx, rand, {tries: required ? 60 : 30}) >= 0;
     }
     case "free": {
@@ -90,7 +96,8 @@ function placeOne(layout: RoomLayout, fx: Fixture, rand: Rand, heavy: HeavySpec[
           if (layout.placeFree(fx, rand, {near: p, spread: 0.1, yaws: [sofa.yaw], tries: 20})) return true;
         }
       }
-      return layout.placeFree(fx, rand, {tries: required ? 80 : 40, margin: fx.kind === "island" ? 1.0 : 0.6});
+      const margin = fx.kind === "island" ? 1.0 : fx.kind === "exam_table" ? 0.4 : 0.6;
+      return layout.placeFree(fx, rand, {tries: required ? 80 : 40, margin});
     }
     default: {
       // Beds and desks prefer long walls; nightstands go beside the bed.
@@ -213,7 +220,7 @@ type Maker = (kind: string, o?: Record<string, unknown>) => Fixture;
 
 function kitchen(layout: RoomLayout, required: string[], make: Maker, rand: Rand, missing: string[]) {
   const room = layout.room;
-  const need = new Set(required.filter(k => ["sink", "dishwasher", "range", "cooktop", "fridge", "pantry", "base_cabinet", "drawer_stack", "corner_unit", "wall_cabinet", "hood"].includes(k)));
+  const need = new Set(required.filter(k => RUN_KINDS.has(k)));
   // Every kitchen has a sink, a fridge and somewhere to cook.
   need.add("sink");
   need.add("fridge");

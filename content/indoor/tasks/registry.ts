@@ -11,6 +11,7 @@ import "./living.ts";
 import "./bedroom.ts";
 import "./bathroom.ts";
 import "./laundry.ts";
+import "./commercial.ts";
 import "./house.ts";
 
 export {TASKS};
