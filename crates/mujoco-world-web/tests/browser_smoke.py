@@ -1,4 +1,4 @@
-"""Exercise an installed web wheel in Chromium over a static URL prefix."""
+"""Exercise the standalone Rust viewer in Chromium over a static URL prefix."""
 
 import json
 import os
@@ -19,7 +19,12 @@ from xml.etree import ElementTree
 import mujoco
 from websockets.sync.client import connect
 
-from mujoco_world_web import export
+VIEWER = Path(os.environ.get("MUJOCO_WORLD_WEB", Path(__file__).resolve().parents[3] / "dist/mujoco-world-web")).resolve()
+
+
+def export(source, output, *, task_seed=0, format="mjb"):
+    subprocess.run([VIEWER, "export", source, output, "--task-seed", str(task_seed), "--format", format],
+                   stdout=subprocess.DEVNULL, check=True)
 
 
 def slow_download(path, *, known_size=True):
@@ -79,7 +84,7 @@ class Chrome:
             if result:
                 return result
             time.sleep(0.05)
-        raise AssertionError((expression, self.eval("document.body.innerText"), self.failures))
+        raise AssertionError((expression, self.eval("[location.href, document.body.innerText]"), self.failures))
 
     def click(self, id):
         self.eval(f"document.getElementById({json.dumps(id)}).click()")
@@ -123,10 +128,13 @@ class Chrome:
         }})()""")
 
     def load(self, url, title):
-        self.call("Page.navigate", url=url)
+        navigation = self.call("Page.navigate", url=url)
+        assert "errorText" not in navigation, navigation
         self.wait(f'document.getElementById("title")?.textContent === {json.dumps(title)} && !document.getElementById("workspace").hidden')
         self.wait('document.getElementById("time")?.value')
         self.wait("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('.wasm'))")
+        # Wait for canvas sizing and presentation of the first WebGPU frame.
+        self.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
         assert self.eval("performance.getEntriesByType('resource').every(entry => new URL(entry.name).origin === location.origin)")
 
     def submit_path(self, path):
@@ -136,7 +144,7 @@ class Chrome:
 
 @contextmanager
 def source_server(cwd, *options):
-    args = [sys.executable, "-m", "mujoco_world_web", "serve", "--port", "0", "--task-seed", "7", *options]
+    args = [VIEWER, "serve", "--port", "0", "--task-seed", "7", *options]
     with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as local:
         try:
             url = local.stdout.readline().strip()
@@ -834,7 +842,8 @@ def run(fixtures, temporary):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, source_server(project / "examples") as source:
         Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_port}"
-        with urllib.request.urlopen(f"{base}/pusht/mujoco_world_web_bg.wasm") as response:
+        wasm, = (temporary / "pusht/assets").glob("*.wasm")
+        with urllib.request.urlopen(f"{base}/pusht/assets/{wasm.name}") as response:
             assert response.headers.get_content_type() == "application/wasm"
             assert response.read().startswith(b"\0asm")
         profile = temporary / "chrome"
@@ -858,7 +867,7 @@ def run(fixtures, temporary):
                     raise AssertionError(log.read())
                 port = port_file.read_text().splitlines()[0]
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list") as response:
-                    target = json.load(response)[0]["webSocketDebuggerUrl"]
+                    target = next(item["webSocketDebuggerUrl"] for item in json.load(response) if item["type"] == "page" and item["url"] == "about:blank")
                 with connect(target) as socket:
                     browser = Chrome(socket)
                     browser.call("Runtime.enable")
@@ -881,17 +890,8 @@ def run(fixtures, temporary):
                         browser.load(f"{base}/{name}-hull/", f"{name} collision hull")
                         browser.click("step")
                         browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
-                        velocity = browser.eval("""(async () => {
-                            const runtime = await import("./mujoco_world_web.js");
-                            const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
-                            const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
-                            try {
-                                viewer.advance(2);
-                                return viewer.sensor(0)[0];
-                            } finally {
-                                viewer.free();
-                            }
-                        })()""")
+                        browser.click("step")
+                        velocity = read_sensors(browser)[0][1][0]
                         if name == "limited":
                             assert velocity == 0, velocity
                         else:
@@ -988,7 +988,7 @@ def run(fixtures, temporary):
                     browser.eval("""(async () => {
                         const camera = document.getElementById("camera");
                         camera.value = "0";
-                        camera.dispatchEvent(new Event("change"));
+                        camera.dispatchEvent(new Event("change", {bubbles: true}));
                         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                     })()""")
                     assert colored_pixels(browser, "r > 150 && g < 65 && b < 65") > 500
@@ -1016,7 +1016,18 @@ def run(fixtures, temporary):
                     browser.load(f"{base}/terrain/", "uneven terrain")
                     browser.click("step")
                     browser.wait('parseFloat(document.getElementById("time").value) === 0.002')
-                    assert colored_pixels(browser, "g > 90 && g > r * 1.8 && g > b * 1.5") > 200
+                    # The default headlight has 0.1 ambient and 0.4 diffuse intensity.
+                    # Verify terrain pixels disappear when group 0 is hidden and return when shown.
+                    green = "g > 35 && g > r * 1.8 && g > b * 1.5"
+                    visible = colored_pixels(browser, green)
+                    for hidden in (True, False):
+                        browser.eval('document.querySelector("#group-toggles input").click()')
+                        browser.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
+                        count = colored_pixels(browser, green)
+                        if hidden:
+                            assert visible - count > 200, (visible, count)
+                        else:
+                            assert count == visible, (visible, count)
                     for strip_path in ("true", "false"):
                         browser.load(f"{base}/urdf-meshes-{strip_path}/", f"URDF meshes strip {strip_path}")
                         browser.click("step")
@@ -1150,44 +1161,48 @@ def colored_pixels(browser, predicate):
     }})()""")
 
 
+def read_sensors(browser):
+    browser.eval('document.getElementById("sensors").open = true')
+    return json.loads(browser.wait('document.getElementById("samples").textContent'))
+
+
 def check_mocap_drag(browser, binary):
-    result = browser.eval("""(async () => {
-        const runtime = await import("./mujoco_world_web.js");
-        const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
-        const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
-        try {
-            viewer.select_camera(0);
-            viewer.render(320, 240);
-            const pos = () => Array.from(viewer.sensor(0));
-            const picked = viewer.begin_drag(0, 0);
-            const moved = viewer.move_drag(.15, .05);
-            const paused = pos();
-            const afterRotation = Array.from(viewer.sensor(2));
-            const pauseTime = viewer.time();
-            viewer.end_drag();
-            viewer.advance(12);
-            const after = pos();
-            const afterPayload = Array.from(viewer.sensor(4));
-            viewer.reset();
-            viewer.advance(1);
-            return { picked, moved, paused, afterRotation, pauseTime, after, afterPayload, reset: pos() };
-        } finally {
-            viewer.free();
-        }
+    browser.click("reset")
+    browser.eval("""(() => {
+        const camera = document.getElementById("camera");
+        camera.value = "0";
+        camera.dispatchEvent(new Event("change", {bubbles: true}));
     })()""")
-    assert result["picked"] and result["moved"], result
-    assert result["pauseTime"] == 0
+    browser.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
+    left, top, width, height = browser.canvas_rect()
+    x, y = round(left + width / 2), round(top + height / 2)
+    dx, dy = round(.1 * height), round(.025 * height)
+    browser.mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1, modifiers=8)
+    browser.mouse("mouseMoved", x + dx, y - dy, button="left", buttons=1, modifiers=8)
+    paused = read_sensors(browser)
+    assert browser.time() == 0
+    browser.mouse("mouseReleased", x + dx, y - dy, button="left", buttons=0)
+    for _ in range(12):
+        browser.click("step")
+    after = read_sensors(browser)
+    browser.click("reset")
+    browser.click("step")
+    reset = read_sensors(browser)
     model = mujoco.MjModel.from_binary_path(str(binary))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    assert max(abs(data.sensor(0).data - result["reset"])) < 1e-12, result
-    assert max(abs(data.sensor(2).data - result["afterRotation"])) < 1e-12, result
-    data.mocap_pos[0] += [.2, .05, 0.]
-    assert max(abs(data.mocap_pos[0] - result["paused"])) < 1e-10, result
-    assert result["after"] == result["paused"], result
+    assert max(abs(data.sensor(0).data - reset[0][1])) < 1e-12
+    assert max(abs(data.sensor(2).data - paused[2][1])) < 1e-12, paused
+    # Pointer coordinates use CSS bounds, projection uses integer canvas pixels.
+    aspect = browser.eval('document.getElementById("view").width / document.getElementById("view").height')
+    data.mocap_pos[0] += [2 * dx * aspect / width, 2 * dy / height, 0.]
+    assert max(abs(data.mocap_pos[0] - paused[0][1])) < 1e-7, (paused, data.mocap_pos, width, height)
+    # Use the actual browser pick for the high-precision dynamics comparison.
+    data.mocap_pos[0] = paused[0][1]
+    assert after[0][1] == paused[0][1]
     for _ in range(12):
         mujoco.mj_step(model, data)
-    assert max(abs(data.sensor(4).data - result["afterPayload"])) < 1e-8, result
+    assert max(abs(data.sensor(4).data - after[4][1])) < 1e-8
 
 
 def check_sensors(browser, binary, controls=(.41,)):
@@ -1196,18 +1211,17 @@ def check_sensors(browser, binary, controls=(.41,)):
     data.ctrl[:len(controls)] = controls
     for _ in range(3):
         mujoco.mj_step(model, data)
-    samples = browser.eval("""(async controls => {
-        const runtime = await import("./mujoco_world_web.js");
-        const bytes = new Uint8Array(await (await fetch("./world/model.mjb")).arrayBuffer());
-        const viewer = await runtime.Viewer.load(document.createElement("canvas"), "model.mjb", bytes, 0n);
-        try {
-            controls.forEach((control, index) => viewer.set_control(index, control));
-            viewer.advance(3);
-            return viewer.sensor_names().map((name, id) => [name, Array.from(viewer.sensor(id))]);
-        } finally {
-            viewer.free();
-        }
+    browser.click("reset")
+    browser.eval("""(controls => {
+        const inputs = document.querySelectorAll("#inputs input");
+        controls.forEach((control, i) => {
+            inputs[i].value = control;
+            inputs[i].dispatchEvent(new Event("change", {bubbles: true}));
+        });
     })(""" + json.dumps(controls) + ")")
+    for _ in range(3):
+        browser.click("step")
+    samples = read_sensors(browser)
     assert len(samples) == model.nsensor
     for id, (name, values) in enumerate(samples):
         assert name == model.sensor(id).name and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, name) == id
@@ -1219,6 +1233,10 @@ def check_sensors(browser, binary, controls=(.41,)):
 def exercise(browser, base, panda):
     for name, title in (("stock", "two_sliders"), ("controllers", "controllers"), ("pusht", "pusht")):
         browser.load(f"{base}/{name}/", title)
+        assert browser.eval('document.querySelectorAll("#group-toggles input").length') == 6
+        browser.eval('document.querySelector("#group-toggles input").click()')
+        browser.wait('!document.querySelector("#group-toggles input").checked')
+        browser.eval('document.querySelector("#group-toggles input").click()')
         browser.click("step")
         assert browser.time() == (0.01 if name == "pusht" else 0.002)
         browser.click("reset")
@@ -1247,6 +1265,9 @@ def exercise(browser, base, panda):
     y = top + height / 2 - initial[1] * height / 2
     red, green, blue = browser.pixel(x, y)
     assert blue > red * 1.7 and blue > green * 1.4, (red, green, blue)
+    # Full ambient light should preserve the goal and block against the white arena.
+    assert colored_pixels(browser, "g > 210 && r < 170 && b < 170 && Math.abs(r - b) < 5") > 200
+    assert colored_pixels(browser, "b > 175 && b < 195 && g > 150 && g < 175 && r > 130 && r < 155") > 200
     browser.click("play")
     browser.mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1, modifiers=8)
     browser.mouse("mouseMoved", x + 50, y, button="left", buttons=1, modifiers=8)

@@ -98,6 +98,8 @@ export default function PushT({props: p}: {props: PushTProps}) {
   return (
     <mujoco model="pusht">
       <compiler angle="radian"/>
+      {/* The arena already has full ambient lighting. */}
+      <visual><headlight active="false"/></visual>
       <option timestep={0.01} gravity={[0, 0, 0]} iterations={10} integrator="implicitfast"/>
       <default>
         <geom friction={[0, 0, 0]} condim={1}/>

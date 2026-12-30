@@ -9,14 +9,10 @@ resolution-markers = [
 [manifest]
 members = [
     "mujoco-world",
-    "mujoco-world-web",
 ]
 
 [manifest.dependency-groups]
-dev = [
-    { name = "mujoco-world", editable = "crates/mujoco-world" },
-    { name = "mujoco-world-web", editable = "crates/mujoco-world-web" },
-]
+dev = [{ name = "mujoco-world", editable = "crates/mujoco-world" }]
 
 [[package]]
 name = "cloudpickle"
@@ -227,21 +223,6 @@ provides-extras = ["gym"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest" }]
-
-[[package]]
-name = "mujoco-world-web"
-version = "0.1.0"
-source = { editable = "crates/mujoco-world-web" }
-
-[package.dev-dependencies]
-dev = [
-    { name = "websockets" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [{ name = "websockets" }]
 
 [[package]]
 name = "numpy"

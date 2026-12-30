@@ -3,18 +3,17 @@ use std::collections::BTreeMap;
 
 use mujoco_world::task::{KeyBinding, KeyCommand};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
-use serde::Serialize;
 
-#[derive(Serialize)]
-struct Help {
-    code: String,
-    label: String,
+#[derive(Clone, PartialEq)]
+pub(crate) struct Help {
+    pub code: String,
+    pub label: String,
 }
 
 #[derive(Default)]
 pub(crate) struct Keyboard {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    help: Vec<Help>,
+    pub help: Vec<Help>,
     commands: Vec<KeyCommand>,
     held: Vec<bool>,
     pending: Vec<(usize, f64)>,
@@ -39,11 +38,6 @@ impl Keyboard {
 
 #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
 impl Keyboard {
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn help(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.help)
-    }
-
     pub(crate) fn key(&mut self, index: usize, down: bool) {
         if let Some(held) = self.held.get_mut(index) {
             if down && !*held {

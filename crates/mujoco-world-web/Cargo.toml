@@ -5,15 +5,12 @@ edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
 
-[lib]
-name = "mujoco_world_web"
-crate-type = ["cdylib", "rlib"]
-
 [features]
-default = ["rust-engine"]
+default = ["rust-engine", "server"]
+server = ["dioxus/server", "dioxus/fullstack"]
+web = ["dioxus/web", "rust-engine"]
 rust-engine = ["mujoco-core/rust-engine"]
-native-bindings = ["mujoco-core/native-bindings"]
-extension-module = ["mujoco-world/compiler", "dep:pyo3", "pyo3/extension-module", "pyo3/abi3-py311"]
+native-bindings = ["mujoco-core/native-bindings", "server"]
 
 [dependencies]
 mujoco-core = { path = "../mujoco-core", default-features = false, features = ["viewer-metadata"] }
@@ -23,14 +20,25 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pyo3 = { version = "0.30", optional = true }
+axum = "0.8"
+dioxus = { version = "=0.7.9", default-features = false, features = ["minimal"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+xmltree = "0.11"
+sha2 = "0.10"
+mime_guess = "2"
+percent-encoding = "2"
+mujoco-world = { path = "../mujoco-world", default-features = false, features = ["compiler"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+dioxus = { version = "=0.7.9", features = ["minimal", "document"], default-features = false }
+gloo-events = "0.2"
+gloo-render = "0.2"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "HtmlInputElement", "Window", "Document", "Navigator", "DomRect", "Response", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "KeyboardEvent", "PointerEvent", "WheelEvent", "Location"] }
 wgpu = { version = "29.0.4", default-features = false, features = ["webgpu", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

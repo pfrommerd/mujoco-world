@@ -1,21 +1,17 @@
 # Browser viewer
 
-The source checkout includes `mujoco-world-web` as a uv workspace member.
-Build the browser runtime before running the viewer from source. The wheel
-from a GitHub release includes the runtime. Use a WebGPU-capable browser on
-localhost or HTTPS.
+Download `mujoco-world-web-linux-x86_64.tar.gz` from a GitHub release or
+[build from source](#build-from-source). Extract the executable and put it
+on your PATH. It contains the Dioxus client, Rust server and compiler.
+You only need a WebGPU-capable browser on localhost or HTTPS to view a world.
 
 ## Load a local source world
 
 Start the local server from your project or one of its subdirectories.
 
 ```sh
-uv run mujoco-world-web serve --task-seed 7
+mujoco-world-web serve --task-seed 7
 ```
-
-When using the installed release wheel, run `mujoco-world-web serve` directly.
-From the repository root, `uv sync` installs the compiler and viewer in the
-same workspace environment.
 
 Open the printed URL. Enter a source path such as
 `examples/world.tsx` or a repository alias such as `@pusht/pusht` and click
@@ -32,7 +28,7 @@ for several names. An HTTPS reverse proxy should preserve the browser's
 `Host` and `Origin` headers.
 
 ```sh
-uv run mujoco-world-web serve --ip 0.0.0.0 --host viewer.example.com
+mujoco-world-web serve --ip 0.0.0.0 --host viewer.example.com
 ```
 
 The server compiles the source with build seed `0` and the authored parameter
@@ -47,7 +43,15 @@ the download bar tracks bytes received.
 
 ## Export a static site
 
-Export the portable world as MJZ or to a directory with `world.write()`.
+Pass a compiled model (`.mjb`, `.mjz`, or `.zip`), a local URDF, or a
+directory containing `model.xml` and its `assets/` directory. The output
+directory must be new.
+
+```sh
+mujoco-world-web export model.mjb model-site
+```
+
+If you use the separate Python compiler, you can prepare an MJZ like this.
 
 ```python
 from mujoco_world import AssetRepository
@@ -61,7 +65,7 @@ Write a standalone static site. The default format is MJB. Choose
 `--format mjz` to serve a ZIP archive containing MJCF and assets.
 
 ```sh
-uv run mujoco-world-web export pusht.mjz pusht-site --format mjz --task-seed 7
+mujoco-world-web export pusht.mjz pusht-site --format mjz --task-seed 7
 ```
 
 The static output works beneath a URL prefix and includes its assets and WASM.
@@ -82,6 +86,9 @@ groups** panel toggles MuJoCo's six groups in the main view. Like MuJoCo,
 groups 0–2 start shown and 3–5 hidden, so collision-only geoms (group 3) are
 hidden until you enable them. Image observations always use the defaults. See
 [geometry groups](../content/README.md#geometry-groups).
+
+Expand **Sensors** to inspect the named readings for models that have sensors.
+The viewer updates them during playback, single steps and paused mocap drags.
 
 ### Play PushT and Panda with the keyboard
 
@@ -211,28 +218,31 @@ can use inline elevations, PNG images, or binary grids. Web export embeds
 their samples in the MJB. The engine still covers a subset of upstream
 physics, and convex contact on sloped heightfields can differ from MuJoCo.
 
-## Build the browser runtime
+## Build from source
 
-Install the Rust WASM target and the `wasm-bindgen-cli` version in `Cargo.lock`.
-The asset build prints the required version if the installed CLI differs.
+From the repository root, use Rust 1.97 or newer and the matching Dioxus CLI.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-uv run --no-project python crates/mujoco-world-web/build_viewer.py
+cargo install --locked dioxus-cli --version 0.7.9
+cargo run --locked --release -p mujoco-world-web --example package
+./dist/mujoco-world-web serve
 ```
 
-Run the build script again after changing the WASM code or the `mujoco-core`
-MJB loader. The local server reads the generated runtime at startup, so restart
-an existing server after the build. If a source checkout reports
-`The Rust engine does not support MJB simulation options` for an elliptic-cone
-world such as RoboCasa or Robomimic, check that the served runtime has been
-rebuilt with the current MJB loader.
+The packaging command runs `dx build` for the WebAssembly client, then builds the
+native server with the generated assets embedded. Repeat it after changes to
+the UI, simulation or compiler. A plain Cargo build skips the client bundle.
+Copy just `dist/mujoco-world-web` to run the viewer elsewhere.
 
-To package the runtime and Python CLI together as a wheel, run:
+For UI development, run the Dioxus dev server from the repository root.
 
 ```sh
-maturin build --locked --release --manifest-path crates/mujoco-world-web/Cargo.toml
+dx serve -p mujoco-world-web --web --fullstack
 ```
+
+The Rust engine runs inside the browser. The native server compiles source
+worlds on demand and transfers compiled models over HTTP. Static exports
+use the same client and fetch the bundled model from the site's directory.
 
 The browser build uses the default `rust-engine` feature. To use the same
 `mujoco_core::{Model, Data}` API with upstream MuJoCo on a native host, build
@@ -240,7 +250,7 @@ with `--no-default-features --features native-bindings`. The C backend loads
 the official 4.0.1 shared library at runtime. Set `MUJOCO_CORE_LIBRARY` to its
 path if it is outside the system library search path. With both features
 enabled, the Rust backend takes precedence. Live and static MJB generation
-use the backend selected for the web extension. For native builds that compile
+use the backend selected for the native viewer. For native builds that compile
 controller worlds, install the [controller companion](controllers.md) beside
 the MuJoCo shared library.
 Plugin-bearing MJBs use the native plugin registry on upstream MuJoCo.

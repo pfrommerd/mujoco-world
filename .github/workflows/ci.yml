@@ -125,16 +125,14 @@ jobs:
           name: mujoco-parity-results
           path: build/mujoco-parity.tsv
       - run: |
-          BINDGEN_VERSION="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
-          cargo install --locked wasm-bindgen-cli --version "$BINDGEN_VERSION"
-          python crates/mujoco-world-web/build_viewer.py
-          maturin build --locked --release --interpreter python --manifest-path crates/mujoco-world-web/Cargo.toml --out build/web-wheel
-          python -m pip install --no-deps build/web-wheel/*.whl
+          cargo install --locked dioxus-cli --version 0.7.9
+          cargo run --locked --release -p mujoco-world-web --example package
+          tar -czf mujoco-world-web-linux-x86_64.tar.gz LICENSE NOTICE -C dist mujoco-world-web
       - run: CHROMIUM="$(command -v google-chrome)" python crates/mujoco-world-web/tests/browser_smoke.py build/web-fixtures
       - uses: actions/upload-artifact@v4
         with:
-          name: mujoco-world-web-wheel
-          path: build/web-wheel/*.whl
+          name: mujoco-world-web-linux-x86_64
+          path: mujoco-world-web-linux-x86_64.tar.gz
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -148,10 +146,9 @@ jobs:
           name: mujoco-world-plugins-linux-x86_64
       - uses: actions/download-artifact@v4
         with:
-          name: mujoco-world-web-wheel
-          path: web-wheels
+          name: mujoco-world-web-linux-x86_64
       - env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes mujoco-world-plugins-linux-x86_64.tar.gz web-wheels/*.whl
+        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes mujoco-world-plugins-linux-x86_64.tar.gz mujoco-world-web-linux-x86_64.tar.gz

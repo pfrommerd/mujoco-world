@@ -3,12 +3,12 @@
     "jail-lib": {
       "locked": {
         "lastModified": 1,
-        "narHash": "sha256-APVxn06D6zT79vjobAcjjD/kmoTroVpAzAPAA25dcHM=",
-        "path": "/nix/store/mnwir68ksnhzndca7gqxb8dzfssbyb99-jail-library",
+        "narHash": "sha256-yd+TGIf2iYNvz7hUV23aA6Unzea7dbBQGhxE8tQeOMc=",
+        "path": "/nix/store/71pv3nwv8b9xb0c3gsnmifk5v2pk3dgj-jail-library",
         "type": "path"
       },
       "original": {
-        "path": "/nix/store/mnwir68ksnhzndca7gqxb8dzfssbyb99-jail-library",
+        "path": "/nix/store/71pv3nwv8b9xb0c3gsnmifk5v2pk3dgj-jail-library",
         "type": "path"
       }
     },

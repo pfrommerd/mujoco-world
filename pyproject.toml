@@ -1,9 +1,8 @@
 [dependency-groups]
-dev = ["mujoco-world", "mujoco-world-web"]
+dev = ["mujoco-world"]
 
 [tool.uv.sources]
 mujoco-world = { workspace = true }
-mujoco-world-web = { workspace = true }
 
 [tool.uv.workspace]
-members = ["crates/mujoco-world", "crates/mujoco-world-web"]
+members = ["crates/mujoco-world"]

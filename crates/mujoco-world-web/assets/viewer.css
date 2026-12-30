@@ -46,3 +46,4 @@ pre { max-height: 13rem; padding: .55rem; background: #141920; overflow: auto; b
 #observation-image { display: block; max-width: 100%; width: 100%; height: auto; margin-top: .65rem; }
 #observation-image[hidden] { display: none; }
 @media (max-width: 850px) { #workspace { grid-template-columns: minmax(0, 1fr); } }
+#samples { overflow: auto; max-height: 18rem; }

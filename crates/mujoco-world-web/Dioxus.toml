@@ -1,0 +1,5 @@
+[web.app]
+title = "MuJoCo world viewer"
+
+[web.wasm_opt]
+level = "0"

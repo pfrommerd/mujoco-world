@@ -8,9 +8,9 @@ directly from Python or export it for another MuJoCo application.
 ## Quickstart
 
 Run from the source checkout with uv, Python 3.11 or newer, and Rust 1.97 or
-newer. Root-level `uv sync` and `uv run` install both the [compiler](crates/mujoco-world)
-and [browser viewer](crates/mujoco-world-web) from the shared `uv.lock`. The [Rust engine and native controllers](crates/mujoco-core)
-live in the same Cargo workspace.
+newer. Root-level `uv sync` installs the [Python compiler](crates/mujoco-world).
+The [standalone browser viewer](crates/mujoco-world-web) and the
+[Rust engine and native controllers](crates/mujoco-core) share the Cargo workspace.
 
 ```sh
 uv run examples/run.py
@@ -47,7 +47,7 @@ tsc -p .mujoco-types
 
 ## Browser viewer
 
-The separate `mujoco-world-web` package loads source worlds on localhost
+The standalone Rust executable `mujoco-world-web` loads source worlds on localhost
 and creates standalone sites for static HTTPS hosting. The browser runs a
 Rust port of MuJoCo 4.0.1 in WASM and renders through WebGPU. See the
 [web viewer guide](docs/web-viewer.md) for installation and supported models.
